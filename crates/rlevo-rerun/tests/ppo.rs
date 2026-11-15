@@ -25,7 +25,7 @@ use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use common::{path, read, trial_file};
+use common::{assert_views_match_data, blueprint_file, path, read, read_blueprint, trial_file};
 
 const ROLLOUT: usize = 64;
 /// Four whole rollouts and a tail that never fills a fifth.
@@ -107,6 +107,25 @@ fn ppo_updates_are_recorded_per_trial() {
         "policy_loss",
         "value_loss",
     ];
+    // The update statistics reach the trial streams through the layer, never
+    // through the sink's `on_metrics`; the blueprint still has their views,
+    // rooted where every trial logged them.
+    let run_id = report.run_id.as_deref().expect("a run has an ID");
+    let layout = read_blueprint(&blueprint_file(dir.path(), run_id, "ppo"));
+    let policy_loss = layout.titled("rl/policy_loss");
+    assert_eq!(policy_loss.len(), 1, "{layout:#?}");
+    for trial in &report.trials {
+        let entity = path(&format!(
+            "/metrics/rl/policy_loss/ppo/cartpole/{}",
+            trial.key.trial_idx
+        ));
+        assert_eq!(
+            policy_loss[0].origin,
+            entity.parent().expect("a parent").to_string()
+        );
+    }
+    assert_views_match_data(&layout, &dir.path().join(run_id));
+
     let mut losses = Vec::new();
     for trial in &report.trials {
         assert!(!trial.errored, "{:?}", trial.error_message);

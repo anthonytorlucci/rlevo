@@ -10,8 +10,9 @@ use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, TrialReport};
 use rlevo_harness::reporter::{Boundary, Reporter};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
 
+use crate::blueprint;
 use crate::registry::{self, RunState};
-use crate::trial::{TrialIdentity, TrialKind, TrialStream, env_name, sequence};
+use crate::trial::{TrialIdentity, TrialKind, TrialStream, env_name, file_safe, sequence};
 
 /// Where a [`RerunSink`] writes and what it calls the run.
 ///
@@ -149,6 +150,8 @@ pub struct RerunSink {
     /// The metrics the run's recorded trials logged, each a name and its
     /// phase, gathered as each trial is written.
     metric_names: BTreeSet<(String, Option<&'static str>)>,
+    /// The run's blueprint, once it is written at the suite's end.
+    blueprint: Option<PathBuf>,
     histograms_skipped: BTreeSet<String>,
     failures: u64,
 }
@@ -179,6 +182,7 @@ impl RerunSink {
             written: Vec::new(),
             env_ids: Vec::new(),
             metric_names: BTreeSet::new(),
+            blueprint: None,
             histograms_skipped: BTreeSet::new(),
             failures: 0,
         })
@@ -260,6 +264,39 @@ impl RerunSink {
         self.failures += entry.failures();
         self.written.push(entry.path().to_path_buf());
     }
+
+    /// Writes the run's blueprint, `<run directory>/<label>.rbl`, with the
+    /// label cleaned as a trial file's is, and notes where.
+    ///
+    /// Not when nothing says the run's kind, which its application ID
+    /// follows; not when this process recorded no trial of the run, so a
+    /// resumed run that wrote nothing leaves the earlier blueprint as it
+    /// was; and not when there is no run, or nothing to lay out: a suite
+    /// that names no environment, or trials that logged no metric. A
+    /// blueprint of empty grids would stand in for the viewer's own layout
+    /// and show less than it.
+    fn write_blueprint(&mut self) {
+        let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
+            return;
+        };
+        if self.written.is_empty() || self.env_ids.is_empty() || self.metric_names.is_empty() {
+            return;
+        }
+        let env_names: Vec<String> = (0..self.env_ids.len())
+            .filter_map(|index| env_name(&self.env_ids, index))
+            .collect();
+        let label = &self.config.run_label;
+        let path = run.dir.join(format!("{}.rbl", file_safe(label)));
+        match blueprint::write(&path, kind, label, &env_names, &self.metric_names) {
+            Ok(()) => self.blueprint = Some(path),
+            Err(error) => tracing::warn!(
+                target: "rlevo_rerun",
+                path = %path.display(),
+                %error,
+                "could not write the run's blueprint; the viewer lays the run out itself"
+            ),
+        }
+    }
 }
 
 impl Reporter for RerunSink {
@@ -272,6 +309,7 @@ impl Reporter for RerunSink {
         self.kindless.clear();
         self.written.clear();
         self.metric_names.clear();
+        self.blueprint = None;
         self.histograms_skipped.clear();
         self.failures = 0;
         self.env_ids.clone_from(&suite.env_ids);
@@ -461,6 +499,14 @@ impl Reporter for RerunSink {
         let kind = self.seen_kind.unwrap_or(TrialKind::Episodic);
         for ended in std::mem::take(&mut self.kindless) {
             self.finish(&ended, kind);
+        }
+        self.write_blueprint();
+        if let Some(path) = &self.blueprint {
+            tracing::debug!(
+                target: "rlevo_rerun",
+                path = %path.display(),
+                "wrote the run's blueprint"
+            );
         }
         // A view rooted at a metric shows everything below it, so a metric
         // whose name is another's prefix would draw the other's trials too.

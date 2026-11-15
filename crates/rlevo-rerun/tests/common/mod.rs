@@ -135,3 +135,258 @@ impl Recorded {
 pub fn path(text: &str) -> EntityPath {
     EntityPath::from(text)
 }
+
+// ── Blueprints ──────────────────────────────────────────────────────────────
+
+/// Where the sink writes a run's blueprint, by the rule the crate documents:
+/// `<output dir>/<run ID>/<label>.rbl`, with `label` already cleaned.
+pub fn blueprint_file(output_dir: &Path, run_id: &str, label: &str) -> PathBuf {
+    output_dir.join(run_id).join(format!("{label}.rbl"))
+}
+
+/// A view of a blueprint: its entity (`/view/<id>`), title, origin and class.
+#[derive(Debug, Clone)]
+pub struct View {
+    pub entity: String,
+    pub title: String,
+    /// The origin as the blueprint holds it: an entity path's text.
+    pub origin: String,
+    pub class: String,
+}
+
+/// A container of a blueprint: its entity (`/container/<id>`), kind
+/// (`Tabs`, `Grid`, ...), name, and the entities of its children in order.
+#[derive(Debug, Clone)]
+pub struct Container {
+    pub entity: String,
+    pub kind: String,
+    pub name: Option<String>,
+    pub contents: Vec<String>,
+}
+
+/// A `.rbl` file's blueprint, as rerun reads it: the store the file's
+/// activation command names, and the command's flags.
+#[derive(Debug)]
+pub struct Layout {
+    pub application_id: String,
+    pub make_active: bool,
+    pub make_default: bool,
+    pub views: Vec<View>,
+    pub containers: Vec<Container>,
+    /// The root container's entity.
+    pub root: String,
+    pub timeline: Option<String>,
+}
+
+/// Every string an entity holds under a component.
+fn strings(store: &ChunkStore, entity: &EntityPath, component: &'static str) -> Vec<String> {
+    store
+        .iter_physical_chunks()
+        .filter(|chunk| chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_slices::<String>(component.into())
+                .flatten()
+                .map(|text| text.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The one string an entity holds under a component.
+fn one_string(store: &ChunkStore, entity: &EntityPath, component: &'static str) -> String {
+    let mut all = strings(store, entity, component);
+    assert_eq!(all.len(), 1, "{entity} {component}: {all:?}");
+    all.remove(0)
+}
+
+/// A UUID's bytes as rerun writes the UUID in an entity path.
+fn uuid_text(bytes: [u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let hex = bytes.iter().fold(String::new(), |mut hex, b| {
+        write!(hex, "{b:02x}").expect("writing to a string cannot fail");
+        hex
+    });
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+pub fn read_blueprint(path: &Path) -> Layout {
+    use rerun::blueprint::components::{ContainerKind, RootContainer};
+    use rerun::external::re_log_encoding::Decoder;
+    use rerun::external::re_log_msg::LogMsg;
+
+    let open = || File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let commands: Vec<_> = Decoder::decode_eager(std::io::BufReader::new(open()))
+        .expect("the file is a readable recording")
+        .filter_map(|msg| match msg.expect("a readable message") {
+            LogMsg::BlueprintActivationCommand(command) => Some(command),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commands.len(), 1, "one activation command: {commands:?}");
+    let command = &commands[0];
+
+    let stores = ChunkStore::from_rrd_reader(&ChunkStoreConfig::DEFAULT, &mut open())
+        .expect("the file is a readable recording");
+    let (id, store) = stores
+        .into_iter()
+        .find(|(id, _)| *id == command.blueprint_id)
+        .expect("the file holds the store its command names");
+    assert_eq!(id.kind(), StoreKind::Blueprint);
+
+    let entities: Vec<EntityPath> = store.all_entities_sorted().into_iter().collect();
+    let under = |root: &'static str| {
+        entities
+            .iter()
+            .filter(move |e| e.len() == 2 && e.to_string().starts_with(&format!("/{root}/")))
+    };
+    let views = under("view")
+        .map(|e| View {
+            entity: e.to_string(),
+            title: one_string(&store, e, "ViewBlueprint:display_name"),
+            origin: one_string(&store, e, "ViewBlueprint:space_origin"),
+            class: one_string(&store, e, "ViewBlueprint:class_identifier"),
+        })
+        .collect();
+    let containers = under("container")
+        .map(|e| {
+            let kinds: Vec<ContainerKind> = store
+                .iter_physical_chunks()
+                .filter(|chunk| chunk.entity_path() == e)
+                .flat_map(|chunk| {
+                    chunk
+                        .iter_component::<ContainerKind>("ContainerBlueprint:container_kind".into())
+                        .flat_map(|kinds| kinds.to_vec())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(kinds.len(), 1, "{e}: {kinds:?}");
+            let mut names = strings(&store, e, "ContainerBlueprint:display_name");
+            assert!(names.len() <= 1, "{e}: {names:?}");
+            Container {
+                entity: e.to_string(),
+                kind: format!("{:?}", kinds[0]),
+                name: names.pop(),
+                contents: strings(&store, e, "ContainerBlueprint:contents"),
+            }
+        })
+        .collect();
+    let viewport = EntityPath::from("/viewport");
+    let roots: Vec<String> = store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == viewport)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<RootContainer>("ViewportBlueprint:root_container".into())
+                .flat_map(|roots| roots.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|root| format!("/container/{}", uuid_text(root.0.bytes)))
+        .collect();
+    assert_eq!(roots.len(), 1, "one root container: {roots:?}");
+    let mut timelines = strings(
+        &store,
+        &EntityPath::from("/time_panel"),
+        "TimePanelBlueprint:timeline",
+    );
+    assert!(timelines.len() <= 1, "{timelines:?}");
+
+    Layout {
+        application_id: id.application_id().to_string(),
+        make_active: command.make_active,
+        make_default: command.make_default,
+        views,
+        containers,
+        root: roots[0].clone(),
+        timeline: timelines.pop(),
+    }
+}
+
+impl Layout {
+    pub fn container(&self, entity: &str) -> &Container {
+        self.containers
+            .iter()
+            .find(|c| c.entity == entity)
+            .unwrap_or_else(|| panic!("no container {entity}: {self:#?}"))
+    }
+
+    pub fn root(&self) -> &Container {
+        self.container(&self.root)
+    }
+
+    pub fn view(&self, entity: &str) -> &View {
+        self.views
+            .iter()
+            .find(|v| v.entity == entity)
+            .unwrap_or_else(|| panic!("no view {entity}: {self:#?}"))
+    }
+
+    pub fn titled(&self, title: &str) -> Vec<&View> {
+        self.views.iter().filter(|v| v.title == title).collect()
+    }
+}
+
+/// The `.rrd` files in a run's directory.
+pub fn trial_files(run_dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(run_dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", run_dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rrd"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The parent of every entity under `/metrics/` in the run's trial files,
+/// as text: where a view must be rooted to show it.
+pub fn metric_parents(run_dir: &Path) -> Vec<(EntityPath, String)> {
+    let files = trial_files(run_dir);
+    assert!(
+        !files.is_empty(),
+        "{} holds no trial file",
+        run_dir.display()
+    );
+    files
+        .iter()
+        .flat_map(|file| {
+            read(file)
+                .store
+                .all_entities_sorted()
+                .into_iter()
+                .filter(|e| e.to_string().starts_with("/metrics/"))
+                .map(|e| {
+                    let parent = e.parent().expect("a metric has a parent").to_string();
+                    (e, parent)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Rules 1 and 2, the blueprint held to the data: every metric entity of
+/// the run's trial files is under exactly one view's origin, and every
+/// view's origin has a metric entity under it.
+pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
+    let parents = metric_parents(run_dir);
+    assert!(!parents.is_empty(), "the run recorded no metric");
+    for (entity, parent) in &parents {
+        let rooted = layout.views.iter().filter(|v| v.origin == *parent).count();
+        assert_eq!(rooted, 1, "{entity} has {rooted} views: {layout:#?}");
+    }
+    for view in &layout.views {
+        assert!(
+            parents.iter().any(|(_, parent)| *parent == view.origin),
+            "the view {:?} at {} shows nothing",
+            view.title,
+            view.origin
+        );
+        assert_eq!(view.class, "TimeSeries", "{view:?}");
+    }
+}

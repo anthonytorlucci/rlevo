@@ -49,6 +49,7 @@
 //! # Ok::<(), rlevo_rerun::RerunError>(())
 //! ```
 
+mod blueprint;
 mod layer;
 mod registry;
 mod sink;

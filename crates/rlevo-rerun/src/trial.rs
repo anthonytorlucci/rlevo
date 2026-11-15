@@ -24,7 +24,7 @@ pub(crate) enum TrialKind {
 
 impl TrialKind {
     // No dots: rerun turns them into hyphens.
-    fn application_id(self) -> &'static str {
+    pub(crate) fn application_id(self) -> &'static str {
         match self {
             Self::Episodic => "rlevo-episodic",
             Self::Generation => "rlevo-generation",
@@ -177,7 +177,7 @@ pub(crate) fn metric_origin(
 /// `name` with every character a file name cannot safely hold replaced. An
 /// empty name becomes `_`: a file named from it would begin with a dot, and
 /// a shell's `*.rrd` passes over such a file.
-fn file_safe(name: &str) -> String {
+pub(crate) fn file_safe(name: &str) -> String {
     if name.is_empty() {
         return "_".to_string();
     }
