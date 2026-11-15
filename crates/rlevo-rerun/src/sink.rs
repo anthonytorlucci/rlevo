@@ -11,7 +11,7 @@ use rlevo_harness::reporter::{Boundary, Reporter};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
 
 use crate::registry::{self, RunState};
-use crate::trial::{TrialIdentity, TrialKind, TrialStream, sequence};
+use crate::trial::{TrialIdentity, TrialKind, TrialStream, env_name, sequence};
 
 /// Where a [`RerunSink`] writes and what it calls the run.
 ///
@@ -144,9 +144,11 @@ pub struct RerunSink {
     /// trials have said.
     kindless: Vec<Ended>,
     written: Vec<PathBuf>,
-    /// The environment IDs this run's suite has more than once.
-    repeated_envs: BTreeSet<String>,
-    metric_names: BTreeSet<String>,
+    /// The environment IDs of this run's suite, in its order.
+    env_ids: Vec<String>,
+    /// The metrics the run's recorded trials logged, each a name and its
+    /// phase, gathered as each trial is written.
+    metric_names: BTreeSet<(String, Option<&'static str>)>,
     histograms_skipped: BTreeSet<String>,
     failures: u64,
 }
@@ -175,7 +177,7 @@ impl RerunSink {
             seen_kind: None,
             kindless: Vec::new(),
             written: Vec::new(),
-            repeated_envs: BTreeSet::new(),
+            env_ids: Vec::new(),
             metric_names: BTreeSet::new(),
             histograms_skipped: BTreeSet::new(),
             failures: 0,
@@ -254,6 +256,7 @@ impl RerunSink {
         }
         entry.send_properties(stream, &ended.facts);
         entry.flush(stream);
+        self.metric_names.append(&mut entry.take_logged());
         self.failures += entry.failures();
         self.written.push(entry.path().to_path_buf());
     }
@@ -271,13 +274,7 @@ impl Reporter for RerunSink {
         self.metric_names.clear();
         self.histograms_skipped.clear();
         self.failures = 0;
-        let mut seen = BTreeSet::new();
-        self.repeated_envs = suite
-            .env_ids
-            .iter()
-            .filter(|id| !seen.insert(id.as_str()))
-            .cloned()
-            .collect();
+        self.env_ids.clone_from(&suite.env_ids);
         if !self.enabled {
             tracing::warn!(
                 target: "rlevo_rerun",
@@ -311,11 +308,10 @@ impl Reporter for RerunSink {
             run_id: run.id.clone(),
             suite: self.suite.clone(),
             label: self.config.run_label.clone(),
-            env_name: if self.repeated_envs.contains(&trial.env_id) {
-                format!("{}-{}", trial.key.env_idx, trial.env_id)
-            } else {
-                trial.env_id.clone()
-            },
+            // A suite whose list does not cover the trial's index names no
+            // environment there: the trial's own ID stands, unchanged.
+            env_name: env_name(&self.env_ids, trial.key.env_idx)
+                .unwrap_or_else(|| trial.env_id.clone()),
             env_id: trial.env_id.clone(),
             env_idx: trial.key.env_idx,
             trial_idx: trial.key.trial_idx,
@@ -401,10 +397,7 @@ impl Reporter for RerunSink {
                     continue;
                 }
             };
-            if !self.metric_names.contains(name) {
-                self.metric_names.insert(name.clone());
-            }
-            entry.log_scalar(stream, entry.metric_path(name, None), &times, value);
+            entry.log_metric(stream, name, None, &times, value);
         }
     }
 
@@ -471,9 +464,15 @@ impl Reporter for RerunSink {
         }
         // A view rooted at a metric shows everything below it, so a metric
         // whose name is another's prefix would draw the other's trials too.
-        for name in &self.metric_names {
+        // Names alone: one name under two phases is not its own prefix.
+        let names: BTreeSet<&str> = self
+            .metric_names
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        for name in &names {
             let below = format!("{name}/");
-            if let Some(longer) = self.metric_names.iter().find(|n| n.starts_with(&below)) {
+            if let Some(longer) = names.iter().find(|n| n.starts_with(&below)) {
                 tracing::warn!(
                     target: "rlevo_rerun",
                     metric = %name,
