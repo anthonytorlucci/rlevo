@@ -122,9 +122,11 @@ struct Ended {
 ///
 /// A run's files are in `<output_dir>/<run ID>/`, and the run ID is in the
 /// harness's report ([`BenchmarkReport::run_id`]): that is what joins a
-/// report's JSON to its recordings. One sink may record run after run. A
-/// run is no longer being recorded when the next begins or the sink is
-/// dropped.
+/// report's JSON to its recordings. At the suite's end the sink writes the
+/// run's blueprint beside them, `<run label>.rbl`, the layout the viewer
+/// opens the run's metrics in, when there is something to lay out. One sink
+/// may record run after run. A run is no longer being recorded when the next
+/// begins or the sink is dropped.
 #[derive(Debug)]
 pub struct RerunSink {
     config: RerunConfig,
@@ -192,6 +194,12 @@ impl RerunSink {
     /// trials ended. A trial that ended before any trial of the run had
     /// reached an episode or a generation is written when the suite ends,
     /// and listed then.
+    ///
+    /// Trial files only: the run's blueprint is not among them. It is
+    /// `<run directory>/<run label>.rbl`, the label cleaned as in a trial
+    /// file's name, and
+    /// [`viewer_instructions`](Self::viewer_instructions) names it when it
+    /// was written.
     #[must_use]
     pub fn files(&self) -> &[PathBuf] {
         &self.written
@@ -201,6 +209,20 @@ impl RerunSink {
     /// viewer at the version that wrote the files, and the command that opens
     /// the run's directory, which for a resumed run holds the files of the
     /// earlier run too. `None` before any trial has ended.
+    ///
+    /// When this run's blueprint was written, the open command names it
+    /// after the trial files:
+    ///
+    /// ```text
+    /// rerun --bind 127.0.0.1 <run directory>/*.rrd <run directory>/<run label>.rbl
+    /// ```
+    ///
+    /// When it was not (see the [crate docs](crate) for when), the command
+    /// opens the trial files alone and the viewer lays the run out itself.
+    /// The blueprint is written at the suite's end, so instructions read
+    /// before then do not name it. Each path is quoted for a POSIX shell
+    /// when it needs to be; the `*.rrd` stays outside the quotes, so the
+    /// shell still expands it.
     ///
     /// A viewer is only sure to open recordings of versions next to its own,
     /// so the install commands name the version exactly. The viewer is told
@@ -212,12 +234,16 @@ impl RerunSink {
         }
         let version = &self.sdk_version;
         let dir = self.run.as_ref()?.dir.display().to_string();
-        let quoted = shell_quoted(&dir);
+        let mut open = format!("rerun --bind 127.0.0.1 {}/*.rrd", shell_quoted(&dir));
+        if let Some(blueprint) = &self.blueprint {
+            open.push(' ');
+            open.push_str(&shell_quoted(&blueprint.display().to_string()));
+        }
         Some(format!(
             "wrote {} recordings to {dir} with rerun {version}\n\
              install the viewer:  cargo binstall rerun-cli@{version}\n\
              or build it:         cargo install rerun-cli --version ={version} --locked\n\
-             open the run:        rerun --bind 127.0.0.1 {quoted}/*.rrd",
+             open the run:        {open}",
             self.written.len()
         ))
     }
@@ -501,13 +527,6 @@ impl Reporter for RerunSink {
             self.finish(&ended, kind);
         }
         self.write_blueprint();
-        if let Some(path) = &self.blueprint {
-            tracing::debug!(
-                target: "rlevo_rerun",
-                path = %path.display(),
-                "wrote the run's blueprint"
-            );
-        }
         // A view rooted at a metric shows everything below it, so a metric
         // whose name is another's prefix would draw the other's trials too.
         // Names alone: one name under two phases is not its own prefix.

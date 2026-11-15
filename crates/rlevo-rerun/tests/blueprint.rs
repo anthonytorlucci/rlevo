@@ -92,21 +92,48 @@ fn play_episodic(sink: &mut RerunSink, trial: &TrialInfo) {
     );
 }
 
-/// A suite of `env_ids` with `trials` trials each, every one played and
-/// ended, then the suite's end. Returns the run's directory.
-fn run_episodic(dir: &Path, label: &str, env_ids: &[&str], trials: usize) -> PathBuf {
-    let mut sink = sink(dir, label);
-    sink.on_suite_start(&suite(RUN_ID, env_ids));
+/// Run `run_id` through `sink`: a suite of `env_ids` with `trials` trials
+/// each, every one played and ended, then the suite's end.
+fn record_episodic(sink: &mut RerunSink, run_id: &str, env_ids: &[&str], trials: usize) {
+    sink.on_suite_start(&suite(run_id, env_ids));
     for (env_idx, env_id) in env_ids.iter().enumerate() {
         for trial_idx in 0..trials {
             let trial = trial(env_idx, trial_idx, env_id);
             sink.on_trial_start(&trial);
-            play_episodic(&mut sink, &trial);
+            play_episodic(sink, &trial);
             sink.on_trial_end(&trial, &report(&trial));
         }
     }
-    suite_end(&mut sink);
+    suite_end(sink);
+}
+
+/// [`record_episodic`] with a new sink, under [`RUN_ID`]. Returns the run's
+/// directory.
+fn run_episodic(dir: &Path, label: &str, env_ids: &[&str], trials: usize) -> PathBuf {
+    let mut sink = sink(dir, label);
+    record_episodic(&mut sink, RUN_ID, env_ids, trials);
     dir.join(RUN_ID)
+}
+
+/// Run `run_id` through `sink` with one trial that ends before any episode:
+/// its file is written, and nothing says the run's kind.
+fn record_kindless(sink: &mut RerunSink, run_id: &str) {
+    sink.on_suite_start(&suite(run_id, &["cartpole"]));
+    let trial = trial(0, 0, "cartpole");
+    sink.on_trial_start(&trial);
+    sink.on_trial_end(&trial, &report(&trial));
+    suite_end(sink);
+}
+
+/// The command on the "open the run" line of `sink`'s instructions, the
+/// line's label and padding left out.
+fn open_command(sink: &RerunSink) -> String {
+    let how = sink.viewer_instructions().expect("a trial has ended");
+    let line = how.lines().last().expect("the instructions have lines");
+    line.strip_prefix("open the run:")
+        .unwrap_or_else(|| panic!("the last line opens the run: {how}"))
+        .trim_start()
+        .to_string()
 }
 
 fn parts(parts: &[&str]) -> EntityPath {
@@ -391,6 +418,104 @@ fn a_run_that_writes_no_trial_writes_no_blueprint() {
             "{run_id}"
         );
     }
+}
+
+/// Rule 10: after a run that wrote a blueprint, the open command names it
+/// after the trial files, at the path the documented rule gives, with the
+/// label cleaned. The temporary directory needs no quoting, so neither path
+/// is quoted.
+#[test]
+fn the_open_command_names_the_blueprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = sink(dir.path(), "my run/a");
+    record_episodic(&mut sink, RUN_ID, &["cartpole"], 1);
+
+    let blueprint = blueprint_file(dir.path(), RUN_ID, "my_run_a");
+    assert!(blueprint.exists(), "{}", blueprint.display());
+    assert_eq!(
+        open_command(&sink),
+        format!(
+            "rerun --bind 127.0.0.1 {}/*.rrd {}",
+            dir.path().join(RUN_ID).display(),
+            blueprint.display()
+        )
+    );
+}
+
+/// Rule 10: after a run that wrote no blueprint (no trial said its kind),
+/// the open command is the trial files alone.
+#[test]
+fn with_no_blueprint_the_open_command_is_the_trial_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = sink(dir.path(), "ppo");
+    record_kindless(&mut sink, RUN_ID);
+
+    assert_eq!(sink.files().len(), 1, "the trial is written");
+    assert!(!blueprint_file(dir.path(), RUN_ID, "ppo").exists());
+    let command = open_command(&sink);
+    assert_eq!(
+        command,
+        format!(
+            "rerun --bind 127.0.0.1 {}/*.rrd",
+            dir.path().join(RUN_ID).display()
+        )
+    );
+    assert!(!command.contains(".rbl"), "{command}");
+}
+
+/// Rule 10, a directory with a space in its name: the directory is quoted
+/// with `/*.rrd` outside the quotes, so the shell still expands it, and the
+/// blueprint, which has no glob, is quoted whole.
+#[test]
+fn the_open_command_quotes_a_spaced_directory_and_the_blueprint_whole() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("my runs");
+    let mut sink = sink(&dir, "my run");
+    record_episodic(&mut sink, RUN_ID, &["cartpole"], 1);
+
+    let blueprint = blueprint_file(&dir, RUN_ID, "my_run");
+    assert!(blueprint.exists(), "{}", blueprint.display());
+    assert_eq!(
+        open_command(&sink),
+        format!(
+            "rerun --bind 127.0.0.1 '{}'/*.rrd '{}'",
+            dir.join(RUN_ID).display(),
+            blueprint.display()
+        )
+    );
+}
+
+/// Rule 10, a sink reused: a second run that writes a trial and no
+/// blueprint does not name the first run's, which is still on disk.
+#[test]
+fn a_second_run_does_not_name_the_first_runs_blueprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = sink(dir.path(), "ppo");
+    record_episodic(&mut sink, RUN_ID, &["cartpole"], 1);
+    // The first run names its own.
+    assert_eq!(
+        open_command(&sink),
+        format!(
+            "rerun --bind 127.0.0.1 {}/*.rrd {}",
+            dir.path().join(RUN_ID).display(),
+            blueprint_file(dir.path(), RUN_ID, "ppo").display()
+        )
+    );
+
+    let second = "00000000000000b2";
+    record_kindless(&mut sink, second);
+
+    assert!(blueprint_file(dir.path(), RUN_ID, "ppo").exists());
+    assert!(!blueprint_file(dir.path(), second, "ppo").exists());
+    let command = open_command(&sink);
+    assert_eq!(
+        command,
+        format!(
+            "rerun --bind 127.0.0.1 {}/*.rrd",
+            dir.path().join(second).display()
+        )
+    );
+    assert!(!command.contains(".rbl"), "{command}");
 }
 
 /// Rule 11: the blueprint is the application's default, not made active,

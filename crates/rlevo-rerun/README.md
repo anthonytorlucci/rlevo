@@ -10,8 +10,9 @@ harness.
 **Unreleased.** `RerunSink` records a run's metrics: every episode's return
 and length, every metric an agent or a generation loop reports, each trial's
 identity and build, and an entry for a trial that errored. With `UpdateLayer`
-installed it also records per-update statistics, such as PPO's losses. Frames
-and a default layout are not written yet.
+installed it also records per-update statistics, such as PPO's losses. It
+writes a default layout for the metrics. Environment frames are not recorded
+yet.
 
 `rlevo-rerun` is the one crate in the workspace that depends on rerun. The
 harness (`rlevo-harness`) reports a run through its `Reporter` trait and
@@ -39,9 +40,12 @@ if let Some(how) = sink.viewer_instructions() {
 
 A run writes one file per trial into `runs/<run ID>/`, all under one
 recording ID, so the viewer shows them as one recording. The run ID is in the
-harness's report (`BenchmarkReport::run_id`). One sink records run after run,
-each in its own directory. `viewer_instructions` names the viewer version
-that wrote the files and the command that opens them.
+harness's report (`BenchmarkReport::run_id`). Beside the trial files, at the
+suite's end, it writes the run's blueprint, `runs/<run ID>/ppo.rbl`: a tab per
+environment and a view per metric, with every seed overlaid. One sink records
+run after run, each in its own directory. `viewer_instructions` names the
+viewer version that wrote the files and the command that opens them, with
+the blueprint when one was written.
 
 ## Versions
 
