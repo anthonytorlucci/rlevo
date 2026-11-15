@@ -529,3 +529,39 @@ fn the_blueprint_is_the_default_and_not_active() {
     assert!(!layout.make_active);
     assert!(layout.make_default);
 }
+
+/// Every view shows the whole run. Left to the viewer, a time-series view
+/// whose data spans more than 2,000 steps opens on the 1,000 either side of
+/// the time cursor: a run that trains and then evaluates opens with every
+/// training curve empty. So each view names its own range, in a run long
+/// enough for the viewer's rule to apply and in one that is not.
+#[test]
+fn every_view_shows_the_whole_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = sink(dir.path(), "ppo");
+    sink.on_suite_start(&suite(RUN_ID, &["cartpole", "pendulum"]));
+    for (env_idx, env) in ["cartpole", "pendulum"].into_iter().enumerate() {
+        let trial = trial(env_idx, 0, env);
+        sink.on_trial_start(&trial);
+        for (index, step) in [(0_usize, 10_u64), (1, 4_000), (2, 9_000)] {
+            sink.on_metrics(
+                &trial,
+                Boundary::TrainingEpisode { index, step },
+                &[scalar("rl/loss", 1.0)],
+            );
+        }
+        sink.on_trial_end(&trial, &report(&trial));
+    }
+    suite_end(&mut sink);
+
+    let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
+    assert_eq!(layout.views.len(), 2);
+    for view in &layout.views {
+        assert_eq!(
+            view.time_ranges,
+            [rerun::external::re_types_core::encodings::TimeRange::EVERYTHING],
+            "{view:?}"
+        );
+    }
+    assert_views_match_data(&layout, &dir.path().join(RUN_ID));
+}

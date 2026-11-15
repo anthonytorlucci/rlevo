@@ -3,14 +3,43 @@
 //! A tab per environment, and in it a grid of one time-series view per
 //! metric, each rooted where every trial of that environment logs the
 //! metric, so the trials' seeds overlay. What is laid out ([`layout`]) is
-//! kept apart from writing it ([`write`]), so it is tested without a file.
+//! kept apart from writing it ([`write()`]), so it is tested without a file.
+//!
+//! # Why the store is written by hand
+//!
+//! rerun has builders for a blueprint (`rerun::blueprint::Blueprint` and
+//! its views and containers), and this module does not use them, because
+//! of one setting they cannot make. A time-series view that names no range
+//! for its time axis shows, once its data spans more than 2,000 ticks of a
+//! sequence timeline, only the 1,000 ticks either side of the time cursor:
+//! a run of 8,000 training steps opens on its last thousand, with every
+//! training curve empty. The range is a property of the view, logged
+//! beside it in the blueprint store, and at rerun 0.43 the builders have no
+//! setter for it and no way to add to the store they write.
+//!
+//! So [`store`] logs the store's entities itself, as the builders do
+//! inside: each view, its contents and its time axis, each container, the
+//! viewport's root and the time panel. The archetypes are rerun's own
+//! (`rerun::external::re_sdk_types`), so a name rerun changes is a compile
+//! error here. rerun marks them unstable; they are the one part of this
+//! crate that follows rerun's blueprint data model, not its builders.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use rerun::blueprint::{
-    Blueprint, BlueprintActivation, ContainerLike, Grid, Tabs, TimePanel, TimeSeriesView,
+use rerun::external::re_log_msg::{BlueprintActivationCommand, LogMsg};
+use rerun::external::re_log_types::RecordingId;
+use rerun::external::re_sdk_types::blueprint::archetypes::{
+    ContainerBlueprint, TimeAxis, TimePanelBlueprint, ViewBlueprint, ViewContents,
+    ViewportBlueprint,
 };
+use rerun::external::re_sdk_types::blueprint::components::{
+    ContainerKind, IncludedContent, QueryExpression, RootContainer, TimeRange, TimelineName,
+    ViewClass,
+};
+use rerun::external::re_sdk_types::components::Name;
+use rerun::external::re_sdk_types::encodings::Uuid;
+use rerun::external::re_types_core::encodings::TimeRange as Range;
 use rerun::{EntityPath, RecordingStreamBuilder};
 
 use crate::trial::{TrialKind, metric_origin};
@@ -46,6 +75,8 @@ pub(crate) enum Error {
     Stream(rerun::RecordingStreamError),
     /// What was sent could not be written to the file.
     Flush(rerun::sink::SinkFlushError),
+    /// rerun recorded nothing of the blueprint, as when it is switched off.
+    Nothing,
 }
 
 impl std::fmt::Display for Error {
@@ -53,6 +84,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Stream(error) => error.fmt(f),
             Self::Flush(error) => error.fmt(f),
+            Self::Nothing => f.write_str("rerun recorded nothing of the blueprint"),
         }
     }
 }
@@ -122,25 +154,112 @@ fn timeline(kind: TrialKind) -> &'static str {
     }
 }
 
-/// `layout` as rerun's blueprint: a tab per environment, or, with one
-/// environment, its grid alone.
-fn blueprint(kind: TrialKind, layout: Vec<EnvLayout>) -> Blueprint {
-    let mut grids: Vec<Grid> = layout
-        .into_iter()
-        .map(|env| {
-            let views = env.views.into_iter().map(|view| {
-                TimeSeriesView::new(view.title)
-                    .with_origin(view.origin)
-                    .into()
-            });
-            Grid::new(views).with_name(env.name)
-        })
-        .collect();
-    let root: ContainerLike = match grids.pop() {
-        Some(only) if grids.is_empty() => only.into(),
-        last => Tabs::new(grids.into_iter().chain(last).map(Into::into)).into(),
+/// An ID for a view or a container, from what it is: the same layout has
+/// the same IDs in every file, and two views that differ in anything have
+/// different ones. rerun's builders draw theirs at random; nothing reads
+/// an ID but the store that holds it.
+fn id(parts: &[&str]) -> [u8; 16] {
+    // FNV-1a, twice, from two starting values: 128 bits with no dependency.
+    let hash = |mut state: u64| {
+        for part in parts {
+            for byte in part.bytes().chain([0xff]) {
+                state = (state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        state
     };
-    Blueprint::new(root).with_time_panel(TimePanel::new().with_timeline(timeline(kind)))
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&hash(0xcbf2_9ce4_8422_2325).to_be_bytes());
+    bytes[8..].copy_from_slice(&hash(0x6c62_272e_07bb_0142).to_be_bytes());
+    bytes
+}
+
+/// `id` as rerun writes one in an entity path: hyphenated lowercase hex.
+fn hyphenated(id: [u8; 16]) -> String {
+    let hex = format!("{:032x}", u128::from_be_bytes(id));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+/// The blueprint store of `layout`, as the messages that make it up: a tab
+/// per environment, or, with one environment, its grid alone. See the
+/// [module docs](self) for why it is written entity by entity.
+fn store(
+    kind: TrialKind,
+    label: &str,
+    layout: &[EnvLayout],
+) -> Result<Vec<LogMsg>, rerun::RecordingStreamError> {
+    let application = kind.application_id();
+    let (blueprint, messages) = RecordingStreamBuilder::new(application)
+        .recording_id(RecordingId::random())
+        .blueprint()
+        .memory()?;
+    // The viewer reads a blueprint's rows on this timeline.
+    blueprint.set_time_sequence("blueprint", 0);
+
+    let mut grids = Vec::new();
+    for env in layout {
+        let mut views = Vec::new();
+        for view in &env.views {
+            let path = format!(
+                "view/{}",
+                hyphenated(id(&["view", application, label, &env.name, &view.title]))
+            );
+            blueprint.log(
+                format!("{path}/ViewContents"),
+                &ViewContents::new([QueryExpression("$origin/**".into())]),
+            )?;
+            blueprint.log(
+                path.clone(),
+                &ViewBlueprint::new(ViewClass("TimeSeries".into()))
+                    .with_display_name(Name(view.title.clone().into()))
+                    .with_space_origin(view.origin.to_string()),
+            )?;
+            // The whole run, not the viewer's window around the cursor.
+            blueprint.log(
+                format!("{path}/TimeAxis"),
+                &TimeAxis::new().with_view_range(TimeRange(Range::EVERYTHING)),
+            )?;
+            views.push(IncludedContent(format!("/{path}").into()));
+        }
+        let grid = id(&["grid", application, label, &env.name]);
+        blueprint.log(
+            format!("container/{}", hyphenated(grid)),
+            &ContainerBlueprint::new(ContainerKind::Grid)
+                .with_display_name(Name(env.name.clone().into()))
+                .with_contents(views),
+        )?;
+        grids.push(grid);
+    }
+
+    let root = if let [only] = grids[..] {
+        only
+    } else {
+        let tabs = id(&["tabs", application, label]);
+        let contents = grids
+            .iter()
+            .map(|grid| IncludedContent(format!("/container/{}", hyphenated(*grid)).into()));
+        blueprint.log(
+            format!("container/{}", hyphenated(tabs)),
+            &ContainerBlueprint::new(ContainerKind::Tabs).with_contents(contents),
+        )?;
+        tabs
+    };
+    blueprint.log(
+        "viewport",
+        &ViewportBlueprint::new().with_root_container(RootContainer(Uuid { bytes: root })),
+    )?;
+    blueprint.log(
+        "time_panel",
+        &TimePanelBlueprint::new().with_timeline(TimelineName(timeline(kind).into())),
+    )?;
+    Ok(messages.take())
 }
 
 /// Writes the blueprint of a run of `kind` to `path`: for each of
@@ -154,20 +273,28 @@ pub(crate) fn write(
     env_names: &[String],
     names: &BTreeSet<(String, Option<&'static str>)>,
 ) -> Result<(), Error> {
-    let blueprint = blueprint(kind, layout(label, env_names, names));
+    let messages = store(kind, label, &layout(label, env_names, names)).map_err(Error::Stream)?;
+    // Before the file is opened: with rerun switched off there is no store,
+    // and no file is left behind for it.
+    let blueprint_id = messages
+        .iter()
+        .find_map(|message| match message {
+            LogMsg::SetStoreInfo(info) => Some(info.info.store_id.clone()),
+            _ => None,
+        })
+        .ok_or(Error::Nothing)?;
     let stream = RecordingStreamBuilder::new(kind.application_id())
         .blueprint()
         .save(path)
         .map_err(Error::Stream)?;
-    blueprint
-        .send(
-            &stream,
-            BlueprintActivation {
-                make_active: false,
-                make_default: true,
-            },
-        )
-        .map_err(Error::Stream)?;
+    stream.send_blueprint(
+        messages,
+        BlueprintActivationCommand {
+            blueprint_id,
+            make_active: false,
+            make_default: true,
+        },
+    );
     stream.flush_blocking().map_err(Error::Flush)
 }
 
@@ -180,6 +307,37 @@ mod tests {
             .iter()
             .map(|&(name, phase)| (name.to_string(), phase))
             .collect()
+    }
+
+    /// An ID is its parts and nothing else: the same again for the same
+    /// parts, another for any other, and not the same for two splittings of
+    /// one text.
+    #[test]
+    fn an_id_is_fixed_by_its_parts() {
+        let view = id(&["view", "rlevo-episodic", "ppo", "cartpole", "rl/loss"]);
+        assert_eq!(
+            view,
+            id(&["view", "rlevo-episodic", "ppo", "cartpole", "rl/loss"])
+        );
+        for other in [
+            id(&["view", "rlevo-episodic", "ppo", "cartpole", "rl/entropy"]),
+            id(&["view", "rlevo-episodic", "ppo", "pendulum", "rl/loss"]),
+            id(&["view", "rlevo-generation", "ppo", "cartpole", "rl/loss"]),
+            id(&["grid", "rlevo-episodic", "ppo", "cartpole", "rl/loss"]),
+            id(&["view", "rlevo-episodic", "ppoc", "artpole", "rl/loss"]),
+        ] {
+            assert_ne!(view, other);
+        }
+        assert_ne!(view[..8], view[8..], "the two halves are two hashes");
+    }
+
+    #[test]
+    fn an_id_is_written_as_hyphenated_lowercase_hex() {
+        let mut bytes = [0; 16];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = 0xa0 + u8::try_from(index).expect("below 16");
+        }
+        assert_eq!(hyphenated(bytes), "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf");
     }
 
     #[test]

@@ -47,7 +47,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     metric the trials logged, where that environment's trials overlay;
     episode return and length come first, each split into training and
     evaluation. The viewer opens on `step`, or on `generation` for a
-    generation run. It is sent as the application's default layout, not
+    generation run, with every view on the whole run and not on the
+    viewer's own window of 1,000 steps either side of the time cursor. It
+    is sent as the application's default layout, not
     made active, so a layout the researcher has changed in the viewer
     stands and the viewer's reset to default brings this one back. No
     blueprint is written for a run in which no trial reached an episode or

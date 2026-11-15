@@ -152,6 +152,13 @@ pub struct View {
     /// The origin as the blueprint holds it: an entity path's text.
     pub origin: String,
     pub class: String,
+    /// What the view shows, as its query expressions
+    /// (`/view/<id>/ViewContents`).
+    pub contents: Vec<String>,
+    /// The view ranges the blueprint gives the view's time axis
+    /// (`/view/<id>/TimeAxis`): none when it leaves the range to the
+    /// viewer, which then shows a window around the time cursor.
+    pub time_ranges: Vec<rerun::external::re_types_core::encodings::TimeRange>,
 }
 
 /// A container of a blueprint: its entity (`/container/<id>`), kind
@@ -198,6 +205,27 @@ fn one_string(store: &ChunkStore, entity: &EntityPath, component: &'static str) 
     let mut all = strings(store, entity, component);
     assert_eq!(all.len(), 1, "{entity} {component}: {all:?}");
     all.remove(0)
+}
+
+/// The view ranges a view's time axis (`<view>/TimeAxis`) is given.
+fn time_ranges(
+    store: &ChunkStore,
+    view: &EntityPath,
+) -> Vec<rerun::external::re_types_core::encodings::TimeRange> {
+    let axis = view.join(&EntityPath::from("TimeAxis"));
+    store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == axis)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::blueprint::components::TimeRange>(
+                    "TimeAxis:view_range".into(),
+                )
+                .flat_map(|ranges| ranges.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|range| range.0)
+        .collect()
 }
 
 /// A UUID's bytes as rerun writes the UUID in an entity path.
@@ -253,6 +281,12 @@ pub fn read_blueprint(path: &Path) -> Layout {
             title: one_string(&store, e, "ViewBlueprint:display_name"),
             origin: one_string(&store, e, "ViewBlueprint:space_origin"),
             class: one_string(&store, e, "ViewBlueprint:class_identifier"),
+            contents: strings(
+                &store,
+                &e.join(&EntityPath::from("ViewContents")),
+                "ViewContents:query",
+            ),
+            time_ranges: time_ranges(&store, e),
         })
         .collect();
     let containers = under("container")
@@ -388,5 +422,16 @@ pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
             view.origin
         );
         assert_eq!(view.class, "TimeSeries", "{view:?}");
+        // Everything below the origin: the trials are its children, so the
+        // origin alone would show nothing.
+        assert_eq!(view.contents, ["$origin/**"], "{view:?}");
+        // The whole run. A view that leaves its range to the viewer opens,
+        // on a run longer than 2,000 steps, on the 1,000 either side of the
+        // time cursor, with its training curve out of sight.
+        assert_eq!(
+            view.time_ranges,
+            [rerun::external::re_types_core::encodings::TimeRange::EVERYTHING],
+            "{view:?}"
+        );
     }
 }

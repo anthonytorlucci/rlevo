@@ -55,7 +55,10 @@
 //! each split into a training view and an evaluation view, and the other
 //! metrics follow in order of name. A suite of one environment is shown as
 //! its grid alone, with no tabs. The viewer opens on the `step` timeline, or
-//! on `generation` for a generation run. The command that
+//! on `generation` for a generation run, and every view shows the whole run:
+//! left to itself, the viewer shows a time series longer than 2,000 steps as
+//! the 1,000 either side of the time cursor, which for a run that trains and
+//! then evaluates is a view of no training at all. The command that
 //! [`RerunSink::viewer_instructions`] gives for opening the run names the
 //! file.
 //!
