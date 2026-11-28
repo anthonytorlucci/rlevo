@@ -70,7 +70,7 @@ struct EnvLayout {
 
 /// Why a blueprint could not be written.
 #[derive(Debug)]
-pub(crate) enum Error {
+pub(crate) enum BlueprintError {
     /// The file could not be opened, or the blueprint could not be sent.
     Stream(rerun::RecordingStreamError),
     /// What was sent could not be written to the file.
@@ -79,7 +79,7 @@ pub(crate) enum Error {
     Nothing,
 }
 
-impl std::fmt::Display for Error {
+impl std::fmt::Display for BlueprintError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Stream(error) => error.fmt(f),
@@ -272,8 +272,9 @@ pub(crate) fn write(
     label: &str,
     env_names: &[String],
     names: &BTreeSet<(String, Option<&'static str>)>,
-) -> Result<(), Error> {
-    let messages = store(kind, label, &layout(label, env_names, names)).map_err(Error::Stream)?;
+) -> Result<(), BlueprintError> {
+    let messages =
+        store(kind, label, &layout(label, env_names, names)).map_err(BlueprintError::Stream)?;
     // Before the file is opened: with rerun switched off there is no store,
     // and no file is left behind for it.
     let blueprint_id = messages
@@ -282,11 +283,11 @@ pub(crate) fn write(
             LogMsg::SetStoreInfo(info) => Some(info.info.store_id.clone()),
             _ => None,
         })
-        .ok_or(Error::Nothing)?;
+        .ok_or(BlueprintError::Nothing)?;
     let stream = RecordingStreamBuilder::new(kind.application_id())
         .blueprint()
         .save(path)
-        .map_err(Error::Stream)?;
+        .map_err(BlueprintError::Stream)?;
     stream.send_blueprint(
         messages,
         BlueprintActivationCommand {
@@ -295,7 +296,7 @@ pub(crate) fn write(
             make_default: true,
         },
     );
-    stream.flush_blocking().map_err(Error::Flush)
+    stream.flush_blocking().map_err(BlueprintError::Flush)
 }
 
 #[cfg(test)]
