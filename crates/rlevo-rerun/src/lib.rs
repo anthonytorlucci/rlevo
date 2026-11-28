@@ -32,9 +32,83 @@
 //! - a status entry, when the trial ended in an error.
 //!
 //! Values sit at `/metrics/<metric>/<run label>/<environment>/<trial>`, the
-//! metric first, so one view rooted at a metric overlays every trial. The
-//! environment is its ID; in a suite that has one ID more than once, each of
-//! those is `<environment index>-<ID>`, so the two do not share a path.
+//! metric first, so one view rooted at a metric overlays every trial.
+//! Episode return and length have their phase, `train` or `eval`, after the
+//! metric. The environment is its ID; in a suite that has one ID more than
+//! once, each of those is `<environment index>-<ID>`, so the two do not
+//! share a path.
+//!
+//! ## The run's blueprint
+//!
+//! At the suite's end the sink also writes the run's blueprint, the layout
+//! the viewer opens the run's metrics in:
+//!
+//! ```text
+//! <output dir>/<run ID>/<run label>.rbl
+//! ```
+//!
+//! with the label cleaned as in the trial files' names. It has a tab per
+//! environment, named for it, and in each tab a grid of one time-series view
+//! per metric the run's trials logged, update statistics among them. A view
+//! is rooted at its metric's path less the trial index, so that
+//! environment's trials overlay in it. Episode return and length come first,
+//! each split into a training view and an evaluation view, and the other
+//! metrics follow in order of name. A suite of one environment is shown as
+//! its grid alone, with no tabs. The viewer opens on the `step` timeline, or
+//! on `generation` for a generation run, and every view shows the whole run:
+//! left to itself, the viewer shows a time series longer than 2,000 steps as
+//! the 1,000 either side of the time cursor, which for a run that trains and
+//! then evaluates is a view of no training at all.
+//!
+//! The command that [`RerunSink::viewer_instructions`] gives for opening
+//! the run sends the trial files and the blueprint to the viewer on its
+//! standard input, and that is the way to open them together. Named as
+//! arguments, the files go through the viewer's local catalog, where the
+//! layout applies only if the blueprint happens to be registered before the
+//! first recording starts to stream.
+//!
+//! The blueprint is the application's default layout, and is not forced on
+//! the viewer as the active one. A layout the researcher has changed in the
+//! viewer is kept when the run is opened again, and the viewer's "Reset to
+//! default blueprint" brings this one back. The entry beside it, "Reset to
+//! heuristic blueprint", gives the viewer's own layout instead.
+//!
+//! No blueprint is written for a run in which no trial reached an episode or
+//! a generation, since nothing then says which application the run belongs
+//! to; for a run in which this process wrote no trial, so a resumed run with
+//! nothing left to do keeps the earlier file; or for a run whose trials
+//! logged no metric. Without one, the viewer lays the run out itself.
+//!
+//! It has two limits:
+//!
+//! - The viewer keeps one default blueprint per application ID, not per
+//!   recording, and every episodic run has the same application ID, as
+//!   every generation run has another. So of two sinks with different labels
+//!   on one run, or of two runs opened together, the blueprint loaded last is
+//!   the one in effect. Comparing two labels in one view is an edit the
+//!   researcher makes in the viewer.
+//! - Every environment gets a view for every metric any trial of the run
+//!   logged, so a metric that one environment never logged is an empty view
+//!   in that environment's tab.
+//!
+//! # What it touches
+//!
+//! The sink writes files, and only in the output directory it was given:
+//! the trial files and the blueprint. It opens no network connection and
+//! starts no server and no viewer. [`RerunSink::viewer_instructions`]
+//! returns the command that opens a run as text; running it is the
+//! researcher's act, and the command tells the viewer to listen on this
+//! machine alone.
+//!
+//! Two things to know all the same:
+//!
+//! - A recording holds what the harness reported of the run: its metrics,
+//!   each trial's seed, and the build's version, platform and git commit.
+//!   Whoever can read the directory, or is sent a file, can read those.
+//! - The rerun SDK this crate links contains rerun's network client and its
+//!   analytics crate. The sink calls neither. The viewer is a separate
+//!   program with settings of its own, usage analytics among them
+//!   (`rerun analytics`).
 //!
 //! # Examples
 //!
@@ -49,6 +123,7 @@
 //! # Ok::<(), rlevo_rerun::RerunError>(())
 //! ```
 
+mod blueprint;
 mod layer;
 mod registry;
 mod sink;

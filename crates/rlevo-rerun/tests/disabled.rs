@@ -80,6 +80,8 @@ fn a_disabled_rerun_records_nothing_and_reports_nothing() {
 
     assert_eq!(sink.files(), Vec::<std::path::PathBuf>::new());
     assert_eq!(sink.viewer_instructions(), None);
+    // No blueprint either: nothing was recorded to lay out.
+    assert!(!dir.path().join("00000000000000d0").join("ppo.rbl").exists());
     let written: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(written.is_empty(), "{written:?}");
 }

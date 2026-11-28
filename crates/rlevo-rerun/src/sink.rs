@@ -10,8 +10,9 @@ use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, TrialReport};
 use rlevo_harness::reporter::{Boundary, Reporter};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
 
+use crate::blueprint;
 use crate::registry::{self, RunState};
-use crate::trial::{TrialIdentity, TrialKind, TrialStream, sequence};
+use crate::trial::{TrialIdentity, TrialKind, TrialStream, env_name, file_safe, sequence};
 
 /// Where a [`RerunSink`] writes and what it calls the run.
 ///
@@ -121,9 +122,11 @@ struct Ended {
 ///
 /// A run's files are in `<output_dir>/<run ID>/`, and the run ID is in the
 /// harness's report ([`BenchmarkReport::run_id`]): that is what joins a
-/// report's JSON to its recordings. One sink may record run after run. A
-/// run is no longer being recorded when the next begins or the sink is
-/// dropped.
+/// report's JSON to its recordings. At the suite's end the sink writes the
+/// run's blueprint beside them, `<run label>.rbl`, the layout the viewer
+/// opens the run's metrics in, when there is something to lay out. One sink
+/// may record run after run. A run is no longer being recorded when the next
+/// begins or the sink is dropped.
 #[derive(Debug)]
 pub struct RerunSink {
     config: RerunConfig,
@@ -144,9 +147,13 @@ pub struct RerunSink {
     /// trials have said.
     kindless: Vec<Ended>,
     written: Vec<PathBuf>,
-    /// The environment IDs this run's suite has more than once.
-    repeated_envs: BTreeSet<String>,
-    metric_names: BTreeSet<String>,
+    /// The environment IDs of this run's suite, in its order.
+    env_ids: Vec<String>,
+    /// The metrics the run's recorded trials logged, each a name and its
+    /// phase, gathered as each trial is written.
+    metric_names: BTreeSet<(String, Option<&'static str>)>,
+    /// The run's blueprint, once it is written at the suite's end.
+    blueprint: Option<PathBuf>,
     histograms_skipped: BTreeSet<String>,
     failures: u64,
 }
@@ -175,8 +182,9 @@ impl RerunSink {
             seen_kind: None,
             kindless: Vec::new(),
             written: Vec::new(),
-            repeated_envs: BTreeSet::new(),
+            env_ids: Vec::new(),
             metric_names: BTreeSet::new(),
+            blueprint: None,
             histograms_skipped: BTreeSet::new(),
             failures: 0,
         })
@@ -186,6 +194,12 @@ impl RerunSink {
     /// trials ended. A trial that ended before any trial of the run had
     /// reached an episode or a generation is written when the suite ends,
     /// and listed then.
+    ///
+    /// Trial files only: the run's blueprint is not among them. It is
+    /// `<run directory>/<run label>.rbl`, the label cleaned as in a trial
+    /// file's name, and
+    /// [`viewer_instructions`](Self::viewer_instructions) names it when it
+    /// was written.
     #[must_use]
     pub fn files(&self) -> &[PathBuf] {
         &self.written
@@ -195,6 +209,27 @@ impl RerunSink {
     /// viewer at the version that wrote the files, and the command that opens
     /// the run's directory, which for a resumed run holds the files of the
     /// earlier run too. `None` before any trial has ended.
+    ///
+    /// When this run's blueprint was written, the open command sends the
+    /// trial files and the blueprint to the viewer on its standard input:
+    ///
+    /// ```text
+    /// cat <run directory>/*.rrd <run directory>/<run label>.rbl | rerun --bind 127.0.0.1 -
+    /// ```
+    ///
+    /// The pipe is what makes the layout apply. Given the same files as
+    /// arguments, the viewer loads each through its local catalog, and the
+    /// blueprint takes effect only if the catalog has registered it before
+    /// the first recording starts to stream, which is a matter of timing.
+    /// One stream on standard input has no such order to lose.
+    ///
+    /// When no blueprint was written (see the [crate docs](crate) for
+    /// when), the command names the trial files as arguments and the viewer
+    /// lays the run out itself. The blueprint is written at the suite's
+    /// end, so instructions read before then do not name it. Each path is
+    /// quoted for a POSIX shell when it needs to be; the `*.rrd` stays
+    /// outside the quotes, so the shell still expands it. The piped command
+    /// needs such a shell, for `cat` and the pipe.
     ///
     /// A viewer is only sure to open recordings of versions next to its own,
     /// so the install commands name the version exactly. The viewer is told
@@ -206,12 +241,22 @@ impl RerunSink {
         }
         let version = &self.sdk_version;
         let dir = self.run.as_ref()?.dir.display().to_string();
-        let quoted = shell_quoted(&dir);
+        let files = format!("{}/*.rrd", shell_quoted(&dir));
+        let open = match &self.blueprint {
+            // One stream on standard input: as arguments, the viewer's
+            // catalog may register the blueprint after the first recording
+            // has started to stream, and then it applies no layout.
+            Some(blueprint) => format!(
+                "cat {files} {} | rerun --bind 127.0.0.1 -",
+                shell_quoted(&blueprint.display().to_string())
+            ),
+            None => format!("rerun --bind 127.0.0.1 {files}"),
+        };
         Some(format!(
             "wrote {} recordings to {dir} with rerun {version}\n\
              install the viewer:  cargo binstall rerun-cli@{version}\n\
              or build it:         cargo install rerun-cli --version ={version} --locked\n\
-             open the run:        rerun --bind 127.0.0.1 {quoted}/*.rrd",
+             open the run:        {open}",
             self.written.len()
         ))
     }
@@ -254,8 +299,42 @@ impl RerunSink {
         }
         entry.send_properties(stream, &ended.facts);
         entry.flush(stream);
+        self.metric_names.append(&mut entry.take_logged());
         self.failures += entry.failures();
         self.written.push(entry.path().to_path_buf());
+    }
+
+    /// Writes the run's blueprint, `<run directory>/<label>.rbl`, with the
+    /// label cleaned as a trial file's is, and notes where.
+    ///
+    /// Not when nothing says the run's kind, which its application ID
+    /// follows; not when this process recorded no trial of the run, so a
+    /// resumed run that wrote nothing leaves the earlier blueprint as it
+    /// was; and not when there is no run, or nothing to lay out: a suite
+    /// that names no environment, or trials that logged no metric. A
+    /// blueprint of empty grids would stand in for the viewer's own layout
+    /// and show less than it.
+    fn write_blueprint(&mut self) {
+        let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
+            return;
+        };
+        if self.written.is_empty() || self.env_ids.is_empty() || self.metric_names.is_empty() {
+            return;
+        }
+        let env_names: Vec<String> = (0..self.env_ids.len())
+            .filter_map(|index| env_name(&self.env_ids, index))
+            .collect();
+        let label = &self.config.run_label;
+        let path = run.dir.join(format!("{}.rbl", file_safe(label)));
+        match blueprint::write(&path, kind, label, &env_names, &self.metric_names) {
+            Ok(()) => self.blueprint = Some(path),
+            Err(error) => tracing::warn!(
+                target: "rlevo_rerun",
+                path = %path.display(),
+                %error,
+                "could not write the run's blueprint; the viewer lays the run out itself"
+            ),
+        }
     }
 }
 
@@ -269,15 +348,10 @@ impl Reporter for RerunSink {
         self.kindless.clear();
         self.written.clear();
         self.metric_names.clear();
+        self.blueprint = None;
         self.histograms_skipped.clear();
         self.failures = 0;
-        let mut seen = BTreeSet::new();
-        self.repeated_envs = suite
-            .env_ids
-            .iter()
-            .filter(|id| !seen.insert(id.as_str()))
-            .cloned()
-            .collect();
+        self.env_ids.clone_from(&suite.env_ids);
         if !self.enabled {
             tracing::warn!(
                 target: "rlevo_rerun",
@@ -311,11 +385,10 @@ impl Reporter for RerunSink {
             run_id: run.id.clone(),
             suite: self.suite.clone(),
             label: self.config.run_label.clone(),
-            env_name: if self.repeated_envs.contains(&trial.env_id) {
-                format!("{}-{}", trial.key.env_idx, trial.env_id)
-            } else {
-                trial.env_id.clone()
-            },
+            // A suite whose list does not cover the trial's index names no
+            // environment there: the trial's own ID stands, unchanged.
+            env_name: env_name(&self.env_ids, trial.key.env_idx)
+                .unwrap_or_else(|| trial.env_id.clone()),
             env_id: trial.env_id.clone(),
             env_idx: trial.key.env_idx,
             trial_idx: trial.key.trial_idx,
@@ -401,10 +474,7 @@ impl Reporter for RerunSink {
                     continue;
                 }
             };
-            if !self.metric_names.contains(name) {
-                self.metric_names.insert(name.clone());
-            }
-            entry.log_scalar(stream, entry.metric_path(name, None), &times, value);
+            entry.log_metric(stream, name, None, &times, value);
         }
     }
 
@@ -469,11 +539,18 @@ impl Reporter for RerunSink {
         for ended in std::mem::take(&mut self.kindless) {
             self.finish(&ended, kind);
         }
+        self.write_blueprint();
         // A view rooted at a metric shows everything below it, so a metric
         // whose name is another's prefix would draw the other's trials too.
-        for name in &self.metric_names {
+        // Names alone: one name under two phases is not its own prefix.
+        let names: BTreeSet<&str> = self
+            .metric_names
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        for name in &names {
             let below = format!("{name}/");
-            if let Some(longer) = self.metric_names.iter().find(|n| n.starts_with(&below)) {
+            if let Some(longer) = names.iter().find(|n| n.starts_with(&below)) {
                 tracing::warn!(
                     target: "rlevo_rerun",
                     metric = %name,

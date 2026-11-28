@@ -1,5 +1,6 @@
 //! One trial's recording: its file, its stream, and where its values go.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +24,7 @@ pub(crate) enum TrialKind {
 
 impl TrialKind {
     // No dots: rerun turns them into hyphens.
-    fn application_id(self) -> &'static str {
+    pub(crate) fn application_id(self) -> &'static str {
         match self {
             Self::Episodic => "rlevo-episodic",
             Self::Generation => "rlevo-generation",
@@ -73,6 +74,10 @@ pub(crate) struct TrialStream {
     updates: AtomicU64,
     /// Log calls rerun refused.
     failures: AtomicU64,
+    /// The metrics logged so far: each name, with the phases it was logged
+    /// under (`None` for a metric with no phase). Keyed by name so a name
+    /// already seen is found by `&str`, with nothing allocated.
+    logged: Mutex<BTreeMap<String, BTreeSet<Option<&'static str>>>>,
 }
 
 /// How rows are gathered into chunks before they are written.
@@ -121,10 +126,58 @@ pub(crate) fn sequence(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// The environment at `index` of a suite's `env_ids`, as its name in entity
+/// paths: its ID, or, when the suite has that ID more than once,
+/// `<index>-<ID>`, so two environments under one ID do not log to one path.
+///
+/// `None` when `index` is out of range: a suite whose list does not cover
+/// the index names no environment there. The sink then falls back to the
+/// trial's own environment ID, unchanged.
+pub(crate) fn env_name(env_ids: &[String], index: usize) -> Option<String> {
+    let id = env_ids.get(index)?;
+    let repeated = env_ids.iter().filter(|other| *other == id).count() > 1;
+    Some(if repeated {
+        format!("{index}-{id}")
+    } else {
+        id.clone()
+    })
+}
+
+/// `/metrics/<metric>[/<phase>]/<label>/<env name>`: where every trial of
+/// one environment logs `metric`, less the trial index that ends each
+/// trial's own path ([`TrialStream::metric_path`]).
+///
+/// A `/` in the metric name stays hierarchy, so `rl/` and `ea/` metrics
+/// group as subtrees; empty parts are dropped, and a name with no parts is
+/// `unnamed`. The label, the environment's name (see [`env_name`]) and the
+/// phase are free text, one part each, which rerun escapes.
+pub(crate) fn metric_origin(
+    label: &str,
+    env_name: &str,
+    metric: &str,
+    phase: Option<&str>,
+) -> EntityPath {
+    let mut parts = vec![EntityPathPart::new("metrics")];
+    let named = parts.len();
+    parts.extend(
+        metric
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(EntityPathPart::new),
+    );
+    if parts.len() == named {
+        parts.push(EntityPathPart::new("unnamed"));
+    }
+    parts.extend(phase.map(EntityPathPart::new));
+    parts.push(EntityPathPart::new(label));
+    parts.push(EntityPathPart::new(env_name));
+    EntityPath::new(parts)
+}
+
 /// `name` with every character a file name cannot safely hold replaced. An
 /// empty name becomes `_`: a file named from it would begin with a dot, and
 /// a shell's `*.rrd` passes over such a file.
-fn file_safe(name: &str) -> String {
+pub(crate) fn file_safe(name: &str) -> String {
     if name.is_empty() {
         return "_".to_string();
     }
@@ -159,6 +212,7 @@ impl TrialStream {
             last_step: AtomicU64::new(0),
             updates: AtomicU64::new(0),
             failures: AtomicU64::new(0),
+            logged: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -200,7 +254,7 @@ impl TrialStream {
             ("step", sequence(update.step)),
         ];
         for &(name, value) in &update.metrics {
-            self.log_scalar(stream, self.metric_path(name, None), &times, value);
+            self.log_metric(stream, name, None, &times, value);
         }
     }
 
@@ -239,21 +293,17 @@ impl TrialStream {
         };
         let mut times = vec![(timeline, sequence(episode.episode_idx as u64))];
         times.extend(step.map(|step| ("step", sequence(step))));
-        self.log_scalar(
+        self.log_metric(
             stream,
-            self.metric_path("episode_return", Some(phase)),
+            "episode_return",
+            Some(phase),
             &times,
             episode.return_value,
         );
         // An episode's length is far below 2^53, so the cast is exact.
         #[allow(clippy::cast_precision_loss)]
         let length = episode.length as f64;
-        self.log_scalar(
-            stream,
-            self.metric_path("episode_length", Some(phase)),
-            &times,
-            length,
-        );
+        self.log_metric(stream, "episode_length", Some(phase), &times, length);
     }
 
     /// The trial's stream, opened as `kind` if this is its first use. `None`
@@ -333,23 +383,47 @@ impl TrialStream {
         ]
     }
 
-    /// `/metrics/<metric>[/<phase>]/<label>/<env>/<idx>`. A `/` in the metric
-    /// name stays hierarchy, so `rl/` and `ea/` metrics group as subtrees.
-    pub(crate) fn metric_path(&self, metric: &str, phase: Option<&str>) -> EntityPath {
-        let mut parts = vec![EntityPathPart::new("metrics")];
-        let named = parts.len();
-        parts.extend(
-            metric
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .map(EntityPathPart::new),
-        );
-        if parts.len() == named {
-            parts.push(EntityPathPart::new("unnamed"));
+    /// `/metrics/<metric>[/<phase>]/<label>/<env>/<idx>`: the metric's
+    /// origin ([`metric_origin`]) joined with the trial index, so the two
+    /// cannot disagree.
+    fn metric_path(&self, metric: &str, phase: Option<&str>) -> EntityPath {
+        let id = &self.identity;
+        metric_origin(&id.label, &id.env_name, metric, phase).join(&EntityPath::new(vec![
+            EntityPathPart::new(id.trial_idx.to_string()),
+        ]))
+    }
+
+    /// Logs `value` as `metric` under `phase`, at exactly the given points in
+    /// time, and notes the pair among the metrics this trial logged.
+    pub(crate) fn log_metric(
+        &self,
+        stream: &RecordingStream,
+        metric: &str,
+        phase: Option<&'static str>,
+        times: &[(&'static str, i64)],
+        value: f64,
+    ) {
+        {
+            let mut logged = self.logged.lock();
+            // A name already seen is found by `&str`, and a phase already
+            // seen is not inserted again: neither allocates.
+            if let Some(phases) = logged.get_mut(metric) {
+                phases.insert(phase);
+            } else {
+                logged.insert(metric.to_string(), BTreeSet::from([phase]));
+            }
         }
-        parts.extend(phase.map(EntityPathPart::new));
-        parts.extend(self.tail());
-        EntityPath::new(parts)
+        self.log_scalar(stream, self.metric_path(metric, phase), times, value);
+    }
+
+    /// The metrics this trial logged, each a name and its phase, taken: a
+    /// later call returns only what was logged after this one. The sink
+    /// asks once, when the trial is done.
+    pub(crate) fn take_logged(&self) -> BTreeSet<(String, Option<&'static str>)> {
+        std::mem::take(&mut *self.logged.lock())
+            .into_iter()
+            .flat_map(|(name, phases)| phases.into_iter().map(move |phase| (name.clone(), phase)))
+            .collect()
     }
 
     fn rooted(&self, root: &[&str]) -> EntityPath {
@@ -365,7 +439,7 @@ impl TrialStream {
     /// every trial of a run shares one ID, so the time is cleared and set
     /// here, immediately before the call that reads it, with nothing between
     /// that could let another trial's work run on this thread.
-    pub(crate) fn log_scalar(
+    fn log_scalar(
         &self,
         stream: &RecordingStream,
         path: EntityPath,
@@ -403,5 +477,130 @@ impl TrialStream {
     /// Writes everything buffered to the file.
     pub(crate) fn flush(&self, stream: &RecordingStream) {
         self.check(stream.flush_blocking());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rlevo_core::environment::EpisodeStatus;
+
+    fn path(parts: &[&str]) -> EntityPath {
+        EntityPath::new(parts.iter().copied().map(EntityPathPart::new).collect())
+    }
+
+    fn identity(label: &str, env_name: &str, trial_idx: usize) -> TrialIdentity {
+        TrialIdentity {
+            run_id: "00000000000000d1".to_string(),
+            suite: "suite".to_string(),
+            label: label.to_string(),
+            env_id: env_name.to_string(),
+            env_name: env_name.to_string(),
+            env_idx: 0,
+            trial_idx,
+            seed: 7,
+            sdk_version: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_nested_metric_is_one_part_per_segment() {
+        assert_eq!(
+            metric_origin("ppo", "cartpole", "rl/policy_loss", None),
+            path(&["metrics", "rl", "policy_loss", "ppo", "cartpole"])
+        );
+    }
+
+    #[test]
+    fn a_phase_sits_between_the_metric_and_the_label() {
+        assert_eq!(
+            metric_origin("ppo", "cartpole", "episode_return", Some("eval")),
+            path(&["metrics", "episode_return", "eval", "ppo", "cartpole"])
+        );
+    }
+
+    #[test]
+    fn free_text_is_one_part_each() {
+        let origin = metric_origin("my run/a", "env 1/b", "loss", Some("train"));
+        assert_eq!(
+            origin,
+            path(&["metrics", "loss", "train", "my run/a", "env 1/b"])
+        );
+        assert_eq!(origin.len(), 5);
+    }
+
+    #[test]
+    fn a_name_with_no_parts_is_unnamed() {
+        let unnamed = path(&["metrics", "unnamed", "ppo", "cartpole"]);
+        assert_eq!(metric_origin("ppo", "cartpole", "", None), unnamed);
+        assert_eq!(metric_origin("ppo", "cartpole", "//", None), unnamed);
+    }
+
+    #[test]
+    fn a_trial_path_is_its_origin_and_its_index() {
+        let stream = TrialStream::new(identity("my run", "env/1", 3), std::path::Path::new("."));
+        for (metric, phase) in [
+            ("rl/policy_loss", None),
+            ("episode_length", Some("train")),
+            ("", None),
+        ] {
+            let mut expected: Vec<EntityPathPart> = metric_origin("my run", "env/1", metric, phase)
+                .iter()
+                .cloned()
+                .collect();
+            expected.push(EntityPathPart::new("3"));
+            assert_eq!(stream.metric_path(metric, phase), EntityPath::new(expected));
+        }
+        // And the path is the one a trial has always logged to.
+        assert_eq!(
+            stream.metric_path("rl/policy_loss", None),
+            path(&["metrics", "rl", "policy_loss", "my run", "env/1", "3"])
+        );
+    }
+
+    #[test]
+    fn an_environment_is_named_by_its_id_unless_the_suite_repeats_it() {
+        let ids = ["a".to_string(), "b".to_string(), "a".to_string()];
+        assert_eq!(env_name(&ids, 1).as_deref(), Some("b"));
+        assert_eq!(env_name(&ids, 0).as_deref(), Some("0-a"));
+        assert_eq!(env_name(&ids, 2).as_deref(), Some("2-a"));
+        assert_eq!(env_name(&ids, 3), None);
+        assert_eq!(env_name(&[], 0), None);
+    }
+
+    /// The set holds every name and phase the stream logged, updates
+    /// written when the stream opened among them, and only those.
+    #[test]
+    fn a_stream_keeps_what_it_logged() {
+        if !rerun::decide_logging_enabled(true) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let trial = TrialStream::new(identity("ppo", "cartpole", 0), dir.path());
+        // Held until the stream opens.
+        trial.log_update(Some(4), vec![("rl/policy_loss", 0.5), ("rl/entropy", 1.0)]);
+        let stream = trial.stream(TrialKind::Episodic).expect("an open stream");
+        let train = EpisodeSummary::new(Phase::Training, 0, 1.0, 4, EpisodeStatus::Terminated);
+        let eval = EpisodeSummary::new(Phase::Evaluation, 0, 2.0, 5, EpisodeStatus::Truncated);
+        trial.log_episode(stream, &train, Some(4));
+        trial.log_episode(stream, &train, Some(8));
+        trial.log_episode(stream, &eval, None);
+        trial.log_metric(stream, "loss", None, &[("step", 8)], 0.25);
+        trial.flush(stream);
+
+        let expected: BTreeSet<(String, Option<&'static str>)> = [
+            ("rl/policy_loss", None),
+            ("rl/entropy", None),
+            ("episode_return", Some("train")),
+            ("episode_length", Some("train")),
+            ("episode_return", Some("eval")),
+            ("episode_length", Some("eval")),
+            ("loss", None),
+        ]
+        .into_iter()
+        .map(|(name, phase)| (name.to_string(), phase))
+        .collect();
+        assert_eq!(trial.take_logged(), expected);
+        assert!(trial.take_logged().is_empty(), "taken, not copied");
     }
 }

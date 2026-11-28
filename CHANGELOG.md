@@ -22,8 +22,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the trial's identity, task and build as properties, and a status entry when
   the trial errored. Values sit at
   `/metrics/<metric>/<run label>/<environment>/<trial>`, each on its episode
-  or generation timeline and, for an episodic trial, on `step`. An
-  environment ID a suite has more than once is `<environment index>-<ID>`
+  or generation timeline and, for an episodic trial, on `step`; episode
+  return and length have their phase (`train` or `eval`) after the metric.
+  An environment ID a suite has more than once is `<environment index>-<ID>`
   there, so the two do not share a path.
   - **Where the files are.** `<output dir>/<run ID>/`, one directory per run,
     so one sink records run after run. The run ID is
@@ -40,15 +41,37 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     layer that prints. Alone in a subscriber the layer enables every
     callsite in the process; its docs give the filter that keeps the rest
     off.
+  - **A layout for the run's metrics.** At the suite's end the sink writes
+    a rerun blueprint, `<output dir>/<run ID>/<run label>.rbl`: a tab per
+    environment (none for a suite of one), and in it a time-series view per
+    metric the trials logged, where that environment's trials overlay;
+    episode return and length come first, each split into training and
+    evaluation. The viewer opens on `step`, or on `generation` for a
+    generation run, with every view on the whole run and not on the
+    viewer's own window of 1,000 steps either side of the time cursor. It
+    is sent as the application's default layout, not
+    made active, so a layout the researcher has changed in the viewer
+    stands and the viewer's reset to default brings this one back. The
+    open command the sink prints pipes the trial files and the blueprint
+    to the viewer's standard input (`cat … | rerun --bind 127.0.0.1 -`):
+    named as arguments they load through the viewer's catalog, where
+    whether the layout applies is a matter of timing. No
+    blueprint is written for a run in which no trial reached an episode or
+    a generation, in which this process wrote no trial (a resumed run with
+    nothing left to do keeps the earlier one), or whose trials logged no
+    metric. The viewer keeps one default per application ID, not per
+    recording, so of two labels on one run, or two runs opened together,
+    the blueprint loaded last is the one in effect.
   - **Opening a run.** `RerunSink::viewer_instructions` names the viewer
-    version that wrote the files and the command that opens them. rerun
-    promises that a recording opens only in viewers of adjacent minor
-    versions, so the report's JSON stays the record that lasts.
+    version that wrote the files and the command that opens them, with the
+    run's blueprint when one was written. rerun promises that a recording
+    opens only in viewers of adjacent minor versions, so the report's JSON
+    stays the record that lasts.
   - **No rerun type is in its API**, it pins rerun within one minor, and it
     is on a release line of its own, so that a rerun upgrade is a release of
     this crate and not of `rlevo`. It is the one crate that links rerun, and
     the `rlevo` umbrella does not carry it.
-  - Not yet recorded: environment frames, a default layout, and the
+  - Not yet recorded: environment frames, with a layout for them, and the
     cross-seed band.
 
 ### Breaking changes
