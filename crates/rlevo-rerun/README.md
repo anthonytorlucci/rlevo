@@ -44,8 +44,13 @@ harness's report (`BenchmarkReport::run_id`). Beside the trial files, at the
 suite's end, it writes the run's blueprint, `runs/<run ID>/ppo.rbl`: a tab per
 environment and a view per metric, with every seed overlaid. One sink records
 run after run, each in its own directory. `viewer_instructions` names the
-viewer version that wrote the files and the command that opens them, with
-the blueprint when one was written.
+viewer version that wrote the files and the command that opens them. With
+a blueprint, that command pipes the files to the viewer's standard input,
+which is what makes the layout apply every time:
+
+```text
+cat runs/<run ID>/*.rrd runs/<run ID>/ppo.rbl | rerun --bind 127.0.0.1 -
+```
 
 ## Versions
 

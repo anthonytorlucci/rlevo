@@ -420,10 +420,12 @@ fn a_run_that_writes_no_trial_writes_no_blueprint() {
     }
 }
 
-/// Rule 10: after a run that wrote a blueprint, the open command names it
-/// after the trial files, at the path the documented rule gives, with the
-/// label cleaned. The temporary directory needs no quoting, so neither path
-/// is quoted.
+/// Rule 10: after a run that wrote a blueprint, the open command pipes the
+/// trial files and then the blueprint, at the path the documented rule
+/// gives with the label cleaned, to the viewer's standard input. As
+/// arguments the viewer's catalog loads them, and whether the layout then
+/// applies is a matter of timing. The temporary directory needs no quoting,
+/// so neither path is quoted.
 #[test]
 fn the_open_command_names_the_blueprint() {
     let dir = tempfile::tempdir().unwrap();
@@ -435,7 +437,7 @@ fn the_open_command_names_the_blueprint() {
     assert_eq!(
         open_command(&sink),
         format!(
-            "rerun --bind 127.0.0.1 {}/*.rrd {}",
+            "cat {}/*.rrd {} | rerun --bind 127.0.0.1 -",
             dir.path().join(RUN_ID).display(),
             blueprint.display()
         )
@@ -478,7 +480,7 @@ fn the_open_command_quotes_a_spaced_directory_and_the_blueprint_whole() {
     assert_eq!(
         open_command(&sink),
         format!(
-            "rerun --bind 127.0.0.1 '{}'/*.rrd '{}'",
+            "cat '{}'/*.rrd '{}' | rerun --bind 127.0.0.1 -",
             dir.join(RUN_ID).display(),
             blueprint.display()
         )
@@ -496,7 +498,7 @@ fn a_second_run_does_not_name_the_first_runs_blueprint() {
     assert_eq!(
         open_command(&sink),
         format!(
-            "rerun --bind 127.0.0.1 {}/*.rrd {}",
+            "cat {}/*.rrd {} | rerun --bind 127.0.0.1 -",
             dir.path().join(RUN_ID).display(),
             blueprint_file(dir.path(), RUN_ID, "ppo").display()
         )

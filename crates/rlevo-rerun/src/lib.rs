@@ -58,14 +58,20 @@
 //! on `generation` for a generation run, and every view shows the whole run:
 //! left to itself, the viewer shows a time series longer than 2,000 steps as
 //! the 1,000 either side of the time cursor, which for a run that trains and
-//! then evaluates is a view of no training at all. The command that
-//! [`RerunSink::viewer_instructions`] gives for opening the run names the
-//! file.
+//! then evaluates is a view of no training at all.
+//!
+//! The command that [`RerunSink::viewer_instructions`] gives for opening
+//! the run sends the trial files and the blueprint to the viewer on its
+//! standard input, and that is the way to open them together. Named as
+//! arguments, the files go through the viewer's local catalog, where the
+//! layout applies only if the blueprint happens to be registered before the
+//! first recording starts to stream.
 //!
 //! The blueprint is the application's default layout, and is not forced on
 //! the viewer as the active one. A layout the researcher has changed in the
-//! viewer is kept, and the viewer's reset to the default blueprint brings
-//! this one back.
+//! viewer is kept when the run is opened again, and the viewer's "Reset to
+//! default blueprint" brings this one back. The entry beside it, "Reset to
+//! heuristic blueprint", gives the viewer's own layout instead.
 //!
 //! No blueprint is written for a run in which no trial reached an episode or
 //! a generation, since nothing then says which application the run belongs

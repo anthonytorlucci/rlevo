@@ -210,19 +210,26 @@ impl RerunSink {
     /// the run's directory, which for a resumed run holds the files of the
     /// earlier run too. `None` before any trial has ended.
     ///
-    /// When this run's blueprint was written, the open command names it
-    /// after the trial files:
+    /// When this run's blueprint was written, the open command sends the
+    /// trial files and the blueprint to the viewer on its standard input:
     ///
     /// ```text
-    /// rerun --bind 127.0.0.1 <run directory>/*.rrd <run directory>/<run label>.rbl
+    /// cat <run directory>/*.rrd <run directory>/<run label>.rbl | rerun --bind 127.0.0.1 -
     /// ```
     ///
-    /// When it was not (see the [crate docs](crate) for when), the command
-    /// opens the trial files alone and the viewer lays the run out itself.
-    /// The blueprint is written at the suite's end, so instructions read
-    /// before then do not name it. Each path is quoted for a POSIX shell
-    /// when it needs to be; the `*.rrd` stays outside the quotes, so the
-    /// shell still expands it.
+    /// The pipe is what makes the layout apply. Given the same files as
+    /// arguments, the viewer loads each through its local catalog, and the
+    /// blueprint takes effect only if the catalog has registered it before
+    /// the first recording starts to stream, which is a matter of timing.
+    /// One stream on standard input has no such order to lose.
+    ///
+    /// When no blueprint was written (see the [crate docs](crate) for
+    /// when), the command names the trial files as arguments and the viewer
+    /// lays the run out itself. The blueprint is written at the suite's
+    /// end, so instructions read before then do not name it. Each path is
+    /// quoted for a POSIX shell when it needs to be; the `*.rrd` stays
+    /// outside the quotes, so the shell still expands it. The piped command
+    /// needs such a shell, for `cat` and the pipe.
     ///
     /// A viewer is only sure to open recordings of versions next to its own,
     /// so the install commands name the version exactly. The viewer is told
@@ -234,11 +241,17 @@ impl RerunSink {
         }
         let version = &self.sdk_version;
         let dir = self.run.as_ref()?.dir.display().to_string();
-        let mut open = format!("rerun --bind 127.0.0.1 {}/*.rrd", shell_quoted(&dir));
-        if let Some(blueprint) = &self.blueprint {
-            open.push(' ');
-            open.push_str(&shell_quoted(&blueprint.display().to_string()));
-        }
+        let files = format!("{}/*.rrd", shell_quoted(&dir));
+        let open = match &self.blueprint {
+            // One stream on standard input: as arguments, the viewer's
+            // catalog may register the blueprint after the first recording
+            // has started to stream, and then it applies no layout.
+            Some(blueprint) => format!(
+                "cat {files} {} | rerun --bind 127.0.0.1 -",
+                shell_quoted(&blueprint.display().to_string())
+            ),
+            None => format!("rerun --bind 127.0.0.1 {files}"),
+        };
         Some(format!(
             "wrote {} recordings to {dir} with rerun {version}\n\
              install the viewer:  cargo binstall rerun-cli@{version}\n\

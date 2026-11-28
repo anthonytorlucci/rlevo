@@ -51,7 +51,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     viewer's own window of 1,000 steps either side of the time cursor. It
     is sent as the application's default layout, not
     made active, so a layout the researcher has changed in the viewer
-    stands and the viewer's reset to default brings this one back. No
+    stands and the viewer's reset to default brings this one back. The
+    open command the sink prints pipes the trial files and the blueprint
+    to the viewer's standard input (`cat … | rerun --bind 127.0.0.1 -`):
+    named as arguments they load through the viewer's catalog, where
+    whether the layout applies is a matter of timing. No
     blueprint is written for a run in which no trial reached an episode or
     a generation, in which this process wrote no trial (a resumed run with
     nothing left to do keeps the earlier one), or whose trials logged no
