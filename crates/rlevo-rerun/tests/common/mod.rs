@@ -69,11 +69,13 @@ impl Recorded {
             .collect()
     }
 
-    /// How many chunks an entity's rows were written in.
+    /// How many chunks an entity's rows on a timeline were written in. A
+    /// static row (a series' style, logged once) is not on a timeline and
+    /// is not counted.
     pub fn chunks(&self, entity: &EntityPath) -> usize {
         self.store
             .iter_physical_chunks()
-            .filter(|chunk| chunk.entity_path() == entity)
+            .filter(|chunk| chunk.entity_path() == entity && !chunk.is_static())
             .count()
     }
 
@@ -159,6 +161,9 @@ pub struct View {
     /// (`/view/<id>/TimeAxis`): none when it leaves the range to the
     /// viewer, which then shows a window around the time cursor.
     pub time_ranges: Vec<rerun::external::re_types_core::encodings::TimeRange>,
+    /// The x and y ranges a 2-D view is given (`/view/<id>/VisualBounds2D`),
+    /// if any.
+    pub visual_bounds: Option<([f64; 2], [f64; 2])>,
 }
 
 /// A container of a blueprint: its entity (`/container/<id>`), kind
@@ -287,6 +292,7 @@ pub fn read_blueprint(path: &Path) -> Layout {
                 "ViewContents:query",
             ),
             time_ranges: time_ranges(&store, e),
+            visual_bounds: visual_bounds(&store, e),
         })
         .collect();
     let containers = under("container")
@@ -415,6 +421,10 @@ pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
         assert_eq!(rooted, 1, "{entity} has {rooted} views: {layout:#?}");
     }
     for view in &layout.views {
+        if view.class == "2D" {
+            assert_frame_view(view, run_dir);
+            continue;
+        }
         assert!(
             parents.iter().any(|(_, parent)| *parent == view.origin),
             "the view {:?} at {} shows nothing",
@@ -434,4 +444,44 @@ pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
             "{view:?}"
         );
     }
+}
+
+/// A trial's frame view held to the data: rooted at a frame root
+/// (`/env/<label>/<env>/<trial>`) that some trial file draws below, showing
+/// all of it.
+fn assert_frame_view(view: &View, run_dir: &Path) {
+    assert!(view.origin.starts_with("/env/"), "{view:?}");
+    assert_eq!(view.contents, ["$origin/**"], "{view:?}");
+    let below = format!("{}/", view.origin);
+    let drawn = trial_files(run_dir)
+        .iter()
+        .any(|file| read(file).entities().iter().any(|e| e.starts_with(&below)));
+    assert!(
+        drawn,
+        "the frame view {:?} at {} shows nothing",
+        view.title, view.origin
+    );
+    assert!(
+        view.time_ranges.is_empty(),
+        "a frame view shows the cursor's frame: {view:?}"
+    );
+}
+
+/// The x and y ranges a 2-D view is given (`<view>/VisualBounds2D`), if
+/// any.
+fn visual_bounds(store: &ChunkStore, view: &EntityPath) -> Option<([f64; 2], [f64; 2])> {
+    let entity = view.join(&EntityPath::from("VisualBounds2D"));
+    store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::blueprint::components::VisualBounds2D>(
+                    "VisualBounds2D:range".into(),
+                )
+                .flat_map(|ranges| ranges.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|bounds| (bounds.0.x_range.0, bounds.0.y_range.0))
+        .next()
 }

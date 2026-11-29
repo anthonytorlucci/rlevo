@@ -7,12 +7,14 @@ use std::sync::atomic::Ordering;
 
 use rlevo_harness::metrics::Metric;
 use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::reporter::{Boundary, Frame, Reporter};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
 
 use crate::blueprint;
 use crate::registry::{self, RunState};
-use crate::trial::{TrialIdentity, TrialKind, TrialStream, env_name, file_safe, sequence};
+use crate::trial::{
+    FrameView, TrialIdentity, TrialKind, TrialStream, env_name, file_safe, sequence,
+};
 
 /// Where a [`RerunSink`] writes and what it calls the run.
 ///
@@ -152,6 +154,8 @@ pub struct RerunSink {
     /// The metrics the run's recorded trials logged, each a name and its
     /// phase, gathered as each trial is written.
     metric_names: BTreeSet<(String, Option<&'static str>)>,
+    /// The trials of the run that drew frames, gathered as each is written.
+    frame_views: Vec<FrameView>,
     /// The run's blueprint, once it is written at the suite's end.
     blueprint: Option<PathBuf>,
     histograms_skipped: BTreeSet<String>,
@@ -184,6 +188,7 @@ impl RerunSink {
             written: Vec::new(),
             env_ids: Vec::new(),
             metric_names: BTreeSet::new(),
+            frame_views: Vec::new(),
             blueprint: None,
             histograms_skipped: BTreeSet::new(),
             failures: 0,
@@ -300,6 +305,7 @@ impl RerunSink {
         entry.send_properties(stream, &ended.facts);
         entry.flush(stream);
         self.metric_names.append(&mut entry.take_logged());
+        self.frame_views.extend(entry.frame_view());
         self.failures += entry.failures();
         self.written.push(entry.path().to_path_buf());
     }
@@ -326,7 +332,14 @@ impl RerunSink {
             .collect();
         let label = &self.config.run_label;
         let path = run.dir.join(format!("{}.rbl", file_safe(label)));
-        match blueprint::write(&path, kind, label, &env_names, &self.metric_names) {
+        match blueprint::write(
+            &path,
+            kind,
+            label,
+            &env_names,
+            &self.metric_names,
+            &self.frame_views,
+        ) {
             Ok(()) => self.blueprint = Some(path),
             Err(error) => tracing::warn!(
                 target: "rlevo_rerun",
@@ -348,6 +361,7 @@ impl Reporter for RerunSink {
         self.kindless.clear();
         self.written.clear();
         self.metric_names.clear();
+        self.frame_views.clear();
         self.blueprint = None;
         self.histograms_skipped.clear();
         self.failures = 0;
@@ -476,6 +490,25 @@ impl Reporter for RerunSink {
             };
             entry.log_metric(stream, name, None, &times, value);
         }
+    }
+
+    /// Logs the frame below the trial's frame root, `/env/<label>/<env>/<trial
+    /// index>`, and its reward, reward components and scalar parts as series
+    /// under `/metrics/env/`. Frames come only from episodic trials.
+    fn on_frame(&mut self, trial: &TrialInfo, frame: &Frame<'_>) {
+        self.seen_kind = Some(TrialKind::Episodic);
+        let Some(entry) = self.open_trial(trial.key) else {
+            return;
+        };
+        let Some(stream) = entry.stream(TrialKind::Episodic) else {
+            return;
+        };
+        entry.log_frame(stream, frame);
+    }
+
+    /// `true` while a run is being recorded.
+    fn wants_frames(&self) -> bool {
+        self.run.is_some()
     }
 
     fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport) {

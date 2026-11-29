@@ -31,18 +31,20 @@ use rerun::external::re_log_msg::{BlueprintActivationCommand, LogMsg};
 use rerun::external::re_log_types::RecordingId;
 use rerun::external::re_sdk_types::blueprint::archetypes::{
     ContainerBlueprint, TimeAxis, TimePanelBlueprint, ViewBlueprint, ViewContents,
-    ViewportBlueprint,
+    ViewportBlueprint, VisualBounds2D,
 };
 use rerun::external::re_sdk_types::blueprint::components::{
     ContainerKind, IncludedContent, QueryExpression, RootContainer, TimeRange, TimelineName,
-    ViewClass,
+    ViewClass, VisualBounds2D as Bounds,
 };
 use rerun::external::re_sdk_types::components::Name;
-use rerun::external::re_sdk_types::encodings::Uuid;
+use rerun::external::re_sdk_types::encodings::{Range1D, Range2D, Uuid};
 use rerun::external::re_types_core::encodings::TimeRange as Range;
 use rerun::{EntityPath, RecordingStreamBuilder};
+use rlevo_core::render::Rect;
 
-use crate::trial::{TrialKind, metric_origin};
+use crate::frame::view_ranges;
+use crate::trial::{FrameView, TrialKind, frame_origin, metric_origin};
 
 /// The metrics whose views come first in every environment, in order. The
 /// rest follow in the set's order, which keeps `rl/` and `ea/` names
@@ -59,6 +61,16 @@ const EPISODES: [(&str, Option<&str>); 4] = [
 struct ViewSpec {
     title: String,
     origin: EntityPath,
+    kind: ViewKind,
+}
+
+/// What a view shows.
+#[derive(Debug, PartialEq)]
+enum ViewKind {
+    /// A metric's series, the run's trials of one environment overlaid.
+    Series,
+    /// A trial's frames, in the region its scene's bounds ask for, if any.
+    Frames(Option<Rect>),
 }
 
 /// One environment's grid: its name and its views, in order.
@@ -127,21 +139,32 @@ fn layout(
     label: &str,
     env_names: &[String],
     names: &BTreeSet<(String, Option<&'static str>)>,
+    frames: &[FrameView],
 ) -> Vec<EnvLayout> {
     let pairs = ordered(names);
     env_names
         .iter()
-        .map(|env| EnvLayout {
-            name: env.clone(),
-            views: pairs
-                .iter()
-                .map(|&(metric, phase)| ViewSpec {
-                    title: title(metric, phase),
-                    // From the one function the trials' paths come from, so
-                    // free text is escaped as it is there.
-                    origin: metric_origin(label, env, metric, phase),
-                })
-                .collect(),
+        .map(|env| {
+            // A trial's frames first, in trial order, then the metrics.
+            let mut drawn: Vec<&FrameView> =
+                frames.iter().filter(|view| view.env_name == *env).collect();
+            drawn.sort_by_key(|view| view.trial_idx);
+            let frame_views = drawn.into_iter().map(|view| ViewSpec {
+                title: format!("{env}, trial {}", view.trial_idx),
+                origin: frame_origin(label, env, view.trial_idx),
+                kind: ViewKind::Frames(view.bounds),
+            });
+            let series = pairs.iter().map(|&(metric, phase)| ViewSpec {
+                title: title(metric, phase),
+                // From the one function the trials' paths come from, so
+                // free text is escaped as it is there.
+                origin: metric_origin(label, env, metric, phase),
+                kind: ViewKind::Series,
+            });
+            EnvLayout {
+                name: env.clone(),
+                views: frame_views.chain(series).collect(),
+            }
         })
         .collect()
 }
@@ -215,17 +238,36 @@ fn store(
                 format!("{path}/ViewContents"),
                 &ViewContents::new([QueryExpression("$origin/**".into())]),
             )?;
+            let class = match view.kind {
+                ViewKind::Series => "TimeSeries",
+                ViewKind::Frames(_) => "2D",
+            };
             blueprint.log(
                 path.clone(),
-                &ViewBlueprint::new(ViewClass("TimeSeries".into()))
+                &ViewBlueprint::new(ViewClass(class.into()))
                     .with_display_name(Name(view.title.clone().into()))
                     .with_space_origin(view.origin.to_string()),
             )?;
-            // The whole run, not the viewer's window around the cursor.
-            blueprint.log(
-                format!("{path}/TimeAxis"),
-                &TimeAxis::new().with_view_range(TimeRange(Range::EVERYTHING)),
-            )?;
+            match &view.kind {
+                // The whole run, not the viewer's window around the cursor.
+                ViewKind::Series => blueprint.log(
+                    format!("{path}/TimeAxis"),
+                    &TimeAxis::new().with_view_range(TimeRange(Range::EVERYTHING)),
+                )?,
+                // A frame view shows the latest frame at the cursor, so it
+                // needs no range; its bounds are the scene's own.
+                ViewKind::Frames(Some(bounds)) => {
+                    let (x_range, y_range) = view_ranges(bounds);
+                    blueprint.log(
+                        format!("{path}/VisualBounds2D"),
+                        &VisualBounds2D::new(Bounds(Range2D {
+                            x_range: Range1D(x_range),
+                            y_range: Range1D(y_range),
+                        })),
+                    )?;
+                }
+                ViewKind::Frames(None) => {}
+            }
             views.push(IncludedContent(format!("/{path}").into()));
         }
         let grid = id(&["grid", application, label, &env.name]);
@@ -272,9 +314,10 @@ pub(crate) fn write(
     label: &str,
     env_names: &[String],
     names: &BTreeSet<(String, Option<&'static str>)>,
+    frames: &[FrameView],
 ) -> Result<(), BlueprintError> {
-    let messages =
-        store(kind, label, &layout(label, env_names, names)).map_err(BlueprintError::Stream)?;
+    let messages = store(kind, label, &layout(label, env_names, names, frames))
+        .map_err(BlueprintError::Stream)?;
     // Before the file is opened: with rerun switched off there is no store,
     // and no file is left behind for it.
     let blueprint_id = messages
@@ -383,7 +426,7 @@ mod tests {
             ("rl/policy_loss", None),
         ]);
         let envs = ["cartpole".to_string(), "env 1/b".to_string()];
-        let grids = layout("my run", &envs, &set);
+        let grids = layout("my run", &envs, &set, &[]);
         assert_eq!(grids.len(), 2);
         for (grid, env) in grids.iter().zip(&envs) {
             assert_eq!(&grid.name, env);
@@ -396,6 +439,7 @@ mod tests {
             .map(|(title, metric, phase)| ViewSpec {
                 title: title.to_string(),
                 origin: metric_origin("my run", env, metric, phase),
+                kind: ViewKind::Series,
             })
             .collect();
             assert_eq!(grid.views, expected);

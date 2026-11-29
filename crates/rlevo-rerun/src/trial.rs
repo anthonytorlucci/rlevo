@@ -1,6 +1,6 @@
 //! One trial's recording: its file, its stream, and where its values go.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,8 +8,21 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use rerun::log::ChunkBatcherConfig;
-use rerun::{EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
+use rerun::{AsComponents, EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
+use rlevo_core::render::{Primitive, Rect, Scene};
 use rlevo_harness::report::{EpisodeSummary, Phase};
+use rlevo_harness::reporter::Frame;
+
+use crate::frame::{self, Drawn};
+
+/// The metric a frame's reward is logged as.
+pub(crate) const STEP_REWARD: &str = "env/reward";
+
+/// The metric a frame's reward component `<key>` is logged as, less `/<key>`.
+pub(crate) const REWARD_COMPONENT: &str = "env/reward_component";
+
+/// The metric a scene's scalar part `<name>` is logged as, less `/<name>`.
+pub(crate) const SCENE_SCALAR: &str = "env";
 
 /// Which loop a trial drives. The application ID follows it, because the
 /// viewer keeps a layout per application ID and the two kinds want different
@@ -78,6 +91,52 @@ pub(crate) struct TrialStream {
     /// under (`None` for a metric with no phase). Keyed by name so a name
     /// already seen is found by `&str`, with nothing allocated.
     logged: Mutex<BTreeMap<String, BTreeSet<Option<&'static str>>>>,
+    /// The series given their drawing style, once each.
+    styled: Mutex<HashSet<EntityPath>>,
+    /// What the trial's frames have drawn.
+    frames: Mutex<FrameState>,
+}
+
+/// What a trial's frames have drawn so far.
+#[derive(Debug, Default)]
+struct FrameState {
+    /// The frames logged: the next one's index on the `frame` timeline.
+    count: u64,
+    /// Each part's path and what was last logged there, for the parts the
+    /// last drawn frame had.
+    last: HashMap<EntityPath, Primitive>,
+    /// Part names in the order the trial first drew them: a part's place is
+    /// its colour.
+    order: Vec<String>,
+    /// The first bounds a scene gave.
+    bounds: Option<Rect>,
+    /// Whether any part was drawn.
+    drawn: bool,
+    /// Whether a primitive this crate does not draw was met, and warned of.
+    warned: bool,
+}
+
+impl FrameState {
+    fn colour(&mut self, name: &str) -> rerun::Color {
+        let index = self
+            .order
+            .iter()
+            .position(|seen| seen == name)
+            .unwrap_or_else(|| {
+                self.order.push(name.to_string());
+                self.order.len() - 1
+            });
+        frame::colour(index)
+    }
+}
+
+/// A trial's frames, for its view in the run's blueprint: the trial's
+/// environment name, its index, and the bounds its scene asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FrameView {
+    pub(crate) env_name: String,
+    pub(crate) trial_idx: usize,
+    pub(crate) bounds: Option<Rect>,
 }
 
 /// How rows are gathered into chunks before they are written.
@@ -174,6 +233,18 @@ pub(crate) fn metric_origin(
     EntityPath::new(parts)
 }
 
+/// `/env/<label>/<env name>/<trial idx>`: where one trial's frames are
+/// drawn, each part below it. The label and the environment's name are free
+/// text, one part each, which rerun escapes.
+pub(crate) fn frame_origin(label: &str, env_name: &str, trial_idx: usize) -> EntityPath {
+    EntityPath::new(vec![
+        EntityPathPart::new("env"),
+        EntityPathPart::new(label),
+        EntityPathPart::new(env_name),
+        EntityPathPart::new(trial_idx.to_string()),
+    ])
+}
+
 /// `name` with every character a file name cannot safely hold replaced. An
 /// empty name becomes `_`: a file named from it would begin with a dot, and
 /// a shell's `*.rrd` passes over such a file.
@@ -213,6 +284,8 @@ impl TrialStream {
             updates: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             logged: Mutex::new(BTreeMap::new()),
+            styled: Mutex::new(HashSet::new()),
+            frames: Mutex::new(FrameState::default()),
         }
     }
 
@@ -403,6 +476,25 @@ impl TrialStream {
         times: &[(&'static str, i64)],
         value: f64,
     ) {
+        self.log_series(stream, metric, phase, times, &[value], &[]);
+    }
+
+    /// Logs `values` as `metric` under `phase`, one series each, named by
+    /// `names` when there are names, at exactly the given points in time.
+    ///
+    /// The first time a series is logged it is given its style: drawn by the
+    /// least and greatest value under each pixel. rerun's default averages
+    /// them, which over a long run draws a sparse spike (a reward bonus, a
+    /// loss blowing up) at a fraction of its height.
+    fn log_series(
+        &self,
+        stream: &RecordingStream,
+        metric: &str,
+        phase: Option<&'static str>,
+        times: &[(&'static str, i64)],
+        values: &[f64],
+        names: &[String],
+    ) {
         {
             let mut logged = self.logged.lock();
             // A name already seen is found by `&str`, and a phase already
@@ -413,7 +505,120 @@ impl TrialStream {
                 logged.insert(metric.to_string(), BTreeSet::from([phase]));
             }
         }
-        self.log_scalar(stream, self.metric_path(metric, phase), times, value);
+        let path = self.metric_path(metric, phase);
+        if self.styled.lock().insert(path.clone()) {
+            let mut lines = rerun::SeriesLines::new()
+                .with_aggregation_policy(rerun::components::AggregationPolicy::MinMax);
+            if !names.is_empty() {
+                lines = lines.with_names(names.iter().cloned());
+            }
+            self.check(stream.log_static(path.clone(), &lines));
+        }
+        self.log_at(
+            stream,
+            path,
+            times,
+            &rerun::Scalars::new(values.iter().copied()),
+        );
+    }
+
+    /// Logs one frame: its reward and reward components as series, and its
+    /// scene, when it has one, below the trial's frame root. Every row is on
+    /// `step` and on `frame`, the frame's index in the trial. An episode's
+    /// last frame and the next one's first share a `step`, since no step is
+    /// taken between them; on `frame` each has a place of its own.
+    pub(crate) fn log_frame(&self, stream: &RecordingStream, frame: &Frame<'_>) {
+        let mut state = self.frames.lock();
+        let index = state.count;
+        state.count += 1;
+        let times = [("step", sequence(frame.step)), ("frame", sequence(index))];
+        if let Some(reward) = frame.reward {
+            self.log_metric(stream, STEP_REWARD, None, &times, reward);
+        }
+        for (key, value) in frame.components {
+            let metric = format!("{REWARD_COMPONENT}/{key}");
+            self.log_metric(stream, &metric, None, &times, f64::from(*value));
+        }
+        if let Some(scene) = frame.scene {
+            self.log_scene(stream, &mut state, scene, &times);
+        }
+    }
+
+    /// Logs a scene's parts. A part is logged only when it differs from what
+    /// was last logged at its path, so a layout that holds still costs one
+    /// row; a part the last scene had and this one has not is cleared, so
+    /// the viewer, which shows the latest value at the time cursor, does not
+    /// go on drawing it. A scalar part is a series, logged every frame.
+    fn log_scene(
+        &self,
+        stream: &RecordingStream,
+        state: &mut FrameState,
+        scene: &Scene,
+        times: &[(&'static str, i64)],
+    ) {
+        if state.bounds.is_none() {
+            state.bounds = scene.bounds();
+        }
+        let root = self.frame_root();
+        let mut present = HashSet::new();
+        for (name, part) in scene.parts() {
+            if let Primitive::Scalar { values, names, .. } = part {
+                let metric = format!("{SCENE_SCALAR}/{name}");
+                self.log_series(stream, &metric, None, times, values, names);
+                continue;
+            }
+            let path = root.join(&frame::part_path(name));
+            if state.last.get(&path) == Some(part) {
+                present.insert(path);
+                continue;
+            }
+            let Some(drawn) = frame::draw(part, state.colour(name)) else {
+                if !state.warned {
+                    state.warned = true;
+                    tracing::warn!(
+                        target: "rlevo_rerun",
+                        part = name,
+                        "a scene part of a kind this version does not draw is skipped"
+                    );
+                }
+                continue;
+            };
+            match &drawn {
+                Drawn::Points(points) => self.log_at(stream, path.clone(), times, points),
+                Drawn::LineStrips(strips) => self.log_at(stream, path.clone(), times, strips),
+                Drawn::Boxes(boxes) => self.log_at(stream, path.clone(), times, boxes),
+                Drawn::Image(image) => self.log_at(stream, path.clone(), times, image),
+            }
+            state.drawn = true;
+            state.last.insert(path.clone(), part.clone());
+            present.insert(path);
+        }
+        let gone: Vec<EntityPath> = state
+            .last
+            .keys()
+            .filter(|path| !present.contains(*path))
+            .cloned()
+            .collect();
+        for path in gone {
+            state.last.remove(&path);
+            self.log_at(stream, path, times, &rerun::Clear::flat());
+        }
+    }
+
+    /// The trial's frame root, `/env/<label>/<env name>/<trial idx>`.
+    fn frame_root(&self) -> EntityPath {
+        let id = &self.identity;
+        frame_origin(&id.label, &id.env_name, id.trial_idx)
+    }
+
+    /// The view the trial's frames want in the blueprint, when it drew any.
+    pub(crate) fn frame_view(&self) -> Option<FrameView> {
+        let state = self.frames.lock();
+        state.drawn.then(|| FrameView {
+            env_name: self.identity.env_name.clone(),
+            trial_idx: self.identity.trial_idx,
+            bounds: state.bounds,
+        })
     }
 
     /// The metrics this trial logged, each a name and its phase, taken: a
@@ -433,24 +638,24 @@ impl TrialStream {
         EntityPath::new(parts)
     }
 
-    /// Logs `value` at `path`, at exactly the given points in time.
+    /// Logs `what` at `path`, at exactly the given points in time.
     ///
     /// rerun keeps the current time per thread and per recording ID, and
     /// every trial of a run shares one ID, so the time is cleared and set
     /// here, immediately before the call that reads it, with nothing between
     /// that could let another trial's work run on this thread.
-    fn log_scalar(
+    fn log_at(
         &self,
         stream: &RecordingStream,
         path: EntityPath,
         times: &[(&'static str, i64)],
-        value: f64,
+        what: &impl AsComponents,
     ) {
         stream.reset_time();
         for &(timeline, at) in times {
             stream.set_time_sequence(timeline, at);
         }
-        self.check(stream.log(path, &rerun::Scalars::single(value)));
+        self.check(stream.log(path, what));
     }
 
     /// Logs a timeless text entry at `/status/<label>/<env>/<idx>`.

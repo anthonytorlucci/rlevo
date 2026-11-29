@@ -124,6 +124,7 @@
 //! ```
 
 mod blueprint;
+mod frame;
 mod layer;
 mod registry;
 mod sink;
