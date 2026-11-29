@@ -485,3 +485,94 @@ fn visual_bounds(store: &ChunkStore, view: &EntityPath) -> Option<([f64; 2], [f6
         .map(|bounds| (bounds.0.x_range.0, bounds.0.y_range.0))
         .next()
 }
+
+// ── Frame rows, read back ────────────────────────────────────────────────────
+
+/// The times of an entity's rows on `timeline`, in order.
+pub fn row_times(rec: &Recorded, entity: &EntityPath, timeline: &str) -> Vec<i64> {
+    let timeline = TimelineName::try_new(timeline).expect("a timeline name");
+    let mut times: Vec<i64> = rec
+        .store
+        .iter_physical_chunks()
+        .filter(|chunk| chunk.entity_path() == entity)
+        .filter_map(|chunk| {
+            chunk
+                .timelines()
+                .get(&timeline)
+                .map(|c| c.times_raw().to_vec())
+        })
+        .flatten()
+        .collect();
+    times.sort_unstable();
+    times
+}
+
+/// An entity's 2-D positions per row, on `frame`.
+pub fn positions(
+    rec: &Recorded,
+    entity: &EntityPath,
+    component: rerun::ComponentIdentifier,
+) -> Vec<(i64, Vec<[f32; 2]>)> {
+    let frame = TimelineName::try_new("frame").expect("a timeline name");
+    let mut rows = Vec::new();
+    for chunk in rec.store.iter_physical_chunks() {
+        if chunk.entity_path() != entity {
+            continue;
+        }
+        let Some(column) = chunk.timelines().get(&frame) else {
+            continue;
+        };
+        for (time, values) in column
+            .times_raw()
+            .iter()
+            .zip(chunk.iter_slices::<[f32; 2]>(component))
+        {
+            rows.push((*time, values.to_vec()));
+        }
+    }
+    rows.sort_by_key(|row| row.0);
+    rows
+}
+
+/// Every string an entity holds under a component.
+pub fn frame_strings(
+    rec: &Recorded,
+    entity: &EntityPath,
+    component: rerun::ComponentIdentifier,
+) -> Vec<String> {
+    rec.store
+        .iter_physical_chunks()
+        .filter(|chunk| chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_slices::<String>(component)
+                .flatten()
+                .map(|text| text.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// An entity's line strips per row, on `frame`.
+pub fn strips(rec: &Recorded, entity: &EntityPath) -> Vec<(i64, Vec<Vec<[f32; 2]>>)> {
+    let frame = TimelineName::try_new("frame").expect("a timeline name");
+    let component = rerun::LineStrips2D::descriptor_strips().component;
+    let mut rows = Vec::new();
+    for chunk in rec.store.iter_physical_chunks() {
+        if chunk.entity_path() != entity {
+            continue;
+        }
+        let Some(column) = chunk.timelines().get(&frame) else {
+            continue;
+        };
+        for (time, row) in column
+            .times_raw()
+            .iter()
+            .zip(chunk.iter_slices::<&[[f32; 2]]>(component))
+        {
+            rows.push((*time, row.iter().map(|strip| strip.to_vec()).collect()));
+        }
+    }
+    rows.sort_by_key(|row| row.0);
+    rows
+}

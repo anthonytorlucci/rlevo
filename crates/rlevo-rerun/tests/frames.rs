@@ -22,7 +22,10 @@ use rlevo_harness::reporter::{Boundary, Frame, Reporter};
 use rlevo_harness::suite::{FrameSampling, Suite, SuiteInfo, TrialInfo, TrialKey};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
-use common::{Recorded, blueprint_file, path, read, read_blueprint, trial_file};
+use common::{
+    Recorded, blueprint_file, frame_strings, path, positions, read, read_blueprint, row_times,
+    strips, trial_file,
+};
 
 const RUN_ID: &str = "00000000000000f5";
 
@@ -92,52 +95,6 @@ fn record(dir: &Path, steps: &[Sent]) -> Recorded {
 
 // ── Reading rows back ───────────────────────────────────────────────────────
 
-/// The times of an entity's rows on `timeline`, in order.
-fn row_times(rec: &Recorded, entity: &EntityPath, timeline: &str) -> Vec<i64> {
-    let timeline = TimelineName::try_new(timeline).expect("a timeline name");
-    let mut times: Vec<i64> = rec
-        .store
-        .iter_physical_chunks()
-        .filter(|chunk| chunk.entity_path() == entity)
-        .filter_map(|chunk| {
-            chunk
-                .timelines()
-                .get(&timeline)
-                .map(|c| c.times_raw().to_vec())
-        })
-        .flatten()
-        .collect();
-    times.sort_unstable();
-    times
-}
-
-/// An entity's 2-D positions per row, on `frame`.
-fn positions(
-    rec: &Recorded,
-    entity: &EntityPath,
-    component: rerun::ComponentIdentifier,
-) -> Vec<(i64, Vec<[f32; 2]>)> {
-    let frame = TimelineName::try_new("frame").expect("a timeline name");
-    let mut rows = Vec::new();
-    for chunk in rec.store.iter_physical_chunks() {
-        if chunk.entity_path() != entity {
-            continue;
-        }
-        let Some(column) = chunk.timelines().get(&frame) else {
-            continue;
-        };
-        for (time, values) in column
-            .times_raw()
-            .iter()
-            .zip(chunk.iter_slices::<[f32; 2]>(component))
-        {
-            rows.push((*time, values.to_vec()));
-        }
-    }
-    rows.sort_by_key(|row| row.0);
-    rows
-}
-
 /// The colours an entity's rows were logged in.
 fn colours(rec: &Recorded, entity: &EntityPath, component: rerun::ComponentIdentifier) -> Vec<u32> {
     rec.store
@@ -147,25 +104,6 @@ fn colours(rec: &Recorded, entity: &EntityPath, component: rerun::ComponentIdent
             chunk
                 .iter_slices::<u32>(component)
                 .flat_map(<[u32]>::to_vec)
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// Every string an entity holds under a component.
-fn strings(
-    rec: &Recorded,
-    entity: &EntityPath,
-    component: rerun::ComponentIdentifier,
-) -> Vec<String> {
-    rec.store
-        .iter_physical_chunks()
-        .filter(|chunk| chunk.entity_path() == entity)
-        .flat_map(|chunk| {
-            chunk
-                .iter_slices::<String>(component)
-                .flatten()
-                .map(|text| text.to_string())
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -189,30 +127,6 @@ fn image_rows(rec: &Recorded, entity: &EntityPath) -> Vec<(i64, Vec<u8>)> {
             .zip(chunk.iter_slices::<&[u8]>(component))
         {
             rows.push((*time, bytes.iter().flat_map(|b| b.to_vec()).collect()));
-        }
-    }
-    rows.sort_by_key(|row| row.0);
-    rows
-}
-
-/// An entity's line strips per row, on `frame`.
-fn strips(rec: &Recorded, entity: &EntityPath) -> Vec<(i64, Vec<Vec<[f32; 2]>>)> {
-    let frame = TimelineName::try_new("frame").expect("a timeline name");
-    let component = rerun::LineStrips2D::descriptor_strips().component;
-    let mut rows = Vec::new();
-    for chunk in rec.store.iter_physical_chunks() {
-        if chunk.entity_path() != entity {
-            continue;
-        }
-        let Some(column) = chunk.timelines().get(&frame) else {
-            continue;
-        };
-        for (time, row) in column
-            .times_raw()
-            .iter()
-            .zip(chunk.iter_slices::<&[[f32; 2]]>(component))
-        {
-            rows.push((*time, row.iter().map(|strip| strip.to_vec()).collect()));
         }
     }
     rows.sort_by_key(|row| row.0);
@@ -408,7 +322,7 @@ fn labels_go_with_their_items() {
         .with_labeled_points("cards", [(p(0.0, 2.0), "A"), (p(1.0, 2.0), "7")]);
     let rec = record(dir.path(), &[Sent::drawn(0, scene)]);
     assert_eq!(
-        strings(
+        frame_strings(
             &rec,
             &frame_part("arms"),
             rerun::Boxes2D::descriptor_labels().component
@@ -416,7 +330,7 @@ fn labels_go_with_their_items() {
         ["arm 0", "arm 1"]
     );
     assert_eq!(
-        strings(
+        frame_strings(
             &rec,
             &frame_part("cards"),
             rerun::Points2D::descriptor_labels().component
@@ -537,7 +451,7 @@ fn a_scalar_part_is_a_named_series() {
         ]
     );
     assert_eq!(
-        strings(
+        frame_strings(
             &rec,
             &means,
             rerun::SeriesLines::descriptor_names().component
