@@ -29,25 +29,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 2D point in the family's natural coordinate frame.
+/// 2D point in the family's natural coordinate frame, now defined with
+/// [`Scene`](super::Scene) and re-exported here for the payload snapshots.
 ///
 /// Each family interprets the frame differently:
 /// - landscapes: `(x, y)` in the search domain.
 /// - box2d: world-space metres.
 /// - locomotion: sagittal-plane projection, `x = forward`, `y = up`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct Point2 {
-    pub x: f32,
-    pub y: f32,
-}
-
-impl Point2 {
-    /// Constructs a new [`Point2`] from the given `x` and `y` coordinates.
-    #[must_use]
-    pub const fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
-    }
-}
+pub use super::scene::Point2;
 
 // ---------------------------------------------------------------------------
 // Landscape2D
@@ -431,13 +420,6 @@ pub trait Classic2DPayloadSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn point2_const_constructor() {
-        const P: Point2 = Point2::new(1.5, -2.5);
-        assert!((P.x - 1.5).abs() < f32::EPSILON);
-        assert!((P.y + 2.5).abs() < f32::EPSILON);
-    }
 
     #[test]
     fn landscape_snapshot_constructs_and_compares() {
