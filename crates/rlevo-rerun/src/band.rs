@@ -25,8 +25,11 @@
 //! bit however its trials were scheduled.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use crate::trial::{Kept, Rows};
+use rerun::{EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
+
+use crate::trial::{Kept, Rows, TrialKind, batching, metric_origin};
 
 /// Each metric and phase, and each trial's rows of it, by trial index.
 type BySeries = BTreeMap<(String, Option<&'static str>), BTreeMap<usize, Rows>>;
@@ -85,10 +88,10 @@ fn clean(rows: &[(i64, f64)]) -> Vec<(i64, f64)> {
 }
 
 /// The seeds that have a finite value, cleaned, in the order given.
-fn cleaned(seeds: &[Vec<(i64, f64)>]) -> Vec<Vec<(i64, f64)>> {
+fn cleaned<S: AsRef<[(i64, f64)]>>(seeds: &[S]) -> Vec<Vec<(i64, f64)>> {
     seeds
         .iter()
-        .map(|rows| clean(rows))
+        .map(|rows| clean(rows.as_ref()))
         .filter(|rows| !rows.is_empty())
         .collect()
 }
@@ -145,7 +148,7 @@ fn read_at(rows: &[(i64, f64)], at: i64) -> f64 {
 /// `points` steps over the span every seed covers, from the latest of their
 /// first steps to the earliest of their last. Empty for fewer than two
 /// seeds with a finite value, or when their spans do not overlap.
-pub(crate) fn on_grid(seeds: &[Vec<(i64, f64)>], points: usize) -> Vec<Point> {
+pub(crate) fn on_grid<S: AsRef<[(i64, f64)]>>(seeds: &[S], points: usize) -> Vec<Point> {
     let seeds = cleaned(seeds);
     if seeds.len() < 2 {
         return Vec::new();
@@ -171,7 +174,7 @@ pub(crate) fn on_grid(seeds: &[Vec<(i64, f64)>], points: usize) -> Vec<Point> {
 /// The band of a generation series: at each generation every seed has, the
 /// mean of their values there. Empty for fewer than two seeds with a finite
 /// value.
-pub(crate) fn aligned(seeds: &[Vec<(i64, f64)>]) -> Vec<Point> {
+pub(crate) fn aligned<S: AsRef<[(i64, f64)]>>(seeds: &[S]) -> Vec<Point> {
     let seeds = cleaned(seeds);
     if seeds.len() < 2 {
         return Vec::new();
@@ -192,6 +195,142 @@ pub(crate) fn aligned(seeds: &[Vec<(i64, f64)>]) -> Vec<Point> {
             Some(Point { at, mean, sd })
         })
         .collect()
+}
+
+/// The band's three series below a metric's origin, each its path's last
+/// part, its name in the legend and its line width. One colour for all
+/// three, the mean the wider.
+const LINES: [(&str, &str, f32); 3] = [
+    ("mean", "mean", 2.5),
+    ("lo", "mean − sd", 1.0),
+    ("hi", "mean + sd", 1.0),
+];
+
+/// Tableau 10's grey, `#7f7f7f`: the band's colour. rerun colours the
+/// seeds itself.
+fn grey() -> rerun::Color {
+    rerun::Color::from_rgb(0x7f, 0x7f, 0x7f)
+}
+
+/// One environment's band file, and what it says about the band.
+#[derive(Debug)]
+pub(crate) struct BandFile<'a> {
+    pub(crate) kind: TrialKind,
+    pub(crate) run_id: &'a str,
+    pub(crate) label: &'a str,
+    pub(crate) env_name: &'a str,
+    pub(crate) env_id: &'a str,
+    /// The trials the band averages.
+    pub(crate) seeds: usize,
+    /// The trials it leaves out because they errored.
+    pub(crate) left_out: usize,
+}
+
+/// One series' band: its metric, its phase, and its points.
+pub(crate) type Band<'a> = (&'a str, Option<&'static str>, Vec<Point>);
+
+/// `/metrics/<metric>[/<phase>]/<label>/<env>/band/<line>`: inside the view
+/// rooted at the metric's origin, beside the trials' numeric indices.
+pub(crate) fn line_path(
+    label: &str,
+    env_name: &str,
+    metric: &str,
+    phase: Option<&str>,
+    line: &str,
+) -> EntityPath {
+    metric_origin(label, env_name, metric, phase).join(&EntityPath::new(vec![
+        EntityPathPart::new("band"),
+        EntityPathPart::new(line),
+    ]))
+}
+
+/// Writes `bands` to `path`, a recording under the run's application ID and
+/// recording ID, so the viewer merges it into the run. Returns how many log
+/// calls rerun refused.
+///
+/// # Errors
+///
+/// When the file cannot be opened.
+pub(crate) fn write(
+    path: &Path,
+    file: &BandFile<'_>,
+    bands: &[Band<'_>],
+) -> Result<u64, rerun::RecordingStreamError> {
+    let stream = RecordingStreamBuilder::new(file.kind.application_id())
+        .recording_id(file.run_id)
+        .batcher_config(batching())
+        .save(path)?;
+    // The wall clock would make two runs of one seed differ.
+    stream.set_log_time_enabled(false);
+    let timeline = match file.kind {
+        TrialKind::Episodic => "step",
+        TrialKind::Generation => "generation",
+    };
+    let mut refused = 0_u64;
+    let mut check = |ok: bool| {
+        if !ok {
+            refused += 1;
+        }
+    };
+    for (metric, phase, points) in bands {
+        for (line, name, width) in LINES {
+            let entity = line_path(file.label, file.env_name, metric, *phase, line);
+            let style = rerun::SeriesLines::new()
+                .with_colors([grey()])
+                .with_widths([width])
+                .with_names([name])
+                .with_aggregation_policy(rerun::components::AggregationPolicy::MinMax);
+            check(stream.log_static(entity.clone(), &style).is_ok());
+            for point in points {
+                let value = match line {
+                    "mean" => point.mean,
+                    "lo" => point.mean - point.sd,
+                    _ => point.mean + point.sd,
+                };
+                log_at(&stream, &entity, timeline, point.at, value, &mut check);
+            }
+        }
+    }
+    let facts = [
+        ("run_id", file.run_id.to_string()),
+        ("run_label", file.label.to_string()),
+        ("env_id", file.env_id.to_string()),
+        ("band_seeds", file.seeds.to_string()),
+        ("band_left_out", file.left_out.to_string()),
+    ];
+    let mut values = rerun::AnyValues::default();
+    for (name, value) in facts {
+        values = values.with_component::<rerun::components::Text>(name, [value]);
+    }
+    // Under a name of the band's own, as a trial's are under the trial's.
+    let properties = EntityPath::properties().join(&EntityPath::new(vec![
+        EntityPathPart::new("band"),
+        EntityPathPart::new(file.label),
+        EntityPathPart::new(file.env_name),
+    ]));
+    check(stream.log_static(properties, &values).is_ok());
+    check(stream.flush_blocking().is_ok());
+    Ok(refused)
+}
+
+/// Logs `value` at `entity` at exactly `at` on `timeline`. rerun keeps the
+/// current time per thread and recording ID, and the trials share the ID,
+/// so it is cleared and set immediately before the call.
+fn log_at(
+    stream: &RecordingStream,
+    entity: &EntityPath,
+    timeline: &'static str,
+    at: i64,
+    value: f64,
+    check: &mut impl FnMut(bool),
+) {
+    stream.reset_time();
+    stream.set_time_sequence(timeline, at);
+    check(
+        stream
+            .log(entity.clone(), &rerun::Scalars::single(value))
+            .is_ok(),
+    );
 }
 
 #[cfg(test)]

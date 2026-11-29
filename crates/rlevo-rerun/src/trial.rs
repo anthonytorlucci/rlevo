@@ -178,7 +178,7 @@ const BATCHING: ChunkBatcherConfig = ChunkBatcherConfig {
 ///
 /// rerun reads them itself only for a stream given no configuration, so a
 /// stream given this one must apply them.
-fn batching() -> ChunkBatcherConfig {
+pub(crate) fn batching() -> ChunkBatcherConfig {
     BATCHING.apply_env().unwrap_or_else(|error| {
         tracing::warn!(
             target: "rlevo_rerun",
