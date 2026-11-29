@@ -507,13 +507,15 @@ impl<const K: usize> Environment for KArmedBandit<K> {
 /// `arm_mean`, a series per arm.
 impl<const K: usize> rlevo_core::render::SceneSource for KArmedBandit<K> {
     fn scene(&self) -> rlevo_core::render::Scene {
-        arm_scene(&self.arm_means)
+        arm_scene("arm_mean", &self.arm_means)
     }
 }
 
-/// The k-armed family's drawing of a set of arm means: a labelled bar per
-/// arm, a zero line, and the means as the scalar part `arm_mean`.
-pub(super) fn arm_scene(means: &[f32]) -> rlevo_core::render::Scene {
+/// The bandit family's drawing of a value per arm: a labelled bar per arm
+/// from 0 to its value, a zero line, and the values as the scalar part
+/// `name`, a series per arm (`arm_mean` for a mean, `arm_payoff` for the
+/// adversarial schedule's payoff).
+pub(super) fn arm_scene(name: &str, means: &[f32]) -> rlevo_core::render::Scene {
     use rlevo_core::render::{Point2, Rect, Scene};
     let arm_x = |arm: usize| f32::from(u16::try_from(arm).unwrap_or(u16::MAX));
     let last = arm_x(means.len().saturating_sub(1));
@@ -534,7 +536,7 @@ pub(super) fn arm_scene(means: &[f32]) -> rlevo_core::render::Scene {
             }),
         )
         .with_scalars(
-            "arm_mean",
+            name,
             means
                 .iter()
                 .enumerate()

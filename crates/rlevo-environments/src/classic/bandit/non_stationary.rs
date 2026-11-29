@@ -324,6 +324,15 @@ impl<const K: usize> Environment for NonStationaryBandit<K> {
 // ASCII renderer
 // ---------------------------------------------------------------------------
 
+/// Draws each arm's current mean, which drifts every step, as the k-armed
+/// bandit draws its fixed ones: a labelled bar per arm and the scalar part
+/// `arm_mean`.
+impl<const K: usize> rlevo_core::render::SceneSource for NonStationaryBandit<K> {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        super::k_armed::arm_scene("arm_mean", &self.arm_means)
+    }
+}
+
 impl<const K: usize> crate::render::AsciiRenderable for NonStationaryBandit<K> {
     fn render_ascii(&self) -> String {
         let (best_arm, best_mean) = super::k_armed::argmax(&self.arm_means);
@@ -729,5 +738,39 @@ mod tests {
                 line.chars().count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Primitive, Scene, SceneSource};
+
+    use super::NonStationaryBandit;
+    use crate::classic::bandit::KArmedBanditAction;
+
+    fn means(scene: &Scene) -> Vec<f64> {
+        match scene
+            .parts()
+            .find(|(n, _)| *n == "arm_mean")
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::Scalar { values, .. }) => values.clone(),
+            other => panic!("arm_mean: {other:?}"),
+        }
+    }
+
+    /// The means drawn are the current ones, which drift as the bandit steps.
+    #[test]
+    fn the_drawn_means_drift_with_the_bandit() {
+        let mut env: NonStationaryBandit<5> = NonStationaryBandit::with_seed(7);
+        env.reset().expect("reset");
+        let before = means(&env.scene());
+        env.step(KArmedBanditAction::new(0).expect("arm"))
+            .expect("step");
+        let after = means(&env.scene());
+        assert_ne!(before, after, "the means drifted");
+        let current: Vec<f64> = env.arm_means.iter().map(|&m| f64::from(m)).collect();
+        assert_eq!(after, current);
     }
 }
