@@ -10,9 +10,10 @@ harness.
 **Unreleased.** `RerunSink` records a run's metrics: every episode's return
 and length, every metric an agent or a generation loop reports, each trial's
 identity and build, and an entry for a trial that errored. With `UpdateLayer`
-installed it also records per-update statistics, such as PPO's losses. It
-writes a default layout for the metrics. Environment frames are not recorded
-yet.
+installed it also records per-update statistics, such as PPO's losses. For a
+suite that draws its environments (`Suite::with_scene`), it records the
+frames of the sampled episodes, with each step's reward. It writes a default
+layout: a view of each drawn trial's frames, and a view per metric.
 
 `rlevo-rerun` is the one crate in the workspace that depends on rerun. The
 harness (`rlevo-harness`) reports a run through its `Reporter` trait and
@@ -26,10 +27,18 @@ cargo add rlevo rlevo-rerun
 ```
 
 ```rust,ignore
+use rlevo::core::render::SceneSource;
+use rlevo::harness::suite::FrameSampling;
 use rlevo_rerun::{RerunConfig, RerunSink, UpdateLayer};
 
 // Optional, once per process: per-update statistics.
 tracing_subscriber::registry().with(UpdateLayer::new()).init();
+
+// Optional: draw the environment, here every 4th step of trial 0's
+// evaluation episodes.
+let suite = suite
+    .with_scene(SceneSource::scene)
+    .with_frames(FrameSampling::default().every(4));
 
 let mut sink = RerunSink::new(RerunConfig::new("runs", "ppo"))?;
 let report = evaluator.run_suite(&suite, make_agent, &mut sink);
@@ -42,7 +51,8 @@ A run writes one file per trial into `runs/<run ID>/`, all under one
 recording ID, so the viewer shows them as one recording. The run ID is in the
 harness's report (`BenchmarkReport::run_id`). Beside the trial files, at the
 suite's end, it writes the run's blueprint, `runs/<run ID>/ppo.rbl`: a tab per
-environment and a view per metric, with every seed overlaid. One sink records
+environment, with a view of each drawn trial's frames and a view per metric,
+every seed overlaid. One sink records
 run after run, each in its own directory. `viewer_instructions` names the
 viewer version that wrote the files and the command that opens them. With
 a blueprint, that command pipes the files to the viewer's standard input,

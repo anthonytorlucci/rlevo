@@ -11,6 +11,29 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **An environment can be drawn, for any viewer: `Scene` and
+  `SceneSource`** (`rlevo_core::render`). A `Scene` is a frame as named
+  parts of geometry, `+y` up: points, line strips and boxes (each
+  optionally labelled), an RGB image, and named scalars, plus optional
+  bounds. It carries no colours or styles; the viewer adapter decides how
+  each part looks. `SceneSource` is the opt-in trait an environment
+  implements to supply one, through `&self`. It is not a supertrait of
+  `Environment`. CartPole, CarRacing (its observation, as an image) and
+  the k-armed bandit (a labelled bar per arm, and its means as named
+  scalars) implement it, and `TimeLimit` forwards it. `Point2` moves to
+  `render::scene` and is re-exported where it was.
+- **The harness hands sampled frames to reporters.** `Suite::with_scene`
+  takes any `Fn(&E) -> Scene` (an environment's `SceneSource::scene`, or a
+  function of its state), and `Suite::with_frames` a `FrameSampling`. By
+  default that is the evaluation episodes of each environment's first
+  trial, the scene drawn after `reset` and on every step. `every(n)` sets
+  the stride, and `with_training()` adds the training episodes.
+  `Reporter::on_frame` receives a `Frame` after the `reset` and after every
+  step of a sampled episode. A frame carries the step's reward and reward
+  components, and the scene on the frames the stride selects.
+  `Reporter::wants_frames` defaults to `false`, so a sink that does not ask
+  costs nothing. Drawing and reporting are left out of the trial's wall
+  clock.
 - **`rlevo-rerun`, a recording sink for the evaluation harness.** A new
   crate, added to a manifest beside `rlevo` (`cargo add rlevo-rerun`).
   `RerunSink` is a harness `Reporter`: hand it to `Evaluator::run_suite` or
@@ -71,11 +94,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     is on a release line of its own, so that a rerun upgrade is a release of
     this crate and not of `rlevo`. It is the one crate that links rerun, and
     the `rlevo` umbrella does not carry it.
-  - Not yet recorded: environment frames, with a layout for them, and the
-    cross-seed band.
+  - **Frames.** For a suite that draws its environments, the sink logs
+    each sampled frame's scene below
+    `/env/<run label>/<environment>/<trial>/<part>`, with `+y` up turned to
+    the viewer's `+y` down. Each part is coloured from a fixed palette, in
+    the order the trial first draws it. A part is logged only when it
+    changes, and cleared at the frame a scene drops it. The step's reward,
+    its reward components and the scene's scalar parts are series at
+    `env/reward`, `env/reward_component/<key>` and `env/<name>`. Every
+    frame is on `step` and on a `frame` timeline, where an episode's last
+    frame and the next episode's first, which share a `step`, are apart.
+    The blueprint gives each drawn trial a 2-D view, first in its
+    environment's tab, in its scene's bounds.
+  - **Every series is drawn min/max**, so a sparse spike is not averaged
+    away over a long run.
+  - Not yet recorded: the cross-seed band.
 
 ### Breaking changes
 
+- **`EpisodicTrial` is `#[non_exhaustive]`.** Build one with
+  `EpisodicTrial::new(env, agent, agent_seed)`, and give it a scene with
+  `with_scene`; its three fields stay public. **A `Suite` can no longer be
+  built by struct literal** outside `rlevo-harness`, since it gains two
+  private fields; build it with `Suite::new`. `Reporter` gains two methods,
+  both with defaults, so an existing sink compiles unchanged.
 - **PPO's and PPG's per-update event has a target of its own and metric
   names.** Each update is still one `tracing::info!`, now at the target
   `rlevo::update` (`rlevo_core::fitness::UPDATE_TARGET`, a constant an

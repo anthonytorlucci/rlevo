@@ -28,6 +28,8 @@
 //! - every update's statistics that a learner logs as a `tracing` event at
 //!   [`UPDATE_TARGET`](rlevo_core::fitness::UPDATE_TARGET), when
 //!   [`UpdateLayer`] is installed;
+//! - the environment's frames, when the suite draws it (see
+//!   [Frames](#frames));
 //! - the trial's identity, task and build, as properties of the recording;
 //! - a status entry, when the trial ended in an error.
 //!
@@ -37,6 +39,53 @@
 //! metric. The environment is its ID; in a suite that has one ID more than
 //! once, each of those is `<environment index>-<ID>`, so the two do not
 //! share a path.
+//!
+//! Every series is drawn by the least and greatest value under each pixel,
+//! not their mean, which is the viewer's default. Over a long run the mean
+//! draws a sparse spike, such as a reward bonus or a loss that blows up, at
+//! a fraction of its height.
+//!
+//! ## Frames
+//!
+//! A suite given a scene
+//! ([`Suite::with_scene`](rlevo_harness::suite::Suite::with_scene), usually
+//! an environment's
+//! [`SceneSource::scene`](rlevo_core::render::SceneSource::scene)) hands
+//! the sink a frame after the `reset` and after each step of the episodes
+//! it samples. By default those are the evaluation episodes of each
+//! environment's first trial
+//! ([`FrameSampling`](rlevo_harness::suite::FrameSampling)). Every frame
+//! carries the step's reward and reward components, and the frames at the
+//! sampling's stride carry the drawn scene. The sink logs:
+//!
+//! - the scene's parts below `/env/<run label>/<environment>/<trial>/<part>`.
+//!   A `/` in a part's name makes a level; empty levels are dropped, and a
+//!   name with none is `_`. Points, line strips and boxes are drawn with
+//!   the scene's `+y` up turned to the viewer's `+y` down, and an image as
+//!   it is, row 0 at the top. Each part has a colour of its own from a
+//!   fixed palette, given in the order the trial first draws its parts, so
+//!   a scene names kinds as parts (`tiles/wall`, `tiles/lava`) and sets no
+//!   colour;
+//! - a part only when it differs from what was last logged at its path, so
+//!   a layout that holds still for an episode is one row. A part the last
+//!   scene had and this one has not is cleared at that frame, since the
+//!   viewer shows the latest value at its time cursor and would otherwise
+//!   go on drawing it;
+//! - the step's reward as the metric `env/reward`, each reward component as
+//!   `env/reward_component/<key>`, and each of the scene's scalar parts as
+//!   `env/<name>`, a series per named value. They are series like any other
+//!   metric, with views of their own in the blueprint. A scalar part named
+//!   `reward`, or starting with `reward_component/`, would share a path with
+//!   these, so do not name one so.
+//!
+//! Every frame's rows are on `step` and on `frame`, the frame's index in its
+//! trial. An episode's last frame and the next episode's first share a
+//! `step`, since no step is taken between them, so on `step` the viewer
+//! shows the second. On `frame` each has a place of its own.
+//!
+//! The frames are of the sampled episodes only: by default, one trial of
+//! each environment. A drawn scene costs more than a number, and an image
+//! more again, so set the sampling's stride for the environment.
 //!
 //! ## The run's blueprint
 //!
@@ -48,10 +97,13 @@
 //! ```
 //!
 //! with the label cleaned as in the trial files' names. It has a tab per
-//! environment, named for it, and in each tab a grid of one time-series view
-//! per metric the run's trials logged, update statistics among them. A view
-//! is rooted at its metric's path less the trial index, so that
-//! environment's trials overlay in it. Episode return and length come first,
+//! environment, named for it, and in each tab a grid. The grid starts with a
+//! 2-D view for each trial that drew frames, rooted at its frame root and
+//! showing the region its scene's bounds ask for, when the scene gives
+//! bounds. Then come the time-series views, one per metric the run's trials
+//! logged, update statistics and the `env/` series among them. A
+//! time-series view is rooted at its metric's path less the trial index, so
+//! that environment's trials overlay in it. Episode return and length come first,
 //! each split into a training view and an evaluation view, and the other
 //! metrics follow in order of name. A suite of one environment is shown as
 //! its grid alone, with no tabs. The viewer opens on the `step` timeline, or
@@ -94,7 +146,8 @@
 //! # What it touches
 //!
 //! The sink writes files, and only in the output directory it was given:
-//! the trial files and the blueprint. It opens no network connection and
+//! the trial files and the blueprint. It reads an environment only through
+//! the scene the harness hands it, drawn through `&E`. It opens no network connection and
 //! starts no server and no viewer. [`RerunSink::viewer_instructions`]
 //! returns the command that opens a run as text; running it is the
 //! researcher's act, and the command tells the viewer to listen on this
