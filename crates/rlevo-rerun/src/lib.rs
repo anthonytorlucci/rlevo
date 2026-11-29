@@ -256,6 +256,7 @@
 
 mod band;
 mod blueprint;
+mod fan;
 mod frame;
 mod layer;
 mod registry;

@@ -12,6 +12,7 @@ use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
 
 use crate::band::{self, BandFile, EnvSeries};
 use crate::blueprint;
+use crate::fan::{self, FanView};
 use crate::registry::{self, RunState};
 use crate::trial::{
     FrameView, TrialIdentity, TrialKind, TrialStream, env_name, file_safe, sequence,
@@ -177,6 +178,8 @@ pub struct RerunSink {
     metric_names: BTreeSet<(String, Option<&'static str>)>,
     /// The trials of the run that drew frames, gathered as each is written.
     frame_views: Vec<FrameView>,
+    /// The fans the run's trials logged, gathered as each is written.
+    fan_views: Vec<FanView>,
     /// What each environment's trials kept for its band, by environment
     /// index, gathered as each trial is written.
     series: BTreeMap<usize, EnvSeries>,
@@ -213,6 +216,7 @@ impl RerunSink {
             env_ids: Vec::new(),
             metric_names: BTreeSet::new(),
             frame_views: Vec::new(),
+            fan_views: Vec::new(),
             series: BTreeMap::new(),
             blueprint: None,
             histograms_skipped: BTreeSet::new(),
@@ -331,9 +335,12 @@ impl RerunSink {
         }
         entry.send_properties(stream, &ended.facts);
         entry.flush(stream);
-        self.metric_names.append(&mut entry.take_logged());
-        self.frame_views.extend(entry.frame_view());
         let id = entry.identity();
+        let mut logged = entry.take_logged();
+        self.fan_views
+            .extend(fan::views(&id.env_name, id.trial_idx, &logged));
+        self.metric_names.append(&mut logged);
+        self.frame_views.extend(entry.frame_view());
         self.series.entry(id.env_idx).or_default().add(
             id.trial_idx,
             ended.errored,
@@ -474,6 +481,7 @@ impl RerunSink {
             &env_names,
             &self.metric_names,
             &self.frame_views,
+            &self.fan_views,
         ) {
             Ok(()) => self.blueprint = Some(path),
             Err(error) => tracing::warn!(
@@ -497,6 +505,7 @@ impl Reporter for RerunSink {
         self.written.clear();
         self.metric_names.clear();
         self.frame_views.clear();
+        self.fan_views.clear();
         self.series.clear();
         self.blueprint = None;
         self.histograms_skipped.clear();

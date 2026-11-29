@@ -419,30 +419,35 @@ pub fn metric_parents(run_dir: &Path) -> Vec<(EntityPath, String)> {
 }
 
 /// Rules 1 and 2, the blueprint held to the data: every metric entity of
-/// the run's trial files is under exactly one view's origin, and every
-/// view's origin has a metric entity under it.
+/// the run's files is under exactly one view, a metric view rooted at its
+/// origin or a fan view that lists it, and every view shows something.
 pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
     let parents = metric_parents(run_dir);
     assert!(!parents.is_empty(), "the run recorded no metric");
+    let whole = |view: &View| view.contents == ["$origin/**"];
     for (entity, parent) in &parents {
-        let rooted = layout.views.iter().filter(|v| v.origin == *parent).count();
-        assert_eq!(rooted, 1, "{entity} has {rooted} views: {layout:#?}");
+        let rooted = layout
+            .views
+            .iter()
+            .filter(|v| whole(v) && v.origin == *parent)
+            .count();
+        let listed = layout
+            .views
+            .iter()
+            .filter(|v| v.contents.contains(&format!("+ {entity}")))
+            .count();
+        assert_eq!(
+            rooted + listed,
+            1,
+            "{entity} has {rooted} metric views and {listed} fan views: {layout:#?}"
+        );
     }
     for view in &layout.views {
         if view.class == "2D" {
             assert_frame_view(view, run_dir);
             continue;
         }
-        assert!(
-            parents.iter().any(|(_, parent)| *parent == view.origin),
-            "the view {:?} at {} shows nothing",
-            view.title,
-            view.origin
-        );
         assert_eq!(view.class, "TimeSeries", "{view:?}");
-        // Everything below the origin: the trials are its children, so the
-        // origin alone would show nothing.
-        assert_eq!(view.contents, ["$origin/**"], "{view:?}");
         // The whole run. A view that leaves its range to the viewer opens,
         // on a run longer than 2,000 steps, on the 1,000 either side of the
         // time cursor, with its training curve out of sight.
@@ -451,6 +456,27 @@ pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
             [rerun::external::re_types_core::encodings::TimeRange::EVERYTHING],
             "{view:?}"
         );
+        if whole(view) {
+            // Everything below the origin: the trials are its children, so
+            // the origin alone would show nothing.
+            assert!(
+                parents.iter().any(|(_, parent)| *parent == view.origin),
+                "the view {:?} at {} shows nothing",
+                view.title,
+                view.origin
+            );
+        } else {
+            // A fan view lists its members; each is logged.
+            assert!(!view.contents.is_empty(), "{view:?}");
+            for listed in &view.contents {
+                let entity = listed.strip_prefix("+ ").expect("an included entity");
+                assert!(
+                    parents.iter().any(|(e, _)| e.to_string() == entity),
+                    "the fan view {:?} lists {entity}, which no file holds",
+                    view.title
+                );
+            }
+        }
     }
 }
 

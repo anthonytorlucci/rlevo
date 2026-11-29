@@ -40,9 +40,10 @@ use rerun::external::re_sdk_types::blueprint::components::{
 use rerun::external::re_sdk_types::components::Name;
 use rerun::external::re_sdk_types::encodings::{Range1D, Range2D, Uuid};
 use rerun::external::re_types_core::encodings::TimeRange as Range;
-use rerun::{EntityPath, RecordingStreamBuilder};
+use rerun::{EntityPath, EntityPathPart, RecordingStreamBuilder};
 use rlevo_core::render::Rect;
 
+use crate::fan::{self, FanView};
 use crate::frame::view_ranges;
 use crate::trial::{FrameView, TrialKind, frame_origin, metric_origin};
 
@@ -71,6 +72,9 @@ enum ViewKind {
     Series,
     /// A trial's frames, in the region its scene's bounds ask for, if any.
     Frames(Option<Rect>),
+    /// A trial's fan: the members' entities, listed, since the trial index
+    /// ends each path and a query takes only a trailing `/**`.
+    Fan(Vec<EntityPath>),
 }
 
 /// One environment's grid: its name and its views, in order.
@@ -133,15 +137,20 @@ fn title(metric: &str, phase: Option<&str>) -> String {
     }
 }
 
-/// Every environment's grid: a view for every pair of `names`, rooted at
-/// the pair's origin in that environment.
+/// Every environment's grid: its trials' frame views, then its trials'
+/// fans, then a view for every pair of `names` that is not a fan's member,
+/// rooted at the pair's origin in that environment.
 fn layout(
     label: &str,
     env_names: &[String],
     names: &BTreeSet<(String, Option<&'static str>)>,
     frames: &[FrameView],
+    fans: &[FanView],
 ) -> Vec<EnvLayout> {
-    let pairs = ordered(names);
+    let pairs: Vec<(&str, Option<&'static str>)> = ordered(names)
+        .into_iter()
+        .filter(|&(metric, phase)| fan::member(metric, phase).is_none())
+        .collect();
     env_names
         .iter()
         .map(|env| {
@@ -154,6 +163,25 @@ fn layout(
                 origin: frame_origin(label, env, view.trial_idx),
                 kind: ViewKind::Frames(view.bounds),
             });
+            // A fan per family, each trial's in trial order.
+            let fan_views = fans
+                .iter()
+                .filter(|fan| fan.env_name == *env)
+                .map(|fan| ViewSpec {
+                    title: format!("{}, trial {}", fan.family, fan.trial_idx),
+                    origin: fan::origin(&fan.family),
+                    kind: ViewKind::Fan(
+                        fan.members
+                            .iter()
+                            .map(|&place| {
+                                let metric = format!("{}/{}", fan.family, fan::MEMBERS[place]);
+                                metric_origin(label, env, &metric, None).join(&EntityPath::new(
+                                    vec![EntityPathPart::new(fan.trial_idx.to_string())],
+                                ))
+                            })
+                            .collect(),
+                    ),
+                });
             let series = pairs.iter().map(|&(metric, phase)| ViewSpec {
                 title: title(metric, phase),
                 // From the one function the trials' paths come from, so
@@ -163,7 +191,7 @@ fn layout(
             });
             EnvLayout {
                 name: env.clone(),
-                views: frame_views.chain(series).collect(),
+                views: frame_views.chain(fan_views).chain(series).collect(),
             }
         })
         .collect()
@@ -234,12 +262,16 @@ fn store(
                 "view/{}",
                 hyphenated(id(&["view", application, label, &env.name, &view.title]))
             );
-            blueprint.log(
-                format!("{path}/ViewContents"),
-                &ViewContents::new([QueryExpression("$origin/**".into())]),
-            )?;
+            let contents: Vec<QueryExpression> = match &view.kind {
+                ViewKind::Fan(entities) => entities
+                    .iter()
+                    .map(|entity| QueryExpression(format!("+ {entity}").into()))
+                    .collect(),
+                _ => vec![QueryExpression("$origin/**".into())],
+            };
+            blueprint.log(format!("{path}/ViewContents"), &ViewContents::new(contents))?;
             let class = match view.kind {
-                ViewKind::Series => "TimeSeries",
+                ViewKind::Series | ViewKind::Fan(_) => "TimeSeries",
                 ViewKind::Frames(_) => "2D",
             };
             blueprint.log(
@@ -250,7 +282,7 @@ fn store(
             )?;
             match &view.kind {
                 // The whole run, not the viewer's window around the cursor.
-                ViewKind::Series => blueprint.log(
+                ViewKind::Series | ViewKind::Fan(_) => blueprint.log(
                     format!("{path}/TimeAxis"),
                     &TimeAxis::new().with_view_range(TimeRange(Range::EVERYTHING)),
                 )?,
@@ -315,8 +347,9 @@ pub(crate) fn write(
     env_names: &[String],
     names: &BTreeSet<(String, Option<&'static str>)>,
     frames: &[FrameView],
+    fans: &[FanView],
 ) -> Result<(), BlueprintError> {
-    let messages = store(kind, label, &layout(label, env_names, names, frames))
+    let messages = store(kind, label, &layout(label, env_names, names, frames, fans))
         .map_err(BlueprintError::Stream)?;
     // Before the file is opened: with rerun switched off there is no store,
     // and no file is left behind for it.
@@ -426,7 +459,7 @@ mod tests {
             ("rl/policy_loss", None),
         ]);
         let envs = ["cartpole".to_string(), "env 1/b".to_string()];
-        let grids = layout("my run", &envs, &set, &[]);
+        let grids = layout("my run", &envs, &set, &[], &[]);
         assert_eq!(grids.len(), 2);
         for (grid, env) in grids.iter().zip(&envs) {
             assert_eq!(&grid.name, env);
