@@ -91,6 +91,11 @@ const WHEEL_MOUNTS: [[f32; 2]; 4] = [
     [-CAR_W - 0.05, -CAR_H * 0.7],
     [CAR_W + 0.05, -CAR_H * 0.7],
 ];
+/// A wheel's density as a fraction of the body's: 0.0001 at the default
+/// `car_density` of 0.001. Tied to the body's so that the wheels weigh the
+/// same share of the car at any density; the controls push the body alone,
+/// and wheels that outweighed it would be thrown about by those pushes.
+const WHEEL_DENSITY_RATIO: f32 = 0.1;
 
 /// `CarRacing` reinforcement learning environment.
 ///
@@ -196,7 +201,7 @@ impl CarRacing {
             );
             self.world.add_collider(
                 ColliderBuilder::cuboid(0.02, 0.04)
-                    .density(0.0001)
+                    .density(self.config.car_density * WHEEL_DENSITY_RATIO)
                     .friction(self.config.friction),
                 wheel_rb,
             );
@@ -220,10 +225,11 @@ impl CarRacing {
     /// Each control is stated as what it does to the car's motion, and the
     /// push it takes is worked out from the car's real mass and rotational
     /// inertia (the body and the four wheels it carries), so the controls do
-    /// not depend on the car's size or density:
+    /// not depend on the car's density:
     ///
     /// - **gas** accelerates the car forward, so that full gas settles at
-    ///   [`TOP_SPEED`] against the body's linear damping;
+    ///   [`TOP_SPEED`] against the body's linear damping (the wheels have
+    ///   none, so the thrust is sized by the body's mass alone);
     /// - **steer** sets the rate the car turns at, `steer` times its forward
     ///   speed over [`MIN_TURN_RADIUS`]: a bicycle turning at a radius no
     ///   tighter than that;
@@ -279,10 +285,11 @@ impl CarRacing {
                 }
             };
 
-            // Gas → forward acceleration, settling at `TOP_SPEED` under the
-            // body's linear damping at full gas.
+            // Gas → forward acceleration, settling at `TOP_SPEED` at full gas:
+            // the damping that balances it acts on the body alone, so the
+            // thrust is sized by the body's mass, not the assembly's.
             car.add_force(
-                forward * (action.gas() * TOP_SPEED * LINEAR_DAMPING * mass),
+                forward * (action.gas() * TOP_SPEED * LINEAR_DAMPING * car.mass()),
                 true,
             );
 
@@ -1208,8 +1215,13 @@ mod divergence_tests {
     use crate::box2d::car_racing::CarRacingAction;
 
     fn env() -> CarRacing {
+        env_with(CarRacingConfig::default().car_density)
+    }
+
+    fn env_with(car_density: f32) -> CarRacing {
         CarRacing::with_config(CarRacingConfig {
             max_steps: 1000,
+            car_density,
             // The lap would end the episode early; these tests want all of
             // it.
             lap_complete_percent: 1.0,
@@ -1239,44 +1251,67 @@ mod divergence_tests {
         (car.linvel().length(), car.angvel().abs(), worst_mount)
     }
 
-    /// A whole episode under each of five fixed actions, from a no-op to
-    /// full gas with full lock: the motion stays finite, the speed under
-    /// [`TOP_SPEED`], the turn rate under what [`MIN_TURN_RADIUS`] allows at
-    /// that speed, and every wheel on its mount. Before the controls were
-    /// sized from the car's mass, every one of these went non-finite within
-    /// 18 steps, and steering at speed threw the wheels off by step 3.
+    /// A whole episode under each of seven actions, from a no-op to full
+    /// gas with full lock and a brake at speed, at densities from far
+    /// lighter to far heavier than the default: the motion stays finite,
+    /// the speed under [`TOP_SPEED`], the turn rate under what
+    /// [`MIN_TURN_RADIUS`] allows at that speed, and every wheel on its
+    /// mount. Before the controls were sized from the car's mass, every one
+    /// of these went non-finite within 18 steps, and steering at speed threw
+    /// the wheels off by step 3; before the wheels' density followed the
+    /// body's, a light car went non-finite under a brake at speed.
     #[test]
     fn the_car_stays_finite_and_within_its_limits_for_a_whole_episode() {
-        let actions = [
-            ("no-op", CarRacingAction::new(0.0, 0.0, 0.0)),
-            ("gas", CarRacingAction::new(0.0, 0.3, 0.0)),
-            ("full gas, full lock", CarRacingAction::new(1.0, 1.0, 0.0)),
-            ("brake", CarRacingAction::new(0.0, 0.0, 1.0)),
-            ("gas, brake, steer", CarRacingAction::new(-0.5, 1.0, 0.5)),
+        let lock = CarRacingAction::new(1.0, 1.0, 0.0);
+        // Each case drives its first action for half the episode, then its
+        // second.
+        let cases = [
+            ("no-op", CarRacingAction::new(0.0, 0.0, 0.0), None),
+            ("gas", CarRacingAction::new(0.0, 0.3, 0.0), None),
+            ("full gas", CarRacingAction::new(0.0, 1.0, 0.0), None),
+            ("full gas, full lock", lock.clone(), None),
+            ("brake", CarRacingAction::new(0.0, 0.0, 1.0), None),
+            (
+                "gas, brake, steer",
+                CarRacingAction::new(-0.5, 1.0, 0.5),
+                None,
+            ),
+            (
+                "full lock, then brake",
+                lock,
+                Some(CarRacingAction::new(1.0, 0.0, 1.0)),
+            ),
         ];
         let turn_limit = TOP_SPEED / MIN_TURN_RADIUS;
-        for (name, action) in actions {
-            let mut env = env();
-            env.reset().expect("reset");
-            for step in 1..=1000 {
-                let snap = env.step(action.clone()).expect("step");
-                assert!(env.motion_is_finite(), "{name}: non-finite at step {step}");
-                let (speed, turn, mount) = motion(&env);
-                assert!(
-                    speed <= TOP_SPEED * 1.01,
-                    "{name}: speed {speed} at step {step}"
-                );
-                assert!(
-                    turn <= turn_limit * 1.01,
-                    "{name}: turn rate {turn} at step {step}"
-                );
-                assert!(
-                    mount < 0.01,
-                    "{name}: a wheel {mount} off its mount at step {step}"
-                );
-                if snap.status.is_done() {
-                    assert_eq!(step, 1000, "{name}: truncated at max_steps, not before");
-                    break;
+        for density in [1e-6, CarRacingConfig::default().car_density, 1.0] {
+            for (case, first, then) in &cases {
+                let name = format!("{case} at density {density}");
+                let mut env = env_with(density);
+                env.reset().expect("reset");
+                for step in 1..=1000 {
+                    let action = match then {
+                        Some(then) if step > 500 => then.clone(),
+                        _ => first.clone(),
+                    };
+                    let snap = env.step(action).expect("step");
+                    assert!(env.motion_is_finite(), "{name}: non-finite at step {step}");
+                    let (speed, turn, mount) = motion(&env);
+                    assert!(
+                        speed <= TOP_SPEED * 1.01,
+                        "{name}: speed {speed} at step {step}"
+                    );
+                    assert!(
+                        turn <= turn_limit * 1.01,
+                        "{name}: turn rate {turn} at step {step}"
+                    );
+                    assert!(
+                        mount < 0.01,
+                        "{name}: a wheel {mount} off its mount at step {step}"
+                    );
+                    if snap.status.is_done() {
+                        assert_eq!(step, 1000, "{name}: truncated at max_steps, not before");
+                        break;
+                    }
                 }
             }
         }
