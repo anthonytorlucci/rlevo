@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use rlevo_core::render::Scene;
+
 use crate::task::TaskFingerprint;
 
 /// Factory that constructs a fresh environment instance from a seed.
@@ -12,6 +14,85 @@ use crate::task::TaskFingerprint;
 /// The closure MUST route `seed` to every RNG the environment owns so that
 /// two invocations with the same seed yield identical trajectories.
 pub type EnvFactory<E> = Arc<dyn Fn(u64) -> E + Send + Sync>;
+
+/// Draws an environment as a [`Scene`], reading it through `&E`.
+///
+/// What [`Suite::with_scene`] keeps: an environment's
+/// [`SceneSource::scene`](rlevo_core::render::SceneSource::scene), or any
+/// function of the environment's state.
+pub type SceneFn<E> = Arc<dyn Fn(&E) -> Scene + Send + Sync>;
+
+/// Which episodes of a suite's trials deliver frames, and how often a frame
+/// carries a drawn scene.
+///
+/// The episodes are those of each environment's first trial (trial index
+/// 0): the evaluation episodes, and the training episodes too after
+/// [`with_training`](Self::with_training). In a sampled episode every step
+/// delivers a frame with its reward and reward components; the scene is
+/// drawn after `reset` and on every `stride`-th step after it.
+///
+/// The default is the evaluation episodes, stride 1. A drawn scene costs
+/// more than a number and a recorded image more again, so set the stride
+/// for the environment: 4 for the `Box2D` environments and 6 for locomotion
+/// are what the report stack used, and an image (`CarRacing`, 27,648 bytes
+/// raw) wants more.
+///
+/// `#[non_exhaustive]`: built with `default()` and the methods below, so a
+/// later setting is not a breaking change.
+///
+/// # Examples
+///
+/// ```
+/// use rlevo_harness::suite::FrameSampling;
+///
+/// let sampling = FrameSampling::default().every(4).with_training();
+/// assert_eq!(sampling.stride(), 4);
+/// assert!(sampling.training());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameSampling {
+    stride: usize,
+    training: bool,
+}
+
+impl Default for FrameSampling {
+    fn default() -> Self {
+        Self {
+            stride: 1,
+            training: false,
+        }
+    }
+}
+
+impl FrameSampling {
+    /// Draws the scene on every `stride`-th step of a sampled episode, and
+    /// after its `reset`. A stride of 0 is taken as 1.
+    #[must_use]
+    pub const fn every(mut self, stride: usize) -> Self {
+        self.stride = if stride == 0 { 1 } else { stride };
+        self
+    }
+
+    /// Samples the training episodes as well as the evaluation ones.
+    #[must_use]
+    pub const fn with_training(mut self) -> Self {
+        self.training = true;
+        self
+    }
+
+    /// The stride: the scene is drawn on steps that are a multiple of it.
+    #[must_use]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Whether training episodes are sampled.
+    #[must_use]
+    pub const fn training(&self) -> bool {
+        self.training
+    }
+}
 
 /// One unit an [`Evaluator`](crate::evaluator::Evaluator) runs trials of: an
 /// environment, a landscape, or anything else a trial is built from, named by
@@ -126,6 +207,8 @@ pub struct Suite<E> {
     pub name: String,
     /// Registered environments, in insertion order.
     pub envs: Vec<SuiteEnv<E>>,
+    scene: Option<SceneFn<E>>,
+    frames: FrameSampling,
 }
 
 impl<E> std::fmt::Debug for Suite<E> {
@@ -136,6 +219,8 @@ impl<E> std::fmt::Debug for Suite<E> {
                 "envs",
                 &self.envs.iter().map(|e| &e.unit.id).collect::<Vec<_>>(),
             )
+            .field("scene", &self.scene.is_some())
+            .field("frames", &self.frames)
             .finish()
     }
 }
@@ -146,7 +231,64 @@ impl<E> Suite<E> {
         Self {
             name: name.into(),
             envs: Vec::new(),
+            scene: None,
+            frames: FrameSampling::default(),
         }
+    }
+
+    /// Draws the suite's environments with `scene`, so a sink that
+    /// [wants frames](crate::reporter::Reporter::wants_frames) receives
+    /// them.
+    ///
+    /// It applies to every environment of the suite, since a `Suite<E>`
+    /// holds one environment type. An environment that implements
+    /// [`SceneSource`](rlevo_core::render::SceneSource) passes its method;
+    /// any other passes a function of its state. The harness calls it on
+    /// the episodes [`with_frames`](Self::with_frames) samples (by default
+    /// the evaluation episodes of each environment's first trial), after
+    /// `reset` and at the stride, through `&E`, so drawing cannot change
+    /// the dynamics. Without it a suite delivers no frames.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rlevo_core::render::{Point2, Scene};
+    /// use rlevo_harness::suite::{FrameSampling, Suite};
+    ///
+    /// struct Walker { x: f32 }
+    ///
+    /// let suite = Suite::new("walk")
+    ///     .with_env("walker", |_seed| Walker { x: 0.0 })
+    ///     .with_scene(|w: &Walker| Scene::new().with_points("body", [Point2::new(w.x, 1.0)]))
+    ///     .with_frames(FrameSampling::default().every(4));
+    /// assert!(suite.scene().is_some());
+    /// ```
+    #[must_use]
+    pub fn with_scene(mut self, scene: impl Fn(&E) -> Scene + Send + Sync + 'static) -> Self {
+        self.scene = Some(Arc::new(scene));
+        self
+    }
+
+    /// Sets which episodes deliver frames and how often a frame is drawn;
+    /// [`FrameSampling`] has the default. It has no effect without
+    /// [`with_scene`](Self::with_scene).
+    #[must_use]
+    pub const fn with_frames(mut self, sampling: FrameSampling) -> Self {
+        self.frames = sampling;
+        self
+    }
+
+    /// The scene function given to [`with_scene`](Self::with_scene), if any.
+    #[must_use]
+    pub fn scene(&self) -> Option<&SceneFn<E>> {
+        self.scene.as_ref()
+    }
+
+    /// The sampling given to [`with_frames`](Self::with_frames), or the
+    /// default.
+    #[must_use]
+    pub const fn frames(&self) -> FrameSampling {
+        self.frames
     }
 
     /// Registers an environment under `id`, built on demand by `factory`.

@@ -586,6 +586,69 @@ impl Environment for CarRacing {
 // ASCII renderer
 // ---------------------------------------------------------------------------
 
+/// Draws the observation the agent receives: the `$96 \times 96$` RGB frame,
+/// rasterized again from the live world through `&self`, row 0 at the top.
+/// It costs one rasterization per drawn frame, since the environment keeps no
+/// copy of its last observation.
+impl rlevo_core::render::SceneSource for CarRacing {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        let frame = self.observe();
+        let side = u32::try_from(FRAME_SIZE).expect("the frame side fits a u32");
+        let image = rlevo_core::render::Image::rgb24(side, side, frame.pixels.to_vec())
+            .expect("an observation holds FRAME_SIZE × FRAME_SIZE × 3 bytes");
+        rlevo_core::render::Scene::new().with_image("frame", image)
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Image, Primitive, SceneSource};
+
+    use super::{CarRacing, CarRacingConfig, FRAME_SIZE};
+    use crate::box2d::car_racing::CarRacingAction;
+
+    fn image(env: &CarRacing) -> Image {
+        match env.scene().parts().next() {
+            Some(("frame", Primitive::Image { image, .. })) => image.clone(),
+            other => panic!("expected one image part, got {other:?}"),
+        }
+    }
+
+    /// The scene is the observation of the step it follows, byte for byte.
+    #[test]
+    fn the_frame_is_the_observation_at_each_step() {
+        let mut env = CarRacing::with_config(CarRacingConfig::default()).expect("valid config");
+        let snap = env.reset().expect("reset");
+        let frame = image(&env);
+        let side = u32::try_from(FRAME_SIZE).expect("small");
+        assert_eq!((frame.width(), frame.height()), (side, side));
+        assert_eq!(frame.rgb(), &snap.observation.pixels[..]);
+        for _ in 0..20 {
+            let snap = env.step(CarRacingAction::new(0.3, 1.0, 0.0)).expect("step");
+            assert_eq!(image(&env).rgb(), &snap.observation.pixels[..]);
+        }
+    }
+
+    /// Drawing every step leaves the trajectory as it is.
+    #[test]
+    fn drawing_does_not_change_the_dynamics() {
+        let config = CarRacingConfig::default();
+        let mut drawn = CarRacing::with_config(config.clone()).expect("valid config");
+        let mut plain = CarRacing::with_config(config).expect("valid config");
+        drawn.reset().expect("reset");
+        plain.reset().expect("reset");
+        for _ in 0..20 {
+            let _ = drawn.scene();
+            let action = CarRacingAction::new(-0.2, 0.8, 0.0);
+            let a = drawn.step(action.clone()).expect("step");
+            let b = plain.step(action).expect("step");
+            assert_eq!(a.observation.pixels, b.observation.pixels);
+            assert_eq!(a.reward.value().to_bits(), b.reward.value().to_bits());
+        }
+    }
+}
+
 impl crate::render::AsciiRenderable for CarRacing {
     fn render_ascii(&self) -> String {
         let bodies = self.collect_bodies();

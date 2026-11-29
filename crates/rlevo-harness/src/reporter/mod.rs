@@ -18,8 +18,12 @@ pub mod logging;
 #[cfg(feature = "json")]
 pub mod json;
 
+use std::collections::BTreeMap;
+
+use rlevo_core::render::Scene;
+
 use crate::metrics::Metric;
-use crate::report::{BenchmarkReport, EpisodeSummary, TrialReport};
+use crate::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
 use crate::suite::{SuiteInfo, TrialInfo};
 
 /// Where in a trial a set of metrics was read.
@@ -61,6 +65,72 @@ pub enum Boundary {
     },
 }
 
+/// One step of a sampled episode, as [`Reporter::on_frame`] receives it.
+///
+/// An episodic trial whose suite asks for frames
+/// ([`Suite::with_scene`](crate::suite::Suite::with_scene)) delivers one
+/// `Frame` after the `reset` of each sampled episode and one after each of
+/// its steps. Every frame carries the step's reward and reward components;
+/// the [`scene`](Self::scene) is drawn only on the frame after `reset` and
+/// on every `stride`-th step after it
+/// ([`FrameSampling`](crate::suite::FrameSampling)), since drawing costs
+/// more than a number.
+///
+/// The frame after an episode's last step and the frame after the next
+/// episode's `reset` have the same [`step`](Self::step): no step is taken
+/// between them.
+///
+/// `#[non_exhaustive]`: built by the harness, or by [`Frame::new`] in a
+/// sink's own tests, so a later field is not a breaking change.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Frame<'a> {
+    /// The phase the episode belongs to.
+    pub phase: Phase,
+    /// Zero-based index of the episode among the trial's episodes of this
+    /// phase, as [`EpisodeSummary::episode_idx`] counts them.
+    pub episode: usize,
+    /// Steps taken in this episode: 0 for the frame after `reset`.
+    pub episode_step: usize,
+    /// Environment steps the trial has taken so far, training and evaluation
+    /// together, this one included: the `step` of [`Boundary`]'s episodes.
+    pub step: u64,
+    /// The step's reward, or `None` for the frame after `reset`.
+    pub reward: Option<f64>,
+    /// The step's named reward components, from its snapshot's
+    /// [`SnapshotMetadata`](rlevo_core::environment::SnapshotMetadata);
+    /// empty after `reset` and when the environment names none.
+    pub components: &'a BTreeMap<&'static str, f32>,
+    /// The environment drawn as it is after this step, on the frames the
+    /// stride selects; `None` on the others.
+    pub scene: Option<&'a Scene>,
+}
+
+impl<'a> Frame<'a> {
+    /// A frame as the harness builds it; public so a sink's own tests can
+    /// build one.
+    #[must_use]
+    pub const fn new(
+        phase: Phase,
+        episode: usize,
+        episode_step: usize,
+        step: u64,
+        reward: Option<f64>,
+        components: &'a BTreeMap<&'static str, f32>,
+        scene: Option<&'a Scene>,
+    ) -> Self {
+        Self {
+            phase,
+            episode,
+            episode_step,
+            step,
+            reward,
+            components,
+            scene,
+        }
+    }
+}
+
 /// Event sink called by the `Evaluator` throughout a benchmark run.
 ///
 /// Implementors are notified at each lifecycle boundary — suite start/end,
@@ -83,7 +153,7 @@ pub trait Reporter: Send {
     ///
     /// Named `on_episode_end` before 0.7.0, when it saw evaluation episodes
     /// only. A sink that wants the old behaviour returns early unless the
-    /// phase is [`Phase::Evaluation`](crate::report::Phase::Evaluation).
+    /// phase is [`Phase::Evaluation`].
     fn on_episode(&mut self, trial: &TrialInfo, ep: &EpisodeSummary);
 
     /// Called with the trial's metrics each time the harness reads them: after
@@ -108,6 +178,25 @@ pub trait Reporter: Send {
     /// `true`; a sink that leaves `on_metrics` at its default returns `false`.
     fn wants_metrics(&self) -> bool {
         true
+    }
+
+    /// Called with each [`Frame`] of a sampled episode: after its `reset`
+    /// and after each of its steps, in order. Only an episodic trial whose
+    /// suite asks for frames
+    /// ([`Suite::with_scene`](crate::suite::Suite::with_scene)) has any,
+    /// and it is never called when [`wants_frames`](Self::wants_frames) is
+    /// `false`. The default does nothing.
+    fn on_frame(&mut self, trial: &TrialInfo, frame: &Frame<'_>) {
+        let _ = (trial, frame);
+    }
+
+    /// Whether this sink uses [`on_frame`](Self::on_frame). The harness asks
+    /// once as each trial starts; when it is `false`, the trial draws no
+    /// scene and calls no `on_frame`. Defaults to `false`, since drawing an
+    /// environment costs more than reading a metric, so a sink that wants
+    /// frames says so.
+    fn wants_frames(&self) -> bool {
+        false
     }
 
     /// Called when a trial finishes, with its full accumulated report.
@@ -168,6 +257,18 @@ impl Reporter for MultiReporter {
     /// `true` when any sink wants them.
     fn wants_metrics(&self) -> bool {
         self.reporters.iter().any(|r| r.wants_metrics())
+    }
+    /// Forwards to the sinks that [want frames](Reporter::wants_frames).
+    fn on_frame(&mut self, trial: &TrialInfo, frame: &Frame<'_>) {
+        for r in &mut self.reporters {
+            if r.wants_frames() {
+                r.on_frame(trial, frame);
+            }
+        }
+    }
+    /// `true` when any sink wants them.
+    fn wants_frames(&self) -> bool {
+        self.reporters.iter().any(|r| r.wants_frames())
     }
     fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport) {
         for r in &mut self.reporters {

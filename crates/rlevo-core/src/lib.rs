@@ -22,7 +22,7 @@
 //! | [`bounds`] | [`Bounds`] — an inclusive range valid by construction (invariant `lo <= hi`: rejects `lo > hi` and `NaN`) |
 //! | [`probability`] | [`Probability`] — a `[0, 1]` rate valid by construction (rejects `NaN`, `Inf`, out-of-range) |
 //! | [`rate`] | [`NonNegativeRate`] — a finite non-negative magnitude valid by construction (BLX-`$\alpha$`, `$\sigma$`) |
-//! | [`render`] | [`AsciiRenderable`], styled/palette/payload sub-modules — optional debug and report visualization layer |
+//! | [`render`] | [`Scene`], [`SceneSource`] — what an environment draws, for a viewer adapter; [`AsciiRenderable`], styled/palette/payload sub-modules — optional debug and report visualization layer |
 //! | [`agent`] | [`Agent`], [`Transition`] — the seam a driver steps a policy or a learner through |
 //! | [`util`] | Shared utility helpers |
 //!
@@ -96,6 +96,8 @@
 //! [`Probability`]: crate::probability::Probability
 //! [`NonNegativeRate`]: crate::rate::NonNegativeRate
 //! [`AsciiRenderable`]: crate::render::AsciiRenderable
+//! [`Scene`]: crate::render::Scene
+//! [`SceneSource`]: crate::render::SceneSource
 
 pub mod action;
 pub mod agent;

@@ -159,6 +159,41 @@ where
     }
 }
 
+/// Forward [`SceneSource`](rlevo_core::render::SceneSource) to the wrapped
+/// env, so a suite of `TimeLimit<E>` draws as `E` does.
+impl<E> rlevo_core::render::SceneSource for TimeLimit<E>
+where
+    E: rlevo_core::render::SceneSource,
+{
+    fn scene(&self) -> rlevo_core::render::Scene {
+        self.inner.scene()
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::SceneSource;
+
+    use super::TimeLimit;
+    use crate::classic::cartpole::{CartPole, CartPoleConfig};
+
+    /// A `TimeLimit` over an env that draws draws as that env does, step by
+    /// step.
+    #[test]
+    fn a_time_limit_draws_as_the_env_it_wraps() {
+        let cartpole = CartPole::with_config(CartPoleConfig::default()).expect("valid config");
+        let mut limited = TimeLimit::new(cartpole, 5);
+        limited.reset().expect("reset");
+        assert!(!limited.scene().is_empty());
+        assert_eq!(limited.scene(), limited.inner().scene());
+        limited
+            .step(crate::classic::cartpole::CartPoleAction::Right)
+            .expect("step");
+        assert_eq!(limited.scene(), limited.inner().scene());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

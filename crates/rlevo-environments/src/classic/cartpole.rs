@@ -780,6 +780,125 @@ impl rlevo_core::render::payload::Classic2DPayloadSource for CartPole {
     }
 }
 
+/// Draws the track, the cart, the pole and its hinge, `+y` up: the pole's
+/// tip is above the hinge when it stands upright, and right of it when it
+/// leans right (`theta > 0`).
+impl rlevo_core::render::SceneSource for CartPole {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use rlevo_core::render::{Point2, Rect, Scene};
+        let x = self.state.x;
+        let theta = self.state.theta; // 0 = upright, +clockwise
+        let xt = self.config.x_threshold;
+        let pole_len = 2.0 * self.config.length; // full rod length = 2·half-length
+        let (cart_w, cart_h) = (0.4_f32, 0.25_f32);
+        let hinge = Point2::new(x, cart_h); // atop the cart
+        let tip = Point2::new(x + pole_len * theta.sin(), cart_h + pole_len * theta.cos());
+        Scene::new()
+            .with_line_strips("track", [[Point2::new(-xt, 0.0), Point2::new(xt, 0.0)]])
+            .with_boxes(
+                "cart",
+                [Rect::new(
+                    Point2::new(x - cart_w * 0.5, 0.0),
+                    Point2::new(x + cart_w * 0.5, cart_h),
+                )],
+            )
+            .with_line_strips("pole", [[hinge, tip]])
+            .with_points("hinge", [hinge])
+            .with_bounds(Rect::new(
+                Point2::new(-xt - 0.2, -0.4),
+                Point2::new(xt + 0.2, pole_len + 0.4),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    // The scene copies state values through `+`, `-` and `sin`/`cos` of
+    // literals; equal inputs give bit-equal outputs.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::render::{Point2, Primitive, Rect, Scene, SceneSource};
+
+    use super::{CartPole, CartPoleConfig};
+    use rlevo_core::environment::Environment;
+
+    fn env_at(x: f32, theta: f32) -> CartPole {
+        let mut env = CartPole::with_config(CartPoleConfig::default()).expect("valid config");
+        env.reset().expect("reset");
+        env.state.x = x;
+        env.state.theta = theta;
+        env
+    }
+
+    fn part<'a>(scene: &'a Scene, name: &str) -> &'a Primitive {
+        scene
+            .parts()
+            .find_map(|(n, part)| (n == name).then_some(part))
+            .unwrap_or_else(|| panic!("no part {name}"))
+    }
+
+    fn pole(scene: &Scene) -> (Point2, Point2) {
+        match part(scene, "pole") {
+            Primitive::LineStrips { strips, .. } => (strips[0][0], strips[0][1]),
+            other => panic!("pole is {other:?}"),
+        }
+    }
+
+    #[test]
+    fn it_draws_track_cart_pole_and_hinge_within_bounds() {
+        let scene = env_at(0.0, 0.0).scene();
+        let names: Vec<&str> = scene.parts().map(|(name, _)| name).collect();
+        assert_eq!(names, ["track", "cart", "pole", "hinge"]);
+        let bounds = scene.bounds().expect("bounds");
+        assert!(
+            bounds.min().x < -2.4 && bounds.max().x > 2.4,
+            "the whole track"
+        );
+    }
+
+    #[test]
+    fn an_upright_pole_stands_above_its_hinge() {
+        let scene = env_at(0.3, 0.0).scene();
+        let (hinge, tip) = pole(&scene);
+        assert_eq!(hinge, Point2::new(0.3, 0.25));
+        assert_eq!(tip.x, 0.3);
+        assert!(
+            tip.y > hinge.y + 0.9,
+            "+y up: the tip is a rod's length above"
+        );
+        match part(&scene, "hinge") {
+            Primitive::Points {
+                positions, labels, ..
+            } => {
+                assert_eq!(positions.as_slice(), [hinge]);
+                assert_eq!(labels.as_slice(), [] as [String; 0]);
+            }
+            other => panic!("hinge is {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pole_leaning_right_has_its_tip_right_of_the_hinge() {
+        let (hinge, tip) = pole(&env_at(0.0, 0.2).scene());
+        assert!(tip.x > hinge.x, "theta > 0 leans right");
+        assert!(tip.y > hinge.y, "and still up");
+    }
+
+    #[test]
+    fn the_cart_is_a_box_centred_on_its_position_on_the_track() {
+        let scene = env_at(-1.0, 0.0).scene();
+        match part(&scene, "cart") {
+            Primitive::Boxes { boxes, .. } => {
+                assert_eq!(
+                    boxes.as_slice(),
+                    [Rect::new(Point2::new(-1.2, 0.0), Point2::new(-0.8, 0.25))]
+                );
+            }
+            other => panic!("cart is {other:?}"),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

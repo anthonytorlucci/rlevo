@@ -502,6 +502,120 @@ impl<const K: usize> Environment for KArmedBandit<K> {
 // ASCII renderer
 // ---------------------------------------------------------------------------
 
+/// Draws each arm as a bar from 0 to its mean, labelled with its index,
+/// above a zero line, and reports the means as one named scalar part,
+/// `arm_mean`, a series per arm.
+impl<const K: usize> rlevo_core::render::SceneSource for KArmedBandit<K> {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        arm_scene(&self.arm_means)
+    }
+}
+
+/// The k-armed family's drawing of a set of arm means: a labelled bar per
+/// arm, a zero line, and the means as the scalar part `arm_mean`.
+pub(super) fn arm_scene(means: &[f32]) -> rlevo_core::render::Scene {
+    use rlevo_core::render::{Point2, Rect, Scene};
+    let arm_x = |arm: usize| f32::from(u16::try_from(arm).unwrap_or(u16::MAX));
+    let last = arm_x(means.len().saturating_sub(1));
+    let reach = means.iter().fold(0.0_f32, |m, v| m.max(v.abs())) + 0.5;
+    Scene::new()
+        .with_line_strips(
+            "zero",
+            [[Point2::new(-0.6, 0.0), Point2::new(last + 0.6, 0.0)]],
+        )
+        .with_labeled_boxes(
+            "arms",
+            means.iter().enumerate().map(|(arm, &mean)| {
+                let x = arm_x(arm);
+                (
+                    Rect::new(Point2::new(x - 0.4, 0.0), Point2::new(x + 0.4, mean)),
+                    format!("arm {arm}"),
+                )
+            }),
+        )
+        .with_scalars(
+            "arm_mean",
+            means
+                .iter()
+                .enumerate()
+                .map(|(arm, &mean)| (format!("arm {arm}"), f64::from(mean))),
+        )
+        .with_bounds(Rect::new(
+            Point2::new(-0.8, -reach),
+            Point2::new(last + 0.8, reach),
+        ))
+}
+
+#[cfg(test)]
+mod scene_tests {
+    // Means are copied into the scene, not computed.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::render::{Primitive, Scene, SceneSource};
+
+    use super::{KArmedBandit, KArmedBanditConfig};
+
+    fn bandit() -> KArmedBandit<4> {
+        KArmedBandit::with_config(KArmedBanditConfig {
+            max_steps: 10,
+            seed: 7,
+        })
+        .expect("valid config")
+    }
+
+    fn part<'a>(scene: &'a Scene, name: &str) -> &'a Primitive {
+        scene
+            .parts()
+            .find_map(|(n, part)| (n == name).then_some(part))
+            .unwrap_or_else(|| panic!("no part {name}"))
+    }
+
+    /// One bar per arm, at the arm's index, from 0 to its mean whichever
+    /// its sign, labelled with the index.
+    #[test]
+    fn each_arm_is_a_labelled_bar_from_zero_to_its_mean() {
+        let env = bandit();
+        let means = *env.arm_means();
+        assert!(
+            means.iter().any(|m| *m < 0.0) && means.iter().any(|m| *m > 0.0),
+            "seed 7 gives both signs: {means:?}"
+        );
+        let scene = env.scene();
+        match part(&scene, "arms") {
+            Primitive::Boxes { boxes, labels, .. } => {
+                assert_eq!(boxes.len(), 4);
+                for (arm, (bar, mean)) in boxes.iter().zip(means).enumerate() {
+                    let x = f32::from(u8::try_from(arm).expect("small"));
+                    assert_eq!((bar.min().x, bar.max().x), (x - 0.4, x + 0.4));
+                    assert_eq!((bar.min().y, bar.max().y), (mean.min(0.0), mean.max(0.0)));
+                }
+                assert_eq!(labels, &["arm 0", "arm 1", "arm 2", "arm 3"]);
+            }
+            other => panic!("arms is {other:?}"),
+        }
+    }
+
+    /// The means are one scalar part, a named value per arm.
+    #[test]
+    fn the_means_are_one_scalar_part_named_by_arm() {
+        let env = bandit();
+        let scene = env.scene();
+        match part(&scene, "arm_mean") {
+            Primitive::Scalar { values, names, .. } => {
+                let means: Vec<f64> = env.arm_means().iter().map(|&m| f64::from(m)).collect();
+                assert_eq!(values, &means);
+                assert_eq!(names, &["arm 0", "arm 1", "arm 2", "arm 3"]);
+            }
+            other => panic!("arm_mean is {other:?}"),
+        }
+        let bounds = scene.bounds().expect("bounds");
+        assert!(
+            env.arm_means().iter().all(|m| m.abs() < bounds.max().y),
+            "every bar inside"
+        );
+    }
+}
+
 impl<const K: usize> crate::render::AsciiRenderable for KArmedBandit<K> {
     fn render_ascii(&self) -> String {
         let (best_arm, best_mean) = argmax(&self.arm_means);
