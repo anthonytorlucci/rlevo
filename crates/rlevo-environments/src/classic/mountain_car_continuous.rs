@@ -618,6 +618,18 @@ impl rlevo_core::render::payload::Classic2DPayloadSource for MountainCarContinuo
     }
 }
 
+/// Draws the hill, the car on it and the goal, as `MountainCar` does.
+impl rlevo_core::render::SceneSource for MountainCarContinuous {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        super::mountain_car::mountain_scene(
+            self.config.pos_bounds.lo(),
+            self.config.pos_bounds.hi(),
+            self.state.position,
+            self.config.goal_position,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -946,6 +958,35 @@ mod tests {
         assert!(
             !snap.status.is_done(),
             "the first step of a fresh episode must not be done"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Primitive, SceneSource};
+
+    use super::{MountainCarContinuous, MountainCarContinuousConfig};
+
+    /// The goal is drawn at this environment's own goal, 0.45 by default,
+    /// and the car at its own position.
+    #[test]
+    fn the_goal_and_car_are_this_environments() {
+        let mut env = MountainCarContinuous::with_config(MountainCarContinuousConfig::default())
+            .expect("valid config");
+        env.reset().expect("reset");
+        env.state.position = 0.1;
+        let scene = env.scene();
+        let strip = |name: &str| match scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p) {
+            Some(Primitive::LineStrips { strips, .. }) => strips[0].clone(),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert!((strip("goal")[0].x - env.config.goal_position).abs() < 1e-6);
+        let car = strip("car");
+        assert!(
+            (f32::midpoint(car[0].x, car[1].x) - 0.1).abs() < 1e-5,
+            "{car:?}"
         );
     }
 }

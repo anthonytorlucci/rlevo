@@ -578,6 +578,23 @@ impl rlevo_core::render::payload::Classic2DPayloadSource for Pendulum {
     }
 }
 
+/// Draws the pole from its hinge at the origin, `+y` up: upright at
+/// `theta = 0`, leaning right for `theta > 0`.
+impl rlevo_core::render::SceneSource for Pendulum {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use rlevo_core::render::{Point2, Rect, Scene};
+        let l = self.config.l;
+        let theta = self.state.theta;
+        let hinge = Point2::new(0.0, 0.0);
+        let tip = Point2::new(l * theta.sin(), l * theta.cos());
+        let m = l + 0.2;
+        Scene::new()
+            .with_line_strips("pole", [[hinge, tip]])
+            .with_points("hinge", [hinge])
+            .with_bounds(Rect::new(Point2::new(-m, -m), Point2::new(m, m)))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -830,6 +847,46 @@ mod tests {
         assert_eq!(
             a, b,
             "reset_with_seed must reproduce the same initial state"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, SceneSource};
+
+    use super::{Pendulum, PendulumConfig};
+
+    fn tip(env: &Pendulum) -> Point2 {
+        match env
+            .scene()
+            .parts()
+            .find(|(n, _)| *n == "pole")
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::LineStrips { strips, .. }) => strips[0][1],
+            other => panic!("pole: {other:?}"),
+        }
+    }
+
+    /// Upright, the tip is straight above the hinge; at a quarter turn
+    /// clockwise it is to the right.
+    #[test]
+    fn the_tip_is_above_the_hinge_when_upright() {
+        let mut env = Pendulum::with_config(PendulumConfig::default()).expect("valid config");
+        env.reset().expect("reset");
+        env.state.theta = 0.0;
+        let t = tip(&env);
+        assert!(
+            t.x.abs() < 1e-6 && (t.y - env.config.l).abs() < 1e-6,
+            "{t:?}"
+        );
+        env.state.theta = std::f32::consts::FRAC_PI_2;
+        let t = tip(&env);
+        assert!(
+            (t.x - env.config.l).abs() < 1e-5 && t.y.abs() < 1e-5,
+            "{t:?}"
         );
     }
 }

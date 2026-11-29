@@ -638,6 +638,47 @@ impl<D: AcrobotDynamicsFn> Acrobot<D> {
     }
 }
 
+/// Draws the two links hanging from the pivot at the origin, `+y` up:
+/// `links`, one line strip from the pivot through the elbow to the tip;
+/// `joints`, the pivot and the elbow; and `goal`, the line at height 1 the tip
+/// must rise above to end the episode. The angles and their velocities go out
+/// as the scalar part `joint`.
+impl<D: AcrobotDynamicsFn> rlevo_core::render::SceneSource for Acrobot<D> {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use rlevo_core::render::{Point2, Rect, Scene};
+        let (l1, l2) = (self.config.link_length_1, self.config.link_length_2);
+        let s = &self.state;
+        // Angles are measured from straight down.
+        let pivot = Point2::new(0.0, 0.0);
+        let elbow = Point2::new(l1 * s.theta1.sin(), -l1 * s.theta1.cos());
+        let tip = Point2::new(
+            elbow.x + l2 * (s.theta1 + s.theta2).sin(),
+            elbow.y - l2 * (s.theta1 + s.theta2).cos(),
+        );
+        let reach = l1 + l2 + 0.2;
+        Scene::new()
+            .with_line_strips("links", [[pivot, elbow, tip]])
+            .with_points("joints", [pivot, elbow])
+            .with_line_strips(
+                "goal",
+                [[Point2::new(-reach, 1.0), Point2::new(reach, 1.0)]],
+            )
+            .with_scalars(
+                "joint",
+                [
+                    ("theta1", f64::from(s.theta1)),
+                    ("theta2", f64::from(s.theta2)),
+                    ("theta1_dot", f64::from(s.theta1_dot)),
+                    ("theta2_dot", f64::from(s.theta2_dot)),
+                ],
+            )
+            .with_bounds(Rect::new(
+                Point2::new(-reach, -reach),
+                Point2::new(reach, reach),
+            ))
+    }
+}
+
 impl<D: AcrobotDynamicsFn> fmt::Debug for Acrobot<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Acrobot")
@@ -1282,5 +1323,59 @@ mod tests {
             a, b,
             "reset_with_seed must reproduce the same initial state"
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, Scene, SceneSource};
+
+    use super::{Acrobot, AcrobotConfig, BookDynamics};
+
+    type DefaultAcrobot = Acrobot<BookDynamics>;
+
+    fn links(scene: &Scene) -> Vec<Point2> {
+        match scene.parts().find(|(n, _)| *n == "links").map(|(_, p)| p) {
+            Some(Primitive::LineStrips { strips, .. }) => strips[0].clone(),
+            other => panic!("links: {other:?}"),
+        }
+    }
+
+    /// At rest the links hang straight down, the tip below the goal line;
+    /// swung straight up, the tip is above it. The joint values are one
+    /// scalar part.
+    #[test]
+    fn the_links_hang_down_at_rest_and_reach_the_goal_upright() {
+        let mut env = DefaultAcrobot::with_config(AcrobotConfig::default()).expect("valid");
+        env.reset().expect("reset");
+        env.state.theta1 = 0.0;
+        env.state.theta2 = 0.0;
+        let scene = env.scene();
+        let [pivot, elbow, tip] = links(&scene)[..] else {
+            panic!("three points")
+        };
+        assert_eq!(pivot, Point2::new(0.0, 0.0));
+        assert!(
+            (elbow.y + env.config.link_length_1).abs() < 1e-6,
+            "{elbow:?}"
+        );
+        assert!(tip.y < -1.0, "{tip:?}");
+        let goal = scene.parts().find(|(n, _)| *n == "goal").map(|(_, p)| p);
+        let Some(Primitive::LineStrips { strips, .. }) = goal else {
+            panic!("goal")
+        };
+        assert!(strips[0].iter().all(|p| (p.y - 1.0).abs() < 1e-6));
+
+        env.state.theta1 = std::f32::consts::PI;
+        let tip = links(&env.scene())[2];
+        assert!(tip.y > 1.0 && tip.x.abs() < 1e-5, "{tip:?}");
+
+        let joint = env.scene();
+        let joint = joint.parts().find(|(n, _)| *n == "joint").map(|(_, p)| p);
+        let Some(Primitive::Scalar { names, .. }) = joint else {
+            panic!("joint")
+        };
+        assert_eq!(names, &["theta1", "theta2", "theta1_dot", "theta2_dot"]);
     }
 }

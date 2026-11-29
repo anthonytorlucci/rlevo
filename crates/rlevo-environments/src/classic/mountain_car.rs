@@ -561,6 +561,72 @@ impl rlevo_core::render::payload::Classic2DPayloadSource for MountainCar {
     }
 }
 
+/// The drawing both mountain cars share, `+y` up: the hill `y = sin(3x)` as
+/// the line strip `hill`, sampled across `[lo, hi]`; the car as a closed line
+/// strip `car`, a box sitting on the hill and tilted to its slope; and the
+/// goal as a short flagpole `goal` at `goal`.
+pub(super) fn mountain_scene(
+    lo: f32,
+    hi: f32,
+    position: f32,
+    goal: f32,
+) -> rlevo_core::render::Scene {
+    use rlevo_core::render::{Point2, Rect, Scene};
+    const SAMPLES: u16 = 48;
+    const CAR_HALF_LENGTH: f32 = 0.06;
+    const CAR_HEIGHT: f32 = 0.06;
+    const FLAG_HEIGHT: f32 = 0.15;
+    let hill = (0..=SAMPLES).map(|i| {
+        let x = lo + (hi - lo) * f32::from(i) / f32::from(SAMPLES);
+        Point2::new(x, (3.0 * x).sin())
+    });
+    // Tangent and normal of the hill under the car.
+    let slope = (3.0 * (3.0 * position).cos()).atan();
+    let (t, n) = ((slope.cos(), slope.sin()), (-slope.sin(), slope.cos()));
+    let base = Point2::new(position, (3.0 * position).sin());
+    let corner = |along: f32, up: f32| {
+        Point2::new(
+            base.x + t.0 * along + n.0 * up,
+            base.y + t.1 * along + n.1 * up,
+        )
+    };
+    let car = [
+        corner(-CAR_HALF_LENGTH, 0.0),
+        corner(CAR_HALF_LENGTH, 0.0),
+        corner(CAR_HALF_LENGTH, CAR_HEIGHT),
+        corner(-CAR_HALF_LENGTH, CAR_HEIGHT),
+        corner(-CAR_HALF_LENGTH, 0.0),
+    ];
+    let foot = (3.0 * goal).sin();
+    Scene::new()
+        .with_line_strips("hill", [hill])
+        .with_line_strips("car", [car])
+        .with_line_strips(
+            "goal",
+            [[
+                Point2::new(goal, foot),
+                Point2::new(goal, foot + FLAG_HEIGHT),
+            ]],
+        )
+        .with_bounds(Rect::new(
+            Point2::new(lo - 0.1, -1.1),
+            Point2::new(hi + 0.1, 1.2),
+        ))
+}
+
+/// Draws the hill `y = sin(3x)` as `hill`, the car as `car`, a box on the
+/// hill tilted to its slope, and the goal's flagpole as `goal`.
+impl rlevo_core::render::SceneSource for MountainCar {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        mountain_scene(
+            self.config.pos_bounds.lo(),
+            self.config.pos_bounds.hi(),
+            self.state.position,
+            self.config.goal_position,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -862,5 +928,57 @@ mod tests {
             !snap.status.is_done(),
             "the first step of a fresh episode must not be done"
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, SceneSource};
+
+    use super::{MountainCar, MountainCarConfig};
+
+    fn strips(env: &MountainCar, name: &str) -> Vec<Vec<Point2>> {
+        match env
+            .scene()
+            .parts()
+            .find(|(n, _)| *n == name)
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::LineStrips { strips, .. }) => strips.clone(),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    fn close(a: Point2, b: Point2) -> bool {
+        (a.x - b.x).abs() < 1e-5 && (a.y - b.y).abs() < 1e-5
+    }
+
+    /// The hill is `sin(3x)`; the car sits on it at its position, tilted to
+    /// the slope (its uphill corner higher); the goal stands at
+    /// `goal_position`.
+    #[test]
+    fn the_car_sits_on_the_hill_and_the_goal_is_drawn() {
+        let mut env = MountainCar::with_config(MountainCarConfig::default()).expect("valid");
+        env.reset().expect("reset");
+        for p in &strips(&env, "hill")[0] {
+            assert!(close(*p, Point2::new(p.x, (3.0 * p.x).sin())));
+        }
+        env.state.position = -0.2; // the slope rises to the right here
+        let car = &strips(&env, "car")[0];
+        assert_eq!(car.len(), 5);
+        assert_eq!(car[0], car[4], "closed");
+        let base = Point2::new(
+            f32::midpoint(car[0].x, car[1].x),
+            f32::midpoint(car[0].y, car[1].y),
+        );
+        assert!(close(base, Point2::new(-0.2, (-0.6_f32).sin())), "{base:?}");
+        assert!(car[1].y > car[0].y, "tilted up the slope: {car:?}");
+        let goal = &strips(&env, "goal")[0];
+        assert!(
+            goal.iter()
+                .all(|p| (p.x - env.config.goal_position).abs() < 1e-6)
+        );
+        assert!(goal[1].y > goal[0].y);
     }
 }
