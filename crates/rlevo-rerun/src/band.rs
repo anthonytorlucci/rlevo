@@ -24,6 +24,38 @@
 //! Sums run in the order the seeds are given, so a band is the same bit for
 //! bit however its trials were scheduled.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::trial::{Kept, Rows};
+
+/// Each metric and phase, and each trial's rows of it, by trial index.
+type BySeries = BTreeMap<(String, Option<&'static str>), BTreeMap<usize, Rows>>;
+
+/// What one environment's trials kept for its band, gathered as each
+/// trial's file is written.
+#[derive(Debug, Default)]
+pub(crate) struct EnvSeries {
+    /// The trials of the environment this process recorded.
+    pub(crate) recorded: BTreeSet<usize>,
+    /// Those that errored, which the band leaves out.
+    pub(crate) errored: BTreeSet<usize>,
+    /// Each metric and phase, and each trial's rows of it, by trial index.
+    pub(crate) series: BySeries,
+}
+
+impl EnvSeries {
+    /// Adds a trial's kept series.
+    pub(crate) fn add(&mut self, trial_idx: usize, errored: bool, kept: Kept) {
+        self.recorded.insert(trial_idx);
+        if errored {
+            self.errored.insert(trial_idx);
+        }
+        for (key, rows) in kept {
+            self.series.entry(key).or_default().insert(trial_idx, rows);
+        }
+    }
+}
+
 /// The most steps a series' grid has. Fewer when its span is shorter.
 pub(crate) const GRID_POINTS: usize = 200;
 

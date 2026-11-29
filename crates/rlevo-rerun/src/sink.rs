@@ -1,6 +1,6 @@
 //! [`RerunSink`], its configuration and its error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,6 +10,7 @@ use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, TrialReport};
 use rlevo_harness::reporter::{Boundary, Frame, Reporter};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
 
+use crate::band::EnvSeries;
 use crate::blueprint;
 use crate::registry::{self, RunState};
 use crate::trial::{
@@ -110,6 +111,8 @@ struct Ended {
     stream: Arc<TrialStream>,
     /// The status entry of a trial that errored.
     status: Option<String>,
+    /// Whether the trial errored, which leaves it out of the band.
+    errored: bool,
     /// Facts about the trial known only at its end.
     facts: Vec<(&'static str, String)>,
 }
@@ -156,6 +159,9 @@ pub struct RerunSink {
     metric_names: BTreeSet<(String, Option<&'static str>)>,
     /// The trials of the run that drew frames, gathered as each is written.
     frame_views: Vec<FrameView>,
+    /// What each environment's trials kept for its band, by environment
+    /// index, gathered as each trial is written.
+    series: BTreeMap<usize, EnvSeries>,
     /// The run's blueprint, once it is written at the suite's end.
     blueprint: Option<PathBuf>,
     histograms_skipped: BTreeSet<String>,
@@ -189,6 +195,7 @@ impl RerunSink {
             env_ids: Vec::new(),
             metric_names: BTreeSet::new(),
             frame_views: Vec::new(),
+            series: BTreeMap::new(),
             blueprint: None,
             histograms_skipped: BTreeSet::new(),
             failures: 0,
@@ -306,6 +313,12 @@ impl RerunSink {
         entry.flush(stream);
         self.metric_names.append(&mut entry.take_logged());
         self.frame_views.extend(entry.frame_view());
+        let id = entry.identity();
+        self.series.entry(id.env_idx).or_default().add(
+            id.trial_idx,
+            ended.errored,
+            entry.take_kept(),
+        );
         self.failures += entry.failures();
         self.written.push(entry.path().to_path_buf());
     }
@@ -362,6 +375,7 @@ impl Reporter for RerunSink {
         self.written.clear();
         self.metric_names.clear();
         self.frame_views.clear();
+        self.series.clear();
         self.blueprint = None;
         self.histograms_skipped.clear();
         self.failures = 0;
@@ -547,6 +561,7 @@ impl Reporter for RerunSink {
         let ended = Ended {
             stream: entry,
             status,
+            errored: report.errored,
             facts,
         };
         match (ended.stream.opened(), self.seen_kind) {

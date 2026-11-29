@@ -24,6 +24,21 @@ pub(crate) const REWARD_COMPONENT: &str = "env/reward_component";
 /// The metric a scene's scalar part `<name>` is logged as, less `/<name>`.
 pub(crate) const SCENE_SCALAR: &str = "env";
 
+/// The timelines a band is read on: `step` for an episodic trial,
+/// `generation` for a generation trial. A trial logs on one or the other.
+const BAND_TIMELINES: [&str; 2] = ["step", "generation"];
+
+/// One series' rows on a band timeline, as `(time, value)`, in the order
+/// logged.
+pub(crate) type Rows = Vec<(i64, f64)>;
+
+/// A trial's series kept for the band: each metric and phase, and its rows.
+pub(crate) type Kept = BTreeMap<(String, Option<&'static str>), Rows>;
+
+/// [`Kept`] as a trial holds it: by name and then phase, so a name already
+/// seen is found by `&str`.
+type KeptByName = BTreeMap<String, BTreeMap<Option<&'static str>, Rows>>;
+
 /// Which loop a trial drives. The application ID follows it, because the
 /// viewer keeps a layout per application ID and the two kinds want different
 /// ones.
@@ -93,6 +108,8 @@ pub(crate) struct TrialStream {
     logged: Mutex<BTreeMap<String, BTreeSet<Option<&'static str>>>>,
     /// The series given their drawing style, once each.
     styled: Mutex<HashSet<EntityPath>>,
+    /// The rows the band is computed from.
+    kept: Mutex<KeptByName>,
     /// What the trial's frames have drawn.
     frames: Mutex<FrameState>,
 }
@@ -285,12 +302,17 @@ impl TrialStream {
             failures: AtomicU64::new(0),
             logged: Mutex::new(BTreeMap::new()),
             styled: Mutex::new(HashSet::new()),
+            kept: Mutex::new(BTreeMap::new()),
             frames: Mutex::new(FrameState::default()),
         }
     }
 
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    pub(crate) fn identity(&self) -> &TrialIdentity {
+        &self.identity
     }
 
     /// Records the trial's step count at an episode boundary.
@@ -467,7 +489,8 @@ impl TrialStream {
     }
 
     /// Logs `value` as `metric` under `phase`, at exactly the given points in
-    /// time, and notes the pair among the metrics this trial logged.
+    /// time, and notes the pair among the metrics this trial logged. A value
+    /// on `step` or `generation` is also kept for the band.
     pub(crate) fn log_metric(
         &self,
         stream: &RecordingStream,
@@ -476,7 +499,57 @@ impl TrialStream {
         times: &[(&'static str, i64)],
         value: f64,
     ) {
+        self.keep(metric, phase, times, value);
         self.log_series(stream, metric, phase, times, &[value], &[]);
+    }
+
+    /// Keeps `value` for the band when `times` holds a band timeline.
+    fn keep(
+        &self,
+        metric: &str,
+        phase: Option<&'static str>,
+        times: &[(&'static str, i64)],
+        value: f64,
+    ) {
+        let Some(&(_, at)) = times
+            .iter()
+            .find(|(timeline, _)| BAND_TIMELINES.contains(timeline))
+        else {
+            return;
+        };
+        let mut kept = self.kept.lock();
+        // A name already seen is found by `&str`, with nothing allocated.
+        let phases = if let Some(phases) = kept.get_mut(metric) {
+            phases
+        } else {
+            kept.entry(metric.to_string()).or_default()
+        };
+        phases.entry(phase).or_default().push((at, value));
+    }
+
+    /// [`log_metric`](Self::log_metric) for a frame's rows, which are not
+    /// kept for the band: they are a sample, by default of one trial.
+    fn log_frame_metric(
+        &self,
+        stream: &RecordingStream,
+        metric: &str,
+        times: &[(&'static str, i64)],
+        value: f64,
+    ) {
+        self.log_series(stream, metric, None, times, &[value], &[]);
+    }
+
+    /// The series kept for the band, taken: a later call returns only what
+    /// was kept after this one. The sink asks once, when the trial is done.
+    pub(crate) fn take_kept(&self) -> Kept {
+        std::mem::take(&mut *self.kept.lock())
+            .into_iter()
+            .flat_map(|(name, phases)| {
+                phases
+                    .into_iter()
+                    .map(move |(phase, rows)| ((name.clone(), phase), rows))
+            })
+            .collect()
     }
 
     /// Logs `values` as `metric` under `phase`, one series each, named by
@@ -533,11 +606,11 @@ impl TrialStream {
         state.count += 1;
         let times = [("step", sequence(frame.step)), ("frame", sequence(index))];
         if let Some(reward) = frame.reward {
-            self.log_metric(stream, STEP_REWARD, None, &times, reward);
+            self.log_frame_metric(stream, STEP_REWARD, &times, reward);
         }
         for (key, value) in frame.components {
             let metric = format!("{REWARD_COMPONENT}/{key}");
-            self.log_metric(stream, &metric, None, &times, f64::from(*value));
+            self.log_frame_metric(stream, &metric, &times, f64::from(*value));
         }
         if let Some(scene) = frame.scene {
             self.log_scene(stream, &mut state, scene, &times);
@@ -807,5 +880,70 @@ mod tests {
         .collect();
         assert_eq!(trial.take_logged(), expected);
         assert!(trial.take_logged().is_empty(), "taken, not copied");
+    }
+
+    /// The band reads each single value on `step`, under its name and
+    /// phase, in the order logged: not an episode logged with no step, not
+    /// a value on no band timeline, and not a frame's rows.
+    #[test]
+    fn a_stream_keeps_the_rows_a_band_reads() {
+        if !rerun::decide_logging_enabled(true) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let trial = TrialStream::new(identity("ppo", "cartpole", 0), dir.path());
+        // Held until the stream opens, and kept when it is written.
+        trial.log_update(Some(4), vec![("rl/loss", 0.5)]);
+        let stream = trial.stream(TrialKind::Episodic).expect("an open stream");
+        let train = EpisodeSummary::new(Phase::Training, 0, 1.0, 4, EpisodeStatus::Terminated);
+        trial.log_episode(stream, &train, Some(4));
+        trial.log_episode(stream, &train, None);
+        trial.log_metric(stream, "loss", None, &[("episode", 1), ("step", 9)], 0.25);
+        trial.log_metric(stream, "loss", None, &[("step", 12)], 0.5);
+        trial.log_metric(stream, "loss", None, &[("episode", 2)], 0.75);
+        let components = BTreeMap::from([("shaping", 1.5_f32)]);
+        let scene = Scene::new().with_scalar("hand", 3.0);
+        let frame = Frame::new(
+            Phase::Evaluation,
+            0,
+            1,
+            13,
+            Some(1.0),
+            &components,
+            Some(&scene),
+        );
+        trial.log_frame(stream, &frame);
+        trial.flush(stream);
+
+        let expected: Kept = [
+            (("rl/loss", None), vec![(4, 0.5)]),
+            (("episode_return", Some("train")), vec![(4, 1.0)]),
+            (("episode_length", Some("train")), vec![(4, 4.0)]),
+            (("loss", None), vec![(9, 0.25), (12, 0.5)]),
+        ]
+        .into_iter()
+        .map(|((name, phase), rows)| ((name.to_string(), phase), rows))
+        .collect();
+        assert_eq!(trial.take_kept(), expected);
+        assert_eq!(trial.take_kept(), Kept::new(), "taken, not copied");
+    }
+
+    /// A generation trial's values are kept on `generation`.
+    #[test]
+    fn a_generation_trial_keeps_its_generations() {
+        if !rerun::decide_logging_enabled(true) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let trial = TrialStream::new(identity("cmaes", "sphere", 1), dir.path());
+        let stream = trial.stream(TrialKind::Generation).expect("an open stream");
+        trial.log_metric(stream, "ea/best_fitness", None, &[("generation", 1)], 3.0);
+        trial.log_metric(stream, "ea/best_fitness", None, &[("generation", 2)], 2.0);
+        trial.flush(stream);
+        let kept = trial.take_kept();
+        assert_eq!(
+            kept.get(&("ea/best_fitness".to_string(), None)),
+            Some(&vec![(1, 3.0), (2, 2.0)])
+        );
     }
 }
