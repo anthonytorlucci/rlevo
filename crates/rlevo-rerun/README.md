@@ -67,6 +67,11 @@ environment's cross-seed band, `runs/<run ID>/ppo.<env index>-<env>.band.rrd`:
 the seeds' mean and one standard deviation either side, drawn in grey over
 the seeds in each metric's view. The open command's `*.rrd` takes it in.
 
+A generation run also gets a fan per trial: each generation's fitness as
+its whiskers, quartiles and median, which `EvolutionaryLoop` reports as
+`ea/fitness/...`. Any five metrics named `<family>/{whisker_lo, q25,
+median, q75, whisker_hi}` are drawn so.
+
 ## Versions
 
 rerun guarantees that a recording opens only across adjacent minor

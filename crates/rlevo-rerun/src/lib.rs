@@ -104,8 +104,10 @@
 //! environment, named for it, and in each tab a grid. The grid starts with a
 //! 2-D view for each trial that drew frames, rooted at its frame root and
 //! showing the region its scene's bounds ask for, when the scene gives
-//! bounds. Then come the time-series views, one per metric the run's trials
-//! logged, update statistics and the `env/` series among them. A
+//! bounds. Then a fan view for each trial's fan (see [A fan](#a-fan)).
+//! Then come the time-series views, one per metric the run's trials
+//! logged other than a fan's members, update statistics and the `env/`
+//! series among them. A
 //! time-series view is rooted at its metric's path less the trial index, so
 //! that environment's trials overlay in it. Episode return and length come first,
 //! each split into a training view and an evaluation view, and the other
@@ -198,8 +200,8 @@
 //!   the legend's count says so. Non-finite values are dropped, and of
 //!   several values at one time the last logged counts.
 //! - **Left out:** trials that errored, which would cut every span short,
-//!   and the `env/` series of frames, which are a sample, by default of one
-//!   trial. The file's properties, under `/__properties/band/<run
+//!   the `env/` series of frames, which are a sample, by default of one
+//!   trial, and a fan's members (see [A fan](#a-fan)). The file's properties, under `/__properties/band/<run
 //!   label>/<environment>`, count both kinds of trial: `band_left_out` the
 //!   errored ones, and `band_seeds` the rest, the most any series averages.
 //! - **The band needs every trial's values.** An environment that has a
@@ -220,6 +222,28 @@
 //! below `/metrics/<metric>[/<phase>]/<run label>/<environment>/<trial
 //! index>`, and the band's below `.../band/`, so a reader tells them apart
 //! by the numbered part.
+//!
+//! ## A fan
+//!
+//! Five metrics a producer names
+//!
+//! ```text
+//! <family>/whisker_lo  <family>/q25  <family>/median  <family>/q75  <family>/whisker_hi
+//! ```
+//!
+//! with no phase are a fan: a distribution's five numbers at each point in
+//! time. The blueprint gives each trial's fan one time-series view, titled
+//! `<family>, trial <n>`, listing the members it logged; each is drawn in
+//! the trial's palette colour, the whiskers thinnest and the median widest,
+//! named `whisker`, `q25`, `median`, `q75` and `whisker` in the legend. A
+//! member has no view of its own and no cross-seed band: a fan is one
+//! trial's distribution, and seeds compare on their other series.
+//!
+//! `EvolutionaryLoop` reports each generation's fitness so, as
+//! `ea/fitness/...` beside `ea/best_fitness` and `ea/worst_fitness`, so a
+//! generation run gets a fan per trial. Any producer that names five
+//! metrics so gets one too, an agent's return quantiles say, with no change
+//! here.
 //!
 //! # What it touches
 //!
