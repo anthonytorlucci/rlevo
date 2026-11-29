@@ -37,7 +37,9 @@ pub struct CarRacingConfig {
     pub max_steps: usize,
     /// Physics timestep (seconds).
     pub dt: f32,
-    /// Gravity (negative = downward, but `CarRacing` uses top-down view).
+    /// The world's gravity along y, in world units per second squared, signed.
+    /// `CarRacing` is seen from above, so the default is 0; any other value
+    /// pulls the car towards one side of the track.
     pub gravity: f32,
 }
 
