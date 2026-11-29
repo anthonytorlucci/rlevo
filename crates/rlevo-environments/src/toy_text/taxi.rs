@@ -1309,6 +1309,26 @@ mod scene_tests {
                 ]
             );
         }
+        // One wall by hand: the one between columns 1 and 2 of the top row
+        // stands at x = 2 over that row, y from 5 down to 4.
+        assert_eq!(strips[0], [Point2::new(2.0, 5.0), Point2::new(2.0, 4.0)]);
+        // The walls drawn are exactly the moves the dynamics block: one
+        // strip, on the shared edge, per blocked east-west pair.
+        let mut blocked = Vec::new();
+        for row in 0..5_u8 {
+            for col in 0..4_u8 {
+                if super::has_wall(row, col, col + 1) {
+                    let top = 5.0 - f32::from(row);
+                    let x = f32::from(col + 1);
+                    blocked.push(vec![Point2::new(x, top), Point2::new(x, top - 1.0)]);
+                }
+            }
+        }
+        let mut drawn = strips.clone();
+        let key = |s: &Vec<Point2>| (s[0].x.to_bits(), s[0].y.to_bits());
+        drawn.sort_by_key(key);
+        blocked.sort_by_key(key);
+        assert_eq!(drawn, blocked);
         let Primitive::Points {
             positions, labels, ..
         } = part(&scene, "locations")

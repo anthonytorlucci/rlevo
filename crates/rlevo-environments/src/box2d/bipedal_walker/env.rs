@@ -637,11 +637,29 @@ fn lidar_direction(i: usize) -> Vector {
     Vector::new(angle.cos(), angle.sin())
 }
 
+/// Lidar ray `i` as drawn: from `origin` along [`lidar_direction`] for
+/// `reading` (the fraction of `range` the ray travelled before a hit).
+fn lidar_ray(
+    origin: rlevo_core::render::Point2,
+    i: usize,
+    reading: f32,
+    range: f32,
+) -> [rlevo_core::render::Point2; 2] {
+    let reach = lidar_direction(i) * (reading * range);
+    [
+        origin,
+        rlevo_core::render::Point2::new(origin.x + reach.x, origin.y + reach.y),
+    ]
+}
+
 /// Draws the walker, `+y` up, in the world's units: `ground`, the outline of
-/// every fixed collider (the slab and each terrain segment);
-/// `hull` and `legs`, each body's outline in its own pose; `lidar`, each ray
-/// from the hull to what it hits, or to its full range; and `contacts`, the
-/// foot of each lower leg touching the ground. The view follows the hull.
+/// every fixed collider (the slab and each terrain segment); `hull` and
+/// `legs`, each body's outline in its own pose; `lidar`, each ray from the
+/// hull to what it hits, or to its full range; and `contacts`, the foot of
+/// each lower leg touching the ground. Each frame's bounds are 10 units wide
+/// around the hull and reach down past the lowest leg; a sink that keeps the
+/// first frame's bounds, as the rerun sink does, opens on where the walker
+/// starts.
 impl rlevo_core::render::SceneSource for BipedalWalker {
     fn scene(&self) -> rlevo_core::render::Scene {
         use crate::box2d::physics::{body_point, cuboid_outlines, fixed_outlines};
@@ -650,30 +668,26 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
         let world = &self.world;
         let s = &self.state;
         let ground = fixed_outlines(world);
-        let legs = [
+        let legs: Vec<_> = [
             s.leg1_upper_handle,
             s.leg1_lower_handle,
             s.leg2_upper_handle,
             s.leg2_lower_handle,
         ]
         .into_iter()
-        .flat_map(|leg| cuboid_outlines(world, leg));
+        .flat_map(|leg| cuboid_outlines(world, leg))
+        .collect();
+        let hull = cuboid_outlines(world, s.hull_handle);
         let lidar: Vec<[Point2; 2]> = world
             .bodies()
             .get(s.hull_handle)
             .map(|hull| {
-                let origin = hull.translation();
+                let origin = Point2::new(hull.translation().x, hull.translation().y);
                 let range = self.config.lidar_range;
                 self.cast_lidar(s)
                     .iter()
                     .enumerate()
-                    .map(|(i, reading)| {
-                        let reach = lidar_direction(i) * (reading * range);
-                        [
-                            Point2::new(origin.x, origin.y),
-                            Point2::new(origin.x + reach.x, origin.y + reach.y),
-                        ]
-                    })
+                    .map(|(i, &reading)| lidar_ray(origin, i, reading, range))
                     .collect()
             })
             .unwrap_or_default();
@@ -686,14 +700,19 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
         .filter(|(touching, _)| *touching)
         .filter_map(|(_, leg)| body_point(world, leg, foot));
         let view = self.viewport();
+        let lowest = hull
+            .iter()
+            .chain(&legs)
+            .flatten()
+            .fold(view.y_min, |low, p| low.min(p.y - 0.2));
         Scene::new()
             .with_line_strips("ground", ground)
-            .with_line_strips("hull", cuboid_outlines(world, s.hull_handle))
+            .with_line_strips("hull", hull)
             .with_line_strips("legs", legs)
             .with_line_strips("lidar", lidar)
             .with_points("contacts", contacts)
             .with_bounds(Rect::new(
-                Point2::new(view.x_min, view.y_min),
+                Point2::new(view.x_min, lowest),
                 Point2::new(view.x_max, view.y_max),
             ))
     }
@@ -1325,9 +1344,8 @@ mod scene_tests {
         assert_ne!(strips(&again.scene(), "ground"), ground);
     }
 
-    /// The lidar is one ray per reading, from the hull's centre, as long as
-    /// its reading times the range, along the direction the observation casts
-    /// it: ray 0 straight down, ray 9 straight up.
+    /// The lidar is one ray per reading the observation holds, from the
+    /// hull's centre, as long as its reading times the range.
     #[test]
     fn the_lidar_rays_are_as_long_as_their_readings() {
         let env = walker(BipedalTerrain::Flat, 0);
@@ -1341,12 +1359,53 @@ mod scene_tests {
             let length = (ray[1].x - ray[0].x).hypot(ray[1].y - ray[0].y);
             assert!((length - reading * env.config.lidar_range).abs() < 1e-4);
         }
-        let (down, up) = (super::lidar_direction(0), super::lidar_direction(9));
+    }
+
+    /// A ray is drawn from its origin, as long as its reading times the
+    /// range, at its own angle: ray 0 straight down, ray 9 straight up, the
+    /// rays between sweeping forward through straight ahead, 20 degrees apart.
+    #[test]
+    fn a_ray_is_drawn_at_its_angle_and_length() {
+        let origin = Point2::new(1.0, 2.0);
+        for i in 0..10_u8 {
+            let [from, to] = super::lidar_ray(origin, usize::from(i), 0.5, 10.0);
+            assert_eq!(from, origin);
+            let (dx, dy) = (to.x - origin.x, to.y - origin.y);
+            assert!((dx.hypot(dy) - 5.0).abs() < 1e-4, "ray {i}: length");
+            let angle = std::f32::consts::PI * (f32::from(i) / 9.0 - 0.5);
+            assert!((dy.atan2(dx) - angle).abs() < 1e-5, "ray {i}: angle");
+            assert!(dx > -1e-4, "ray {i} points forward");
+        }
+        let [_, down] = super::lidar_ray(origin, 0, 0.5, 10.0);
         assert!(
-            down.x.abs() < 1e-6 && (down.y + 1.0).abs() < 1e-6,
+            (down.x - 1.0).abs() < 1e-5 && (down.y + 3.0).abs() < 1e-5,
             "{down:?}"
         );
-        assert!(up.x.abs() < 1e-6 && (up.y - 1.0).abs() < 1e-6, "{up:?}");
+    }
+
+    /// Every point of the hull and the legs is inside the frame's bounds,
+    /// at reset and after the walker has settled.
+    #[test]
+    fn the_bounds_hold_the_whole_walker() {
+        let mut env = walker(BipedalTerrain::Flat, 0);
+        for step in 0..=30 {
+            if step > 0 {
+                env.step(BipedalWalkerAction([0.0; 4])).expect("step");
+            }
+            let scene = env.scene();
+            let bounds = scene.bounds().expect("bounds");
+            for part in ["hull", "legs"] {
+                for p in strips(&scene, part).iter().flatten() {
+                    assert!(
+                        p.x >= bounds.min().x
+                            && p.x <= bounds.max().x
+                            && p.y >= bounds.min().y
+                            && p.y <= bounds.max().y,
+                        "step {step}: {part} point {p:?} outside {bounds:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Drawing every step, lidar cast again included, leaves the trajectory
@@ -1394,6 +1453,36 @@ mod scene_tests {
         let flags = usize::from(env.state.leg1_contact) + usize::from(env.state.leg2_contact);
         assert!(flags > 0, "standing, a leg touches");
         assert_eq!(count(&env), flags);
+        // Each contact is the middle of its lower leg's bottom edge, the
+        // edge the outline draws first.
+        let scene = env.scene();
+        let feet = match scene
+            .parts()
+            .find(|(n, _)| *n == "contacts")
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::Points { positions, .. }) => positions.clone(),
+            other => panic!("contacts: {other:?}"),
+        };
+        let lowers = [
+            (env.state.leg1_contact, env.state.leg1_lower_handle),
+            (env.state.leg2_contact, env.state.leg2_lower_handle),
+        ];
+        let expected: Vec<Point2> = lowers
+            .iter()
+            .filter(|(touching, _)| *touching)
+            .map(|&(_, leg)| {
+                let o = crate::box2d::physics::cuboid_outlines(&env.world, leg)[0];
+                Point2::new(f32::midpoint(o[0].x, o[1].x), f32::midpoint(o[0].y, o[1].y))
+            })
+            .collect();
+        assert_eq!(feet.len(), expected.len());
+        for (foot, want) in feet.iter().zip(&expected) {
+            assert!(
+                (foot.x - want.x).abs() < 1e-4 && (foot.y - want.y).abs() < 1e-4,
+                "{foot:?} is not the foot {want:?}"
+            );
+        }
         env.state.leg1_contact = false;
         env.state.leg2_contact = false;
         assert_eq!(count(&env), 0);

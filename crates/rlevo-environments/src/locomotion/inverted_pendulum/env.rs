@@ -412,8 +412,10 @@ impl rlevo_core::render::Locomotion2DPayloadSource for InvertedPendulum {
 /// Draws the cart and pole side on, in the x–z plane with `+z` up: `cart`, a
 /// box of the cart's half-extents; `pole`, a line strip from its hinge on the
 /// cart's top face to its tip; `com`, the pole's centre of mass; and
-/// `ground`, the floor at `z = 0`. The view and the floor follow the cart,
-/// which has no rail ends. The 3-D view waits for 12b.
+/// `ground`, the floor at `z = 0`. It is a side view of a 3-D model, so
+/// motion out of that plane is not shown. Each frame's bounds and floor are
+/// centred on the cart, which has no rail ends; a sink that keeps the first
+/// frame's bounds, as the rerun sink does, opens on where the cart starts.
 impl rlevo_core::render::SceneSource for InvertedPendulum {
     fn scene(&self) -> rlevo_core::render::Scene {
         use rlevo_core::render::{Point2, Rect, Scene};

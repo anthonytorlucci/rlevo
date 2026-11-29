@@ -214,7 +214,7 @@ fn bipedal_walkers_terrain_is_one_row_per_episode() {
 
 /// Through the harness: `LunarLander`'s `shaping` component rows are the
 /// values its snapshots carried, one per step of the sampled episode, in
-/// order (row 39 of the parity checklist).
+/// order.
 #[test]
 fn lunar_landers_shaping_rows_are_the_snapshots() {
     struct Idle;
