@@ -20,10 +20,11 @@
 //! whose trial `env_idx` and `trial` name. Work a trial hands to another
 //! thread runs outside the span.
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
@@ -34,13 +35,14 @@ use rlevo_core::agent::{Agent, Transition};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus};
 use rlevo_core::evaluation::GenerationProbe;
 use rlevo_core::fitness::Metric;
+use rlevo_core::render::Scene;
 use rlevo_core::util::seed::SeedStream;
 
 use crate::checkpoint;
 use crate::metrics::{GENERATIONS, RETURN_NON_FINITE_STEPS, WALL_CLOCK_SECONDS, core_metrics};
 use crate::report::{BenchmarkReport, EpisodeSummary, Phase, Provenance, TrialReport};
-use crate::reporter::{Boundary, Reporter};
-use crate::suite::{Suite, SuiteInfo, TrialInfo, TrialKey, TrialUnit};
+use crate::reporter::{Boundary, Frame, Reporter};
+use crate::suite::{FrameSampling, SceneFn, Suite, SuiteInfo, TrialInfo, TrialKey, TrialUnit};
 
 /// Parameters governing how the evaluator runs a suite.
 #[derive(Debug, Clone)]
@@ -177,10 +179,21 @@ impl Evaluator {
         self.run_trials(
             &suite.name,
             &units,
-            |key, env_seed, agent_seed| EpisodicTrial {
-                env: (suite.envs[key.env_idx].factory.as_ref())(env_seed),
-                agent: agent_factory(agent_seed),
-                agent_seed,
+            |key, env_seed, agent_seed| {
+                let mut trial = EpisodicTrial::new(
+                    (suite.envs[key.env_idx].factory.as_ref())(env_seed),
+                    agent_factory(agent_seed),
+                    agent_seed,
+                );
+                // Frames come from each environment's first trial only. The
+                // suite's function is shared as it is, not wrapped, which
+                // would need `E: 'static`.
+                if key.trial_idx == 0 {
+                    trial.scene = suite
+                        .scene()
+                        .map(|scene| (Arc::clone(scene), suite.frames()));
+                }
+                trial
             },
             reporter,
         )
@@ -485,6 +498,17 @@ pub trait Trial {
 /// `on_metrics` call are skipped. A training episode the step budget leaves
 /// open is not reported. The report's own metrics are read once more, at the
 /// end.
+///
+/// A trial given a scene ([`with_scene`](Self::with_scene)) also delivers
+/// [`Frame`]s to [`on_frame`](Reporter::on_frame), when a sink
+/// [wants frames](Reporter::wants_frames): one after the `reset` of each
+/// sampled episode and one after each of its steps, the scene drawn after
+/// `reset` and at the stride. Drawing and delivering them is left out of the
+/// wall clock too.
+///
+/// `#[non_exhaustive]`: built with [`EpisodicTrial::new`], so a later field
+/// is not a breaking change.
+#[non_exhaustive]
 pub struct EpisodicTrial<E, A> {
     /// The environment under test, already seeded by the suite factory.
     pub env: E,
@@ -492,12 +516,43 @@ pub struct EpisodicTrial<E, A> {
     pub agent: A,
     /// Seed for the RNG handed to the agent at every step.
     pub agent_seed: u64,
+    scene: Option<(SceneFn<E>, FrameSampling)>,
+}
+
+impl<E, A> EpisodicTrial<E, A> {
+    /// A trial of `agent` in `env`, its RNG seeded from `agent_seed`,
+    /// delivering no frames.
+    #[must_use]
+    pub fn new(env: E, agent: A, agent_seed: u64) -> Self {
+        Self {
+            env,
+            agent,
+            agent_seed,
+            scene: None,
+        }
+    }
+
+    /// Draws the environment with `scene` on the episodes `sampling`
+    /// selects, for a sink that [wants frames](Reporter::wants_frames).
+    /// [`Evaluator::run_suite`] calls it for each environment's first trial
+    /// when the suite has a scene
+    /// ([`Suite::with_scene`](crate::suite::Suite::with_scene)).
+    #[must_use]
+    pub fn with_scene(
+        mut self,
+        scene: impl Fn(&E) -> Scene + Send + Sync + 'static,
+        sampling: FrameSampling,
+    ) -> Self {
+        self.scene = Some((Arc::new(scene), sampling));
+        self
+    }
 }
 
 impl<E, A> std::fmt::Debug for EpisodicTrial<E, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EpisodicTrial")
             .field("agent_seed", &self.agent_seed)
+            .field("frames", &self.scene.as_ref().map(|(_, sampling)| sampling))
             .finish_non_exhaustive()
     }
 }
@@ -523,6 +578,7 @@ where
 
         let start = Instant::now();
         let mut port = TrialPort::new(reporter, info);
+        let mut frames = port.frames(self.scene.as_ref());
 
         // Environment steps the trial has taken, training and evaluation
         // together: the `step` every boundary is plotted against.
@@ -534,6 +590,7 @@ where
                 cfg.train_steps,
                 cfg.max_steps,
                 &mut rng,
+                frames.as_mut(),
                 |agent, ep, taken| {
                     let at = Boundary::TrainingEpisode {
                         index: ep.episode_idx,
@@ -571,6 +628,7 @@ where
                 // `fail_fast` killed the whole suite. A measurement harness
                 // whose artefact shape depends on the build profile is broken
                 // on its own terms.
+                let before = step;
                 let played = play_episode(
                     &mut self.env,
                     &mut self.agent,
@@ -578,6 +636,11 @@ where
                     &mut unbudgeted,
                     &mut rng,
                     &mut non_finite_steps,
+                    &mut |env: &E, seen: Seen<'_>| {
+                        if let Some(frames) = frames.as_mut() {
+                            frames.seen(env, Phase::Evaluation, episode_idx, before, seen);
+                        }
+                    },
                 );
                 let (total_reward, length, status) = match played {
                     Ok(Some(episode)) => episode,
@@ -623,6 +686,7 @@ where
             );
         }
 
+        port.absorb(frames);
         let wall = port.wall_clock(start);
         // Harness measurements take the privileged path; the agent's take the
         // checked one, so an agent that names a harness key is re-homed under
@@ -679,21 +743,23 @@ where
     A: Agent<E::ObservationType, E::ActionType>,
 {
     let mut episodes = Vec::new();
-    run_training(env, agent, steps, max_steps, rng, |_, ep, _| {
+    run_training(env, agent, steps, max_steps, rng, None, |_, ep, _| {
         episodes.push(ep);
     })?;
     Ok(episodes)
 }
 
 /// [`train`]'s loop, calling `on_episode` with the agent, the summary and the
-/// steps taken so far as each episode ends. Returns the steps taken in all,
-/// those of an episode the budget left open included.
+/// steps taken so far as each episode ends, and handing each step to
+/// `frames` when there is one. Returns the steps taken in all, those of an
+/// episode the budget left open included.
 fn run_training<E, A>(
     env: &mut E,
     agent: &mut A,
     steps: usize,
     max_steps: usize,
     rng: &mut dyn Rng,
+    mut frames: Option<&mut FrameRecorder<'_, '_, E>>,
     mut on_episode: impl FnMut(&A, EpisodeSummary, u64),
 ) -> Result<u64, EnvironmentError>
 where
@@ -712,6 +778,7 @@ where
     // evaluation phase's.
     let mut non_finite_steps = 0;
     while budget > 0 {
+        let before = (steps - budget) as u64;
         let Some((return_value, length, status)) = play_episode(
             env,
             agent,
@@ -719,6 +786,11 @@ where
             &mut budget,
             rng,
             &mut non_finite_steps,
+            &mut |env: &E, seen: Seen<'_>| {
+                if let Some(frames) = frames.as_mut() {
+                    frames.seen(env, Phase::Training, index, before, seen);
+                }
+            },
         )?
         else {
             break;
@@ -752,16 +824,21 @@ struct TrialPort<'a, 'r> {
     reporter: &'a Mutex<&'r mut dyn Reporter>,
     info: &'a TrialInfo,
     wants_metrics: bool,
+    wants_frames: bool,
     spent: Duration,
 }
 
 impl<'a, 'r> TrialPort<'a, 'r> {
     fn new(reporter: &'a Mutex<&'r mut dyn Reporter>, info: &'a TrialInfo) -> Self {
-        let wants_metrics = lock_reporter(reporter).wants_metrics();
+        let (wants_metrics, wants_frames) = {
+            let r = lock_reporter(reporter);
+            (r.wants_metrics(), r.wants_frames())
+        };
         Self {
             reporter,
             info,
             wants_metrics,
+            wants_frames,
             spent: Duration::ZERO,
         }
     }
@@ -795,9 +872,102 @@ impl<'a, 'r> TrialPort<'a, 'r> {
         self.spent += started.elapsed();
     }
 
+    /// A recorder for the trial's frames, when it has a scene and a sink
+    /// wants frames.
+    fn frames<E>(
+        &self,
+        scene: Option<&'a (SceneFn<E>, FrameSampling)>,
+    ) -> Option<FrameRecorder<'a, 'r, E>> {
+        let (scene, sampling) = scene.filter(|_| self.wants_frames)?;
+        Some(FrameRecorder::new(
+            self.reporter,
+            self.info,
+            scene.as_ref(),
+            *sampling,
+        ))
+    }
+
+    /// Counts the frames' time as reporting time.
+    fn absorb<E>(&mut self, frames: Option<FrameRecorder<'_, '_, E>>) {
+        if let Some(frames) = frames {
+            self.spent += frames.spent;
+        }
+    }
+
     /// Seconds since `start`, less the time spent reporting.
     fn wall_clock(&self, start: Instant) -> f64 {
         start.elapsed().saturating_sub(self.spent).as_secs_f64()
+    }
+}
+
+/// No reward components: the `reset` frame's, and a step's whose snapshot
+/// names none.
+static NO_COMPONENTS: BTreeMap<&'static str, f32> = BTreeMap::new();
+
+/// What [`play_episode`] saw after `reset` or a step, for a frame.
+#[derive(Clone, Copy)]
+struct Seen<'s> {
+    /// Steps taken in the episode: 0 after `reset`.
+    episode_step: usize,
+    /// The step's reward; `None` after `reset`.
+    reward: Option<f32>,
+    /// The step's reward components.
+    components: &'s BTreeMap<&'static str, f32>,
+}
+
+/// Turns what [`play_episode`] sees into [`Frame`]s for the reporter.
+///
+/// Holds its own reference to the shared reporter, beside the trial's
+/// [`TrialPort`], so the episode loop can hand it steps while the port
+/// reports episodes. Its time, drawing included, is added to the port's at
+/// the end and left out of the wall clock.
+struct FrameRecorder<'a, 'r, E> {
+    reporter: &'a Mutex<&'r mut dyn Reporter>,
+    info: &'a TrialInfo,
+    scene: &'a (dyn Fn(&E) -> Scene + Send + Sync),
+    sampling: FrameSampling,
+    spent: Duration,
+}
+
+impl<'a, 'r, E> FrameRecorder<'a, 'r, E> {
+    fn new(
+        reporter: &'a Mutex<&'r mut dyn Reporter>,
+        info: &'a TrialInfo,
+        scene: &'a (dyn Fn(&E) -> Scene + Send + Sync),
+        sampling: FrameSampling,
+    ) -> Self {
+        Self {
+            reporter,
+            info,
+            scene,
+            sampling,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// One step of episode `episode` of `phase`, which began after `before`
+    /// steps of the trial: a frame, if the phase is sampled, with a scene
+    /// after `reset` and at the stride.
+    fn seen(&mut self, env: &E, phase: Phase, episode: usize, before: u64, seen: Seen<'_>) {
+        if phase == Phase::Training && !self.sampling.training() {
+            return;
+        }
+        let started = Instant::now();
+        let scene = seen
+            .episode_step
+            .is_multiple_of(self.sampling.stride())
+            .then(|| (self.scene)(env));
+        let frame = Frame::new(
+            phase,
+            episode,
+            seen.episode_step,
+            before + seen.episode_step as u64,
+            seen.reward.map(f64::from),
+            seen.components,
+            scene.as_ref(),
+        );
+        lock_reporter(self.reporter).on_frame(self.info, &frame);
+        self.spent += started.elapsed();
     }
 }
 
@@ -810,6 +980,9 @@ impl<'a, 'r> TrialPort<'a, 'r> {
 /// [`EpisodicTrial`] go through it, so the status rule holds once: the
 /// transition carries the snapshot's status unchanged, and an episode cut at
 /// `max_steps` ends `Truncated` for the agent only.
+///
+/// `on_step` sees the environment after `reset` and after every step, with
+/// what the step returned, before the agent is shown it.
 fn play_episode<E, A>(
     env: &mut E,
     agent: &mut A,
@@ -817,12 +990,21 @@ fn play_episode<E, A>(
     budget: &mut usize,
     rng: &mut dyn Rng,
     non_finite_steps: &mut u64,
+    on_step: &mut impl FnMut(&E, Seen<'_>),
 ) -> Result<Option<(f64, usize, EpisodeStatus)>, EnvironmentError>
 where
     E: Environment,
     A: Agent<E::ObservationType, E::ActionType>,
 {
     let mut obs = env.reset()?.observation;
+    on_step(
+        env,
+        Seen {
+            episode_step: 0,
+            reward: None,
+            components: &NO_COMPONENTS,
+        },
+    );
     let mut total_reward = 0.0;
     let mut length = 0;
     loop {
@@ -842,6 +1024,17 @@ where
         }
         total_reward += f64::from(reward);
         length += 1;
+        on_step(
+            env,
+            Seen {
+                episode_step: length,
+                reward: Some(reward),
+                components: snap
+                    .metadata
+                    .as_ref()
+                    .map_or(&NO_COMPONENTS, |metadata| &metadata.components),
+            },
+        );
         // Read the status before moving the observation out of the snapshot.
         let status = snap.status;
         agent.on_transition(
@@ -1463,11 +1656,7 @@ mod tests {
         let (mut reporter, _) = SpyReporter::new();
         let dyn_reporter: &mut dyn Reporter = &mut reporter;
         let lock = Mutex::new(dyn_reporter);
-        let trial = EpisodicTrial {
-            env,
-            agent,
-            agent_seed: 0,
-        };
+        let trial = EpisodicTrial::new(env, agent, 0);
 
         capturing(|| trial.run(cfg, &info, &lock))
     }
@@ -1804,11 +1993,7 @@ mod tests {
         let report = Evaluator::new(cfg).run_trials(
             "s",
             &["plain".into(), tasked.clone()],
-            |_, _, agent_seed| EpisodicTrial {
-                env: StubEnv::new(3),
-                agent: StubAgent,
-                agent_seed,
-            },
+            |_, _, agent_seed| EpisodicTrial::new(StubEnv::new(3), StubAgent, agent_seed),
             &mut reporter,
         );
         assert_eq!(report.tasks, [None, tasked.task.clone()]);
@@ -3429,5 +3614,381 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(saved.run_id, Some(id), "and the checkpoint keeps it");
+    }
+
+    // ── Frames ───────────────────────────────────────────────────────────────
+
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use rlevo_core::environment::SnapshotMetadata;
+    use rlevo_core::render::{Primitive, Scene};
+
+    use crate::reporter::{Frame, MultiReporter};
+    use crate::suite::FrameSampling;
+
+    /// One frame as a sink saw it.
+    #[derive(Debug, Clone, PartialEq)]
+    struct SeenFrame {
+        env_idx: usize,
+        trial_idx: usize,
+        phase: Phase,
+        episode: usize,
+        episode_step: usize,
+        step: u64,
+        reward: Option<f64>,
+        components: Vec<(&'static str, f32)>,
+        /// The scene's `steps` scalar, when a scene was drawn.
+        drawn: Option<f64>,
+        /// The scene's `until` scalar, the environment's episode length.
+        until: Option<f64>,
+    }
+
+    /// A sink that keeps every frame, and says whether it wants them.
+    struct FrameSpy {
+        wants: bool,
+        frames: Arc<Mutex<Vec<SeenFrame>>>,
+    }
+
+    impl FrameSpy {
+        fn new(wants: bool) -> (Self, Arc<Mutex<Vec<SeenFrame>>>) {
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    wants,
+                    frames: Arc::clone(&frames),
+                },
+                frames,
+            )
+        }
+    }
+
+    fn scalar_of(scene: &Scene, name: &str) -> Option<f64> {
+        scene.parts().find_map(|(n, part)| match part {
+            Primitive::Scalar { values, .. } if n == name => values.first().copied(),
+            _ => None,
+        })
+    }
+
+    impl Reporter for FrameSpy {
+        fn on_suite_start(&mut self, _: &SuiteInfo) {}
+        fn on_trial_start(&mut self, _: &TrialInfo) {}
+        fn on_episode(&mut self, _: &TrialInfo, _: &EpisodeSummary) {}
+        fn wants_metrics(&self) -> bool {
+            false
+        }
+        fn on_frame(&mut self, trial: &TrialInfo, frame: &Frame<'_>) {
+            self.frames.lock().unwrap().push(SeenFrame {
+                env_idx: trial.key.env_idx,
+                trial_idx: trial.key.trial_idx,
+                phase: frame.phase,
+                episode: frame.episode,
+                episode_step: frame.episode_step,
+                step: frame.step,
+                reward: frame.reward,
+                components: frame.components.iter().map(|(k, v)| (*k, *v)).collect(),
+                drawn: frame.scene.and_then(|scene| scalar_of(scene, "steps")),
+                until: frame.scene.and_then(|scene| scalar_of(scene, "until")),
+            });
+        }
+        fn wants_frames(&self) -> bool {
+            self.wants
+        }
+        fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialReport) {}
+        fn on_suite_end(&mut self, _: &BenchmarkReport) {}
+    }
+
+    fn small(n: usize) -> f64 {
+        f64::from(u32::try_from(n).expect("a test's counts are small"))
+    }
+
+    /// Draws the stub as the steps it has taken, and its episode length.
+    fn stub_scene(env: &StubEnv) -> Scene {
+        Scene::new()
+            .with_scalar("steps", small(env.steps_taken))
+            .with_scalar("until", small(env.steps_until_done))
+    }
+
+    fn frames_cfg(num_episodes: usize, train_steps: usize, trials: usize) -> EvaluatorConfig {
+        EvaluatorConfig {
+            train_steps,
+            num_trials_per_env: trials,
+            ..single_thread_cfg(num_episodes, 100)
+        }
+    }
+
+    fn run_frames(
+        suite: &Suite<StubEnv>,
+        cfg: EvaluatorConfig,
+        wants: bool,
+    ) -> (BenchmarkReport, Vec<SeenFrame>) {
+        let (mut spy, frames) = FrameSpy::new(wants);
+        let report = Evaluator::new(cfg).run_suite(suite, |_| StubAgent, &mut spy);
+        let frames = frames.lock().unwrap().clone();
+        (report, frames)
+    }
+
+    /// A frame's episode, step in it, trial step, reward and drawn `steps`.
+    type Shape = (usize, usize, u64, Option<f64>, Option<f64>);
+
+    /// By default the frames are those of the first trial's evaluation
+    /// episodes: one after `reset` and one after each step, every one drawn,
+    /// on the trial's `step`, which goes on from the training steps.
+    #[test]
+    fn frames_are_the_first_trials_evaluation_steps_by_default() {
+        let suite = Suite::new("s")
+            .with_env("e", |_| StubEnv::new(3))
+            .with_scene(stub_scene);
+        // Training: 5 steps, an episode of 3 and one the budget leaves open.
+        let (_, frames) = run_frames(&suite, frames_cfg(2, 5, 2), true);
+
+        assert!(frames.iter().all(|f| f.trial_idx == 0), "trial 0 only");
+        assert!(
+            frames.iter().all(|f| f.phase == Phase::Evaluation),
+            "no training frames unless asked"
+        );
+        let shape: Vec<Shape> = frames
+            .iter()
+            .map(|f| (f.episode, f.episode_step, f.step, f.reward, f.drawn))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0, 0, 5, None, Some(0.0)),
+                (0, 1, 6, Some(1.0), Some(1.0)),
+                (0, 2, 7, Some(1.0), Some(2.0)),
+                (0, 3, 8, Some(1.0), Some(3.0)),
+                (1, 0, 8, None, Some(0.0)),
+                (1, 1, 9, Some(1.0), Some(1.0)),
+                (1, 2, 10, Some(1.0), Some(2.0)),
+                (1, 3, 11, Some(1.0), Some(3.0)),
+            ]
+        );
+    }
+
+    /// Every step of a sampled episode is a frame, but only `reset` and every
+    /// `stride`-th step carry a scene, drawn from the environment after that
+    /// step.
+    #[test]
+    fn the_scene_is_drawn_after_reset_and_at_the_stride() {
+        let suite = Suite::new("s")
+            .with_env("e", |_| StubEnv::new(5))
+            .with_scene(stub_scene)
+            .with_frames(FrameSampling::default().every(2));
+        let (_, frames) = run_frames(&suite, frames_cfg(1, 0, 1), true);
+
+        let drawn: Vec<(usize, Option<f64>)> =
+            frames.iter().map(|f| (f.episode_step, f.drawn)).collect();
+        assert_eq!(
+            drawn,
+            [
+                (0, Some(0.0)),
+                (1, None),
+                (2, Some(2.0)),
+                (3, None),
+                (4, Some(4.0)),
+                (5, None),
+            ]
+        );
+    }
+
+    /// Training episodes deliver frames when asked, the episode the budget
+    /// leaves open included, on the trial's `step` from 0.
+    #[test]
+    fn training_frames_come_only_when_asked() {
+        let suite = Suite::new("s")
+            .with_env("e", |_| StubEnv::new(3))
+            .with_scene(stub_scene)
+            .with_frames(FrameSampling::default().with_training());
+        let (_, frames) = run_frames(&suite, frames_cfg(1, 5, 1), true);
+
+        let training: Vec<(usize, usize, u64)> = frames
+            .iter()
+            .filter(|f| f.phase == Phase::Training)
+            .map(|f| (f.episode, f.episode_step, f.step))
+            .collect();
+        assert_eq!(
+            training,
+            [
+                (0, 0, 0),
+                (0, 1, 1),
+                (0, 2, 2),
+                (0, 3, 3),
+                (1, 0, 3),
+                (1, 1, 4),
+                (1, 2, 5),
+            ]
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f.phase == Phase::Evaluation)
+                .count(),
+            4,
+            "and the evaluation episode as before"
+        );
+    }
+
+    /// A suite whose sinks want no frames draws nothing, and one with no
+    /// scene delivers nothing to a sink that wants them.
+    #[test]
+    fn nothing_is_drawn_unless_a_sink_wants_frames_and_the_suite_has_a_scene() {
+        let drawn = Arc::new(AtomicUsize::new(0));
+        let counting = {
+            let drawn = Arc::clone(&drawn);
+            move |env: &StubEnv| {
+                drawn.fetch_add(1, AtomicOrdering::Relaxed);
+                stub_scene(env)
+            }
+        };
+        let suite = Suite::new("s")
+            .with_env("e", |_| StubEnv::new(3))
+            .with_scene(counting);
+
+        let (_, frames) = run_frames(&suite, frames_cfg(2, 0, 1), false);
+        assert_eq!(frames, Vec::<SeenFrame>::new());
+        assert_eq!(
+            drawn.load(AtomicOrdering::Relaxed),
+            0,
+            "no sink wants frames"
+        );
+
+        let (_, frames) = run_frames(&suite, frames_cfg(2, 0, 1), true);
+        assert_eq!(frames.len(), 8);
+        assert_eq!(drawn.load(AtomicOrdering::Relaxed), 8);
+
+        let plain = Suite::new("s").with_env("e", |_| StubEnv::new(3));
+        let (_, frames) = run_frames(&plain, frames_cfg(2, 0, 1), true);
+        assert_eq!(frames, Vec::<SeenFrame>::new(), "no scene, no frames");
+    }
+
+    /// `MultiReporter` wants frames when one of its sinks does, and hands
+    /// them only to that one.
+    #[test]
+    fn a_multi_reporter_forwards_frames_to_the_sinks_that_want_them() {
+        let suite = Suite::new("s")
+            .with_env("e", |_| StubEnv::new(2))
+            .with_scene(stub_scene);
+        let (keen, keen_log) = FrameSpy::new(true);
+        let (indifferent, indifferent_log) = FrameSpy::new(false);
+        let mut multi = MultiReporter::new(vec![Box::new(indifferent), Box::new(keen)]);
+        assert!(multi.wants_frames());
+        Evaluator::new(frames_cfg(1, 0, 1)).run_suite(&suite, |_| StubAgent, &mut multi);
+        assert_eq!(keen_log.lock().unwrap().len(), 3);
+        assert!(indifferent_log.lock().unwrap().is_empty());
+
+        let (a, _) = FrameSpy::new(false);
+        let (b, _) = FrameSpy::new(false);
+        assert!(!MultiReporter::new(vec![Box::new(a), Box::new(b)]).wants_frames());
+    }
+
+    /// Frames change nothing the trial reports.
+    #[test]
+    fn frames_do_not_change_the_trial() {
+        let plain = Suite::new("s").with_env("e", |_| StubEnv::new(4));
+        let drawn = Suite::new("s")
+            .with_env("e", |_| StubEnv::new(4))
+            .with_scene(stub_scene)
+            .with_frames(FrameSampling::default().with_training());
+        let summary = |report: &BenchmarkReport| {
+            report
+                .trials
+                .iter()
+                .map(|t| {
+                    let episodes: Vec<(f64, usize)> = t
+                        .episodes
+                        .iter()
+                        .map(|e| (e.return_value, e.length))
+                        .collect();
+                    (t.key, episodes, t.errored)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (without, _) = run_frames(&plain, frames_cfg(3, 7, 2), true);
+        let (with, frames) = run_frames(&drawn, frames_cfg(3, 7, 2), true);
+        assert_ne!(frames, Vec::<SeenFrame>::new());
+        assert_eq!(summary(&without), summary(&with));
+    }
+
+    /// With two environments run on two threads, each trial's frames are
+    /// delivered under its own `TrialInfo` and drawn from its own
+    /// environment.
+    #[test]
+    fn frames_reach_each_trial_under_its_own_info_on_two_threads() {
+        let suite = Suite::new("s")
+            .with_env("short", |_| StubEnv::new(3))
+            .with_env("long", |_| StubEnv::new(5))
+            .with_scene(stub_scene);
+        let cfg = EvaluatorConfig {
+            num_threads: Some(2),
+            ..frames_cfg(2, 0, 2)
+        };
+        let (_, frames) = run_frames(&suite, cfg, true);
+
+        assert!(frames.iter().all(|f| f.trial_idx == 0), "trial 0 only");
+        assert_eq!(frames.len(), 2 * 4 + 2 * 6, "both environments' trial 0");
+        for env_idx in [0, 1] {
+            let len = if env_idx == 0 { 3 } else { 5 };
+            let mine: Vec<&SeenFrame> = frames.iter().filter(|f| f.env_idx == env_idx).collect();
+            assert!(
+                mine.iter().all(|f| f.until == Some(small(len))),
+                "env {env_idx}'s frames are drawn from its own environment"
+            );
+            let steps: Vec<usize> = mine
+                .iter()
+                .filter(|f| f.episode == 0)
+                .map(|f| f.episode_step)
+                .collect();
+            assert_eq!(
+                steps,
+                (0..=len).collect::<Vec<_>>(),
+                "in order, env {env_idx}"
+            );
+        }
+    }
+
+    // A stub that names reward components.
+    struct ComponentEnv(StubEnv);
+
+    impl Environment for ComponentEnv {
+        type ObservationType = StubObs;
+        type ActionType = StubAction;
+
+        fn reset(&mut self) -> Result<Snapshot<StubObs>, EnvironmentError> {
+            self.0.reset()
+        }
+
+        fn step(&mut self, action: StubAction) -> Result<Snapshot<StubObs>, EnvironmentError> {
+            let taken = f32::from(u16::try_from(self.0.steps_taken).expect("small"));
+            Ok(self.0.step(action)?.with_metadata(
+                SnapshotMetadata::new()
+                    .with("shaping", -taken)
+                    .with("ctrl", 0.5),
+            ))
+        }
+    }
+
+    /// A frame carries its step's reward components; the frame after
+    /// `reset` has none.
+    #[test]
+    fn a_frame_carries_its_steps_reward_components() {
+        let suite = Suite::new("s")
+            .with_env("e", |_| ComponentEnv(StubEnv::new(2)))
+            .with_scene(|_: &ComponentEnv| Scene::new());
+        let (mut spy, frames) = FrameSpy::new(true);
+        Evaluator::new(frames_cfg(1, 0, 1)).run_suite(&suite, |_| StubAgent, &mut spy);
+        let components: Vec<Vec<(&'static str, f32)>> = frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.components.clone())
+            .collect();
+        assert_eq!(
+            components,
+            [
+                vec![],
+                vec![("ctrl", 0.5), ("shaping", 0.0)],
+                vec![("ctrl", 0.5), ("shaping", -1.0)],
+            ]
+        );
     }
 }
