@@ -74,6 +74,17 @@ pub(crate) fn cell_centre(height: usize, x: i32, y: i32) -> rlevo_core::render::
     )
 }
 
+/// The tile drawn for cell `(x, y)` of a grid `height` cells tall: a box
+/// inset to a half-size of 0.45 around the cell's centre.
+pub(crate) fn cell_tile(height: usize, x: i32, y: i32) -> rlevo_core::render::Rect {
+    use rlevo_core::render::{Point2, Rect};
+    let c = cell_centre(height, x, y);
+    Rect::new(
+        Point2::new(c.x - TILE_HALF, c.y - TILE_HALF),
+        Point2::new(c.x + TILE_HALF, c.y + TILE_HALF),
+    )
+}
+
 /// The part a non-empty entity is drawn in, by kind and, for a door, state.
 /// `None` for empty cells, which are not drawn.
 const fn tile_part(entity: Entity) -> Option<&'static str> {
@@ -179,11 +190,7 @@ pub(crate) fn grid_scene(grid: &Grid, agent: &AgentState) -> rlevo_core::render:
         for x in 0..i32::try_from(width).unwrap_or(i32::MAX) {
             let entity = grid.get(x, y);
             if let Some(part) = tile_part(entity) {
-                let c = cell_centre(height, x, y);
-                let tile = Rect::new(
-                    Point2::new(c.x - TILE_HALF, c.y - TILE_HALF),
-                    Point2::new(c.x + TILE_HALF, c.y + TILE_HALF),
-                );
+                let tile = cell_tile(height, x, y);
                 parts
                     .entry(part)
                     .or_default()

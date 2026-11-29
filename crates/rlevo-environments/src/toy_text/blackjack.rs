@@ -521,6 +521,71 @@ impl rlevo_core::render::payload::TabularPayloadSource for Blackjack {
     }
 }
 
+/// Draws the table: the player's cards in a row as `player`, the dealer's
+/// above them as `dealer`, each a box labelled with its value (`A` for an
+/// ace). The dealer's second card is face down, labelled `?`, until the
+/// episode ends, since the player cannot see it. The player's total, the
+/// dealer's showing card and whether the player holds a usable ace go out as
+/// the scalar part `hand`.
+impl rlevo_core::render::SceneSource for Blackjack {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use rlevo_core::render::{Point2, Rect, Scene};
+
+        let label = |card: u8| {
+            if card == 1 {
+                "A".to_string()
+            } else {
+                card.to_string()
+            }
+        };
+        let card_at = |slot: usize, y: f32| {
+            let x = f32::from(u16::try_from(slot).unwrap_or(u16::MAX)) * 1.2;
+            Rect::new(Point2::new(x, y), Point2::new(x + 1.0, y + 1.4))
+        };
+        let revealed = self.guard.status().is_done();
+        let player = self
+            .state
+            .player_hand
+            .iter()
+            .enumerate()
+            .map(|(slot, &card)| (card_at(slot, 0.0), label(card)));
+        let dealer = self
+            .state
+            .dealer_hand
+            .iter()
+            .enumerate()
+            .map(|(slot, &card)| {
+                let shown = slot == 0 || revealed;
+                (
+                    card_at(slot, 2.0),
+                    if shown { label(card) } else { "?".to_string() },
+                )
+            });
+        let slots = self
+            .state
+            .player_hand
+            .len()
+            .max(self.state.dealer_hand.len())
+            .max(2);
+        let width = f32::from(u16::try_from(slots).unwrap_or(u16::MAX)) * 1.2;
+        Scene::new()
+            .with_labeled_boxes("player", player)
+            .with_labeled_boxes("dealer", dealer)
+            .with_scalars(
+                "hand",
+                [
+                    ("player", f64::from(self.state.player_sum)),
+                    ("dealer showing", f64::from(self.state.dealer_showing)),
+                    ("usable ace", f64::from(u8::from(self.state.usable_ace))),
+                ],
+            )
+            .with_bounds(Rect::new(
+                Point2::new(-0.3, -0.3),
+                Point2::new(width + 0.1, 3.7),
+            ))
+    }
+}
+
 #[cfg(test)]
 /// Unit tests for [`Blackjack`], covering actions, observations, rewards, and RNG determinism.
 mod tests {
@@ -1084,5 +1149,82 @@ mod tests {
             (21, false),
             "an aceless hand totals at face value"
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Primitive, Scene, SceneSource};
+
+    use super::{Blackjack, BlackjackAction, BlackjackConfig};
+
+    fn labels(scene: &Scene, name: &str) -> Vec<String> {
+        match scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p) {
+            Some(Primitive::Boxes { labels, .. }) => labels.clone(),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    fn card(value: u8) -> String {
+        if value == 1 {
+            "A".to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// While the round runs the dealer's second card is face down; once the
+    /// episode ends every dealer card is shown. The player's cards are always
+    /// shown, and the hand is one scalar part of three values.
+    #[test]
+    fn the_hole_card_is_hidden_until_the_round_ends() {
+        let mut env = Blackjack::with_config(BlackjackConfig::default()).expect("valid config");
+        let mut seen_running = false;
+        for _ in 0..20 {
+            let snap = env.reset().expect("reset");
+            if snap.status.is_done() {
+                continue;
+            }
+            seen_running = true;
+            let scene = env.scene();
+            let dealer = labels(&scene, "dealer");
+            assert_eq!(dealer, [card(env.state.dealer_hand[0]), "?".to_string()]);
+            assert_eq!(
+                labels(&scene, "player"),
+                env.state
+                    .player_hand
+                    .iter()
+                    .map(|&c| card(c))
+                    .collect::<Vec<_>>()
+            );
+            let hand = scene.parts().find(|(n, _)| *n == "hand").map(|(_, p)| p);
+            let Some(Primitive::Scalar { values, names, .. }) = hand else {
+                panic!("no hand")
+            };
+            assert_eq!(names, &["player", "dealer showing", "usable ace"]);
+            assert_eq!(values[0], f64::from(env.state.player_sum));
+
+            env.step(BlackjackAction::Stick).expect("step");
+            assert_eq!(
+                labels(&env.scene(), "dealer"),
+                env.state
+                    .dealer_hand
+                    .iter()
+                    .map(|&c| card(c))
+                    .collect::<Vec<_>>()
+            );
+            break;
+        }
+        assert!(seen_running, "a round that did not end on the deal");
+    }
+
+    /// An ace is labelled `A` and a ten `10`.
+    #[test]
+    fn an_ace_is_labelled_a() {
+        let mut env = Blackjack::with_config(BlackjackConfig::default()).expect("valid config");
+        env.reset().expect("reset");
+        env.state.player_hand = vec![1, 10];
+        assert_eq!(labels(&env.scene(), "player"), ["A", "10"]);
     }
 }

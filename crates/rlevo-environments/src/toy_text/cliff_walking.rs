@@ -525,6 +525,52 @@ impl rlevo_core::render::payload::TabularPayloadSource for CliffWalking {
     }
 }
 
+/// Draws the 4 × 12 board, `+y` up, one unit per cell, row 0 at the top: a
+/// tile per cell in a part per kind (`tiles/start`, `tiles/floor`,
+/// `tiles/cliff`, `tiles/goal`), and the agent as the point `agent`.
+impl rlevo_core::render::SceneSource for CliffWalking {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use crate::grids::core::render::{cell_centre, cell_tile};
+        use rlevo_core::render::{Point2, Rect, Scene};
+
+        const NROW: u8 = 4;
+        let height = usize::from(NROW);
+        let (mut start, mut floor, mut cliff, mut goal) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for row in 0..NROW {
+            for col in 0..NCOL {
+                let tile = cell_tile(height, i32::from(col), i32::from(row));
+                if (row, col) == START {
+                    start.push(tile);
+                } else if (row, col) == GOAL {
+                    goal.push(tile);
+                } else if is_cliff(row, col) {
+                    cliff.push(tile);
+                } else {
+                    floor.push(tile);
+                }
+            }
+        }
+        Scene::new()
+            .with_boxes("tiles/start", start)
+            .with_boxes("tiles/floor", floor)
+            .with_boxes("tiles/cliff", cliff)
+            .with_boxes("tiles/goal", goal)
+            .with_points(
+                "agent",
+                [cell_centre(
+                    height,
+                    i32::from(self.state.col),
+                    i32::from(self.state.row),
+                )],
+            )
+            .with_bounds(Rect::new(
+                Point2::new(0.0, 0.0),
+                Point2::new(f32::from(NCOL), f32::from(NROW)),
+            ))
+    }
+}
+
 #[cfg(test)]
 /// Unit tests for [`CliffWalking`], covering state encoding, cliff/goal transitions,
 /// boundary behaviour, slippery distributions, and RNG determinism.
@@ -1031,5 +1077,38 @@ mod tests {
             after, baseline,
             "a rejected step must draw no randomness; the RNG stream must be identical to one that never saw the step"
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    // Cell centres are integers plus 0.5: exact.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, SceneSource};
+
+    use super::{CliffWalking, CliffWalkingConfig};
+
+    /// The cliff is the bottom row's ten interior cells, drawn at the
+    /// bottom, and the agent starts on the bottom-left corner.
+    #[test]
+    fn the_cliff_is_the_bottom_rows_interior() {
+        let mut env = CliffWalking::with_config(CliffWalkingConfig::default()).expect("valid");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        let part = |name: &str| scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p);
+        let Some(Primitive::Boxes { boxes, .. }) = part("tiles/cliff") else {
+            panic!("no cliff")
+        };
+        assert_eq!(boxes.len(), 10);
+        for (col, b) in (1_u8..=10).zip(boxes) {
+            assert_eq!(f32::midpoint(b.min().x, b.max().x), f32::from(col) + 0.5);
+            assert_eq!(f32::midpoint(b.min().y, b.max().y), 0.5);
+        }
+        let Some(Primitive::Points { positions, .. }) = part("agent") else {
+            panic!("no agent")
+        };
+        assert_eq!(positions, &[Point2::new(0.5, 0.5)]);
     }
 }
