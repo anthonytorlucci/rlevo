@@ -42,9 +42,9 @@
 //! limitation (Gymnasium issue #1269) that makes `lap_complete_percent` a
 //! near-no-op in practice. rlevo's threshold check runs every step against
 //! `tiles_visited` directly, so it isn't subject to that race. The
-//! sweep makes laps *reachable in principle*; it does not make them *easy* —
-//! dynamic difficulty under the fragile stiff-joint physics is a separate,
-//! pre-existing concern.
+//! sweep makes laps *reachable in principle*; it does not make them *easy*:
+//! a lap at full gas takes about ten seconds, and a policy must steer the
+//! car round the track to cover it.
 //!
 //! The camera-following ASCII renderer ([`AsciiRenderable`](crate::render::AsciiRenderable))
 //! shows a 20-unit-wide window centred on the car body. Full track tile geometry
@@ -74,6 +74,28 @@ const VIEWPORT_W: f32 = 600.0 / 30.0;
 const CAR_W: f32 = 2.0 / 30.0;
 /// Car half-height.
 const CAR_H: f32 = 4.0 / 30.0;
+/// The car body's linear damping, per second.
+const LINEAR_DAMPING: f32 = 0.3;
+/// The speed full gas settles at, in world units per second: about a lap of
+/// the default track (radius about 30 units) in ten seconds, half an
+/// episode of 1,000 steps at `dt = 1/50`.
+const TOP_SPEED: f32 = 20.0;
+/// The tightest turn, at full lock, as a radius in world units: about two
+/// road widths, tighter than the track's curves.
+const MIN_TURN_RADIUS: f32 = 3.0;
+/// Where the four wheels are mounted, in the car body's frame: front left,
+/// front right, rear left, rear right.
+const WHEEL_MOUNTS: [[f32; 2]; 4] = [
+    [-CAR_W - 0.05, CAR_H * 0.7],
+    [CAR_W + 0.05, CAR_H * 0.7],
+    [-CAR_W - 0.05, -CAR_H * 0.7],
+    [CAR_W + 0.05, -CAR_H * 0.7],
+];
+/// A wheel's density as a fraction of the body's: 0.0001 at the default
+/// `car_density` of 0.001. Tied to the body's so that the wheels weigh the
+/// same share of the car at any density; the controls push the body alone,
+/// and wheels that outweighed it would be thrown about by those pushes.
+const WHEEL_DENSITY_RATIO: f32 = 0.1;
 
 /// `CarRacing` reinforcement learning environment.
 ///
@@ -157,7 +179,7 @@ impl CarRacing {
             RigidBodyBuilder::dynamic()
                 .translation(Vector::new(sx, sy))
                 .rotation(angle)
-                .linear_damping(0.3)
+                .linear_damping(LINEAR_DAMPING)
                 .angular_damping(1.0),
         );
         self.world.add_collider(
@@ -169,13 +191,7 @@ impl CarRacing {
         self.state.car_handle = car_rb;
 
         // 4 wheels (simplified as small boxes attached to car)
-        let offsets = [
-            [-CAR_W - 0.05, CAR_H * 0.7],  // FL
-            [CAR_W + 0.05, CAR_H * 0.7],   // FR
-            [-CAR_W - 0.05, -CAR_H * 0.7], // RL
-            [CAR_W + 0.05, -CAR_H * 0.7],  // RR
-        ];
-        for (i, off) in offsets.iter().enumerate() {
+        for (i, off) in WHEEL_MOUNTS.iter().enumerate() {
             let wx = sx + off[0] * angle.cos() - off[1] * angle.sin();
             let wy = sy + off[0] * angle.sin() + off[1] * angle.cos();
             let wheel_rb = self.world.add_body(
@@ -185,7 +201,7 @@ impl CarRacing {
             );
             self.world.add_collider(
                 ColliderBuilder::cuboid(0.02, 0.04)
-                    .density(0.0001)
+                    .density(self.config.car_density * WHEEL_DENSITY_RATIO)
                     .friction(self.config.friction),
                 wheel_rb,
             );
@@ -204,33 +220,115 @@ impl CarRacing {
         self.steps = 0;
     }
 
+    /// Applies one step's controls to the car body.
+    ///
+    /// Each control is stated as what it does to the car's motion, and the
+    /// push it takes is worked out from the car's real mass and rotational
+    /// inertia (the body and the four wheels it carries), so the controls do
+    /// not depend on the car's density:
+    ///
+    /// - **gas** accelerates the car forward, so that full gas settles at
+    ///   [`TOP_SPEED`] against the body's linear damping (the wheels have
+    ///   none, so the thrust is sized by the body's mass alone);
+    /// - **steer** sets the rate the car turns at, `steer` times its forward
+    ///   speed over [`MIN_TURN_RADIUS`]: a bicycle turning at a radius no
+    ///   tighter than that;
+    /// - **brake** and the **lateral grip** that keeps the car from drifting
+    ///   decay the velocity, the brake all of it and the grip its sideways
+    ///   part.
+    ///
+    /// The two decays are velocity-proportional. A gain `k` on a mass `m`
+    /// decays the velocity at the rate `k / m`, and applied as a force `-k v`
+    /// an explicit step multiplies the velocity by `1 - (k / m) dt`. For this
+    /// car the grip's `(k / m) dt` is about 160, so the velocity would flip
+    /// sign and grow a hundredfold every step, from rounding noise even with
+    /// no action, until the world was non-finite. So each is applied as its
+    /// exact decay over the step, an impulse that takes the velocity to
+    /// `v exp(-(k / m) dt)`: the same rate, stable for any value.
+    ///
+    /// Thrust and steering are sized from the mass and inertia for the same
+    /// reason. Sized as fixed forces they would be fixed accelerations of
+    /// tens of thousands of units per second squared on a body this light,
+    /// and a steering torque that spins it faster than its wheel joints can
+    /// follow.
     fn apply_controls(&mut self, action: &CarRacingAction) {
+        let dt = self.config.dt;
+        let density = self.config.car_density;
+        // The assembly the controls move: the body and its four wheels, the
+        // wheels' inertia taken about the body's centre.
+        let wheels: Vec<(f32, f32)> = self
+            .state
+            .wheel_handles
+            .iter()
+            .zip(WHEEL_MOUNTS)
+            .filter_map(|(handle, [mx, my])| {
+                let wheel = self.world.bodies().get(*handle)?;
+                let m = wheel.mass();
+                let own = wheel.mass_properties().local_mprops.principal_inertia();
+                Some((m, own + m * (mx * mx + my * my)))
+            })
+            .collect();
         if let Some(car) = self.world.bodies_mut().get_mut(self.state.car_handle) {
+            let mass = car.mass() + wheels.iter().map(|(m, _)| m).sum::<f32>();
+            let inertia = car.mass_properties().local_mprops.principal_inertia()
+                + wheels.iter().map(|(_, i)| i).sum::<f32>();
             let angle = car.rotation().angle();
             let forward = Vector::new(-angle.sin(), angle.cos());
             let right = Vector::new(angle.cos(), angle.sin());
+            // The fraction of a velocity a decay at gain `gain` removes over
+            // the step, as a negative factor.
+            let removed = |gain: f32| {
+                if mass > 0.0 {
+                    (-(gain / mass) * dt).exp() - 1.0
+                } else {
+                    0.0
+                }
+            };
 
-            // Gas → forward thrust
-            let thrust = action.gas() * 500.0 * self.config.car_density;
-            car.add_force(forward * thrust, true);
+            // Gas → forward acceleration, settling at `TOP_SPEED` at full gas:
+            // the damping that balances it acts on the body alone, so the
+            // thrust is sized by the body's mass, not the assembly's.
+            car.add_force(
+                forward * (action.gas() * TOP_SPEED * LINEAR_DAMPING * car.mass()),
+                true,
+            );
 
             // Brake → opposing velocity
             let vel = car.linvel();
-            let brake_force = vel * (-action.brake() * 200.0 * self.config.car_density);
-            car.add_force(brake_force, true);
+            car.apply_impulse(
+                vel * (removed(action.brake() * 200.0 * density) * mass),
+                true,
+            );
 
-            // Steer → torque
-            let speed = vel.length();
-            let steer_torque = action.steer() * speed * 2.0;
-            car.apply_torque_impulse(steer_torque, true);
+            // Steer → turn rate, set for the step: the angular impulse that
+            // takes the car from its turn rate to the one steering asks for.
+            let target = action.steer() * vel.dot(forward) / MIN_TURN_RADIUS;
+            car.apply_torque_impulse(inertia * (target - car.angvel()), true);
 
-            // Lateral friction (prevent drifting)
-            let lateral_vel = vel.dot(right);
-            car.add_force(
-                right * (-lateral_vel * 300.0 * self.config.car_density),
+            // Lateral grip (prevent drifting), on the velocity the brake left
+            let lateral_vel = car.linvel().dot(right);
+            car.apply_impulse(
+                right * (lateral_vel * removed(300.0 * density) * mass),
                 true,
             );
         }
+    }
+
+    /// Whether the car body and its four wheels have a finite pose and
+    /// velocity. A world that is not would be drawn as an empty frame and
+    /// step on silently, so `reset` and `step` assert it in debug builds, as
+    /// `BipedalWalker` does for its state.
+    pub(crate) fn motion_is_finite(&self) -> bool {
+        std::iter::once(self.state.car_handle)
+            .chain(self.state.wheel_handles)
+            .all(|handle| {
+                self.world.bodies().get(handle).is_some_and(|body| {
+                    body.translation().is_finite()
+                        && body.rotation().angle().is_finite()
+                        && body.linvel().is_finite()
+                        && body.angvel().is_finite()
+                })
+            })
     }
 
     fn update_tile_visits(&mut self) -> f32 {
@@ -361,8 +459,6 @@ impl CarRacing {
 impl Default for CarRacing {
     /// Construct a `CarRacing` environment with default configuration and seed 0.
     ///
-    /// The `render` flag is accepted for interface compatibility but has no
-    /// effect; the pixel observation is always produced regardless of this value.
     /// Use [`CarRacing::with_config`] to control the seed and other parameters.
     fn default() -> Self {
         Self::with_config(CarRacingConfig::default()).expect("default config must validate")
@@ -402,6 +498,10 @@ impl Environment for CarRacing {
         debug_assert!(
             self.state.is_valid(),
             "CarRacingState invariant violated after reset"
+        );
+        debug_assert!(
+            self.motion_is_finite(),
+            "CarRacing's car is not finite after reset"
         );
         Ok(Snapshot::running(obs, ScalarReward(0.0)))
     }
@@ -464,6 +564,10 @@ impl Environment for CarRacing {
         debug_assert!(
             self.state.is_valid(),
             "CarRacingState invariant violated after step"
+        );
+        debug_assert!(
+            self.motion_is_finite(),
+            "CarRacing's car is not finite after step"
         );
         // Single exit: one snapshot is built, and the guard is fed that
         // snapshot's own status, so the two cannot disagree.
@@ -625,10 +729,9 @@ mod tests {
     /// Environment whose episodes truncate after [`GUARD_MAX_STEPS`] steps.
     ///
     /// Truncation is the terminal these tests drive to: `Terminated` needs
-    /// `lap_complete`, which under the real physics is not reachable by any
-    /// constant-control policy (the stiff wheel fixed-joints diverge to `NaN`
-    /// within a few steps and the car covers 2 of 60 tiles in 20 000 steps). The
-    /// lap-complete path is covered separately by
+    /// `lap_complete`, which a constant-control policy does not reach, since
+    /// it cannot follow the track's curves. The lap-complete path is covered
+    /// separately by
     /// [`lap_completes_via_scripted_contiguous_sweep`], which teleports rather
     /// than drives.
     fn truncating_env() -> CarRacing {
@@ -875,13 +978,7 @@ mod tests {
     /// loop, paired with re-tuned per-env force constants), the idle step
     /// only shows small joint-settling drift.
     ///
-    /// The window is deliberately two steps: the wheels are attached to the
-    /// car body with fully rigid `FixedJoint`s (no suspension), so the
-    /// constraint solver becomes numerically stiff once the body carries any
-    /// speed at all — a separate, pre-existing property of this rigid
-    /// wheel-mounting scheme, unrelated to the force-accumulation fix above —
-    /// so a longer constant-throttle rollout is not numerically meaningful
-    /// here.
+    /// The window is two steps, which is all the check needs.
     #[test]
     fn test_gas_force_does_not_persist_into_idle_step() {
         let mut env = make_env();
@@ -1104,5 +1201,190 @@ mod tests {
             "full-lap tile reward must sum to lap_reward ({lap_reward}), \
              got {tile_reward_sum}"
         );
+    }
+}
+
+#[cfg(test)]
+mod divergence_tests {
+    //! The car's motion stays finite and within its designed limits for a
+    //! whole episode under any fixed action.
+
+    use rlevo_core::environment::Environment;
+
+    use super::{CarRacing, CarRacingConfig, MIN_TURN_RADIUS, TOP_SPEED, WHEEL_MOUNTS};
+    use crate::box2d::car_racing::CarRacingAction;
+
+    fn env() -> CarRacing {
+        env_with(CarRacingConfig::default().car_density)
+    }
+
+    fn env_with(car_density: f32) -> CarRacing {
+        CarRacing::with_config(CarRacingConfig {
+            max_steps: 1000,
+            car_density,
+            // The lap would end the episode early; these tests want all of
+            // it.
+            lap_complete_percent: 1.0,
+            ..CarRacingConfig::default()
+        })
+        .expect("valid config")
+    }
+
+    /// The car's speed and turn rate, and how far the furthest wheel is from
+    /// its mount.
+    fn motion(env: &CarRacing) -> (f32, f32, f32) {
+        let bodies = env.world.bodies();
+        let car = bodies.get(env.state.car_handle).expect("the car");
+        let worst_mount = env
+            .state
+            .wheel_handles
+            .iter()
+            .zip(WHEEL_MOUNTS)
+            .map(|(handle, mount)| {
+                let wheel = bodies.get(*handle).expect("a wheel");
+                let expected = car
+                    .position()
+                    .transform_point(rapier2d::math::Vector::new(mount[0], mount[1]));
+                (wheel.translation() - expected).length()
+            })
+            .fold(0.0_f32, f32::max);
+        (car.linvel().length(), car.angvel().abs(), worst_mount)
+    }
+
+    /// A whole episode under each of seven actions, from a no-op to full
+    /// gas with full lock and a brake at speed, at densities from far
+    /// lighter to far heavier than the default: the motion stays finite,
+    /// the speed under [`TOP_SPEED`], the turn rate under what
+    /// [`MIN_TURN_RADIUS`] allows at that speed, and every wheel on its
+    /// mount. Before the controls were sized from the car's mass, every one
+    /// of these went non-finite within 18 steps, and steering at speed threw
+    /// the wheels off by step 3; before the wheels' density followed the
+    /// body's, a light car went non-finite under a brake at speed.
+    #[test]
+    fn the_car_stays_finite_and_within_its_limits_for_a_whole_episode() {
+        let lock = CarRacingAction::new(1.0, 1.0, 0.0);
+        // Each case drives its first action for half the episode, then its
+        // second.
+        let cases = [
+            ("no-op", CarRacingAction::new(0.0, 0.0, 0.0), None),
+            ("gas", CarRacingAction::new(0.0, 0.3, 0.0), None),
+            ("full gas", CarRacingAction::new(0.0, 1.0, 0.0), None),
+            ("full gas, full lock", lock.clone(), None),
+            ("brake", CarRacingAction::new(0.0, 0.0, 1.0), None),
+            (
+                "gas, brake, steer",
+                CarRacingAction::new(-0.5, 1.0, 0.5),
+                None,
+            ),
+            (
+                "full lock, then brake",
+                lock,
+                Some(CarRacingAction::new(1.0, 0.0, 1.0)),
+            ),
+        ];
+        let turn_limit = TOP_SPEED / MIN_TURN_RADIUS;
+        for density in [1e-6, CarRacingConfig::default().car_density, 1.0] {
+            for (case, first, then) in &cases {
+                let name = format!("{case} at density {density}");
+                let mut env = env_with(density);
+                env.reset().expect("reset");
+                for step in 1..=1000 {
+                    let action = match then {
+                        Some(then) if step > 500 => then.clone(),
+                        _ => first.clone(),
+                    };
+                    let snap = env.step(action).expect("step");
+                    assert!(env.motion_is_finite(), "{name}: non-finite at step {step}");
+                    let (speed, turn, mount) = motion(&env);
+                    assert!(
+                        speed <= TOP_SPEED * 1.01,
+                        "{name}: speed {speed} at step {step}"
+                    );
+                    assert!(
+                        turn <= turn_limit * 1.01,
+                        "{name}: turn rate {turn} at step {step}"
+                    );
+                    assert!(
+                        mount < 0.01,
+                        "{name}: a wheel {mount} off its mount at step {step}"
+                    );
+                    if snap.status.is_done() {
+                        assert_eq!(step, 1000, "{name}: truncated at max_steps, not before");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gas moves the car, settling near [`TOP_SPEED`] at full gas, and
+    /// steering turns it: the controls still do what they say.
+    #[test]
+    fn gas_reaches_top_speed_and_steering_turns() {
+        let mut straight = env();
+        straight.reset().expect("reset");
+        for _ in 0..1000 {
+            straight
+                .step(CarRacingAction::new(0.0, 1.0, 0.0))
+                .expect("step");
+        }
+        let (speed, ..) = motion(&straight);
+        assert!(
+            speed > TOP_SPEED * 0.95,
+            "full gas for 20 s reaches {speed}"
+        );
+
+        let mut turning = env();
+        turning.reset().expect("reset");
+        let heading = |env: &CarRacing| {
+            env.world
+                .bodies()
+                .get(env.state.car_handle)
+                .expect("the car")
+                .rotation()
+                .angle()
+        };
+        let start = heading(&turning);
+        for _ in 0..100 {
+            turning
+                .step(CarRacingAction::new(1.0, 1.0, 0.0))
+                .expect("step");
+        }
+        let (_, turn, _) = motion(&turning);
+        assert!(turn > 0.1, "full lock at speed turns the car: {turn} rad/s");
+        assert!(
+            (heading(&turning) - start).abs() > 1e-3,
+            "the heading changed"
+        );
+
+        let mut braking = env();
+        braking.reset().expect("reset");
+        for _ in 0..200 {
+            braking
+                .step(CarRacingAction::new(0.0, 1.0, 0.0))
+                .expect("step");
+        }
+        for _ in 0..50 {
+            braking
+                .step(CarRacingAction::new(0.0, 0.0, 1.0))
+                .expect("step");
+        }
+        let (speed, ..) = motion(&braking);
+        assert!(speed < 0.1, "a second of full brake stops the car: {speed}");
+    }
+
+    /// The finiteness check sees a non-finite body.
+    #[test]
+    fn a_non_finite_body_is_seen() {
+        let mut env = env();
+        env.reset().expect("reset");
+        assert!(env.motion_is_finite());
+        let wheel = env.state.wheel_handles[2];
+        env.world
+            .bodies_mut()
+            .get_mut(wheel)
+            .expect("a wheel")
+            .set_linvel(rapier2d::math::Vector::new(f32::NAN, 0.0), false);
+        assert!(!env.motion_is_finite());
     }
 }
