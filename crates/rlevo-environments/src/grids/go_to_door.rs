@@ -876,6 +876,21 @@ impl rlevo_core::render::payload::GridPayloadSource for GoToDoorEnv {
     }
 }
 
+/// Draws the grid and the agent as every grid environment does, with the
+/// agent labelled with its mission, which nothing else in the frame shows.
+impl rlevo_core::render::SceneSource for GoToDoorEnv {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        let agent = &self.state.agent;
+        crate::grids::core::render::grid_scene(&self.state.grid, agent).with_labeled_points(
+            "agent",
+            [(
+                crate::grids::core::render::cell_centre(self.state.grid.height(), agent.x, agent.y),
+                self.mission().describe(),
+            )],
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Exact comparison is intentional throughout this test module: the values
@@ -1716,5 +1731,39 @@ mod tests {
             shown.contains(&expected),
             "Display must report the sampled mission, got: {shown}"
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Primitive, SceneSource};
+
+    use super::{GoToDoorConfig, GoToDoorEnv};
+
+    /// The agent is labelled with the mission, which nothing else in the
+    /// frame shows, and is drawn where the plain grid drawing puts it.
+    #[test]
+    fn the_agent_carries_the_mission() {
+        let mut env =
+            GoToDoorEnv::with_config(GoToDoorConfig::new(6, 100, 3), false).expect("valid config");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        let plain = crate::grids::core::render::grid_scene(&env.state.grid, &env.state.agent);
+        let agent = |s: &rlevo_core::render::Scene| {
+            s.parts()
+                .find(|(n, _)| *n == "agent")
+                .map(|(_, p)| match p {
+                    Primitive::Points {
+                        positions, labels, ..
+                    } => (positions.clone(), labels.clone()),
+                    _ => panic!("agent is not points"),
+                })
+                .expect("the agent")
+        };
+        let (at, label) = agent(&scene);
+        assert_eq!(label, [env.mission().describe()]);
+        assert_eq!(at, agent(&plain).0);
+        assert_eq!(scene.parts().count(), plain.parts().count());
     }
 }

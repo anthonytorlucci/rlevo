@@ -663,6 +663,13 @@ impl rlevo_core::render::payload::GridPayloadSource for DoorKeyEnv {
     }
 }
 
+/// Draws the grid and the agent, as every grid environment does.
+impl rlevo_core::render::SceneSource for DoorKeyEnv {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        crate::grids::core::render::grid_scene(&self.state.grid, &self.state.agent)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Exact comparison is intentional throughout this test module: the values
@@ -1637,5 +1644,53 @@ mod tests {
             "a turn on the first step of a fresh episode cannot end it"
         );
         assert_eq!(env.steps(), 1, "the step counter must restart at the reset");
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::SceneSource;
+
+    use super::{DoorKeyConfig, DoorKeyEnv};
+    use crate::grids::core::entity::{DoorState, Entity};
+
+    fn parts(env: &DoorKeyEnv) -> Vec<String> {
+        env.scene().parts().map(|(n, _)| n.to_string()).collect()
+    }
+
+    /// The board is drawn with its locked door, and a door that opens moves
+    /// from `tiles/door/locked` to `tiles/door/open` within the episode.
+    #[test]
+    fn a_door_that_opens_changes_part() {
+        let mut env =
+            DoorKeyEnv::with_config(DoorKeyConfig::new(5, 100, 0), false).expect("valid config");
+        env.reset().expect("reset");
+        let drawn = parts(&env);
+        for part in [
+            "tiles/wall",
+            "tiles/goal",
+            "tiles/key",
+            "tiles/door/locked",
+            "agent",
+        ] {
+            assert!(drawn.iter().any(|p| p == part), "{part} in {drawn:?}");
+        }
+        assert!(!drawn.iter().any(|p| p == "tiles/door/open"));
+
+        let (w, h) = (env.state.grid.width(), env.state.grid.height());
+        let door = (0..i32::try_from(h).expect("small"))
+            .flat_map(|y| (0..i32::try_from(w).expect("small")).map(move |x| (x, y)))
+            .find(|&(x, y)| matches!(env.state.grid.get(x, y), Entity::Door(..)))
+            .expect("a door");
+        let Entity::Door(colour, _) = env.state.grid.get(door.0, door.1) else {
+            unreachable!()
+        };
+        env.state
+            .grid
+            .set(door.0, door.1, Entity::Door(colour, DoorState::Open));
+        let drawn = parts(&env);
+        assert!(drawn.iter().any(|p| p == "tiles/door/open"), "{drawn:?}");
+        assert!(!drawn.iter().any(|p| p == "tiles/door/locked"), "{drawn:?}");
     }
 }

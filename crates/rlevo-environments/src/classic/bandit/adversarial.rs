@@ -335,6 +335,16 @@ impl<const K: usize> Environment for AdversarialBandit<K> {
 // ASCII renderer
 // ---------------------------------------------------------------------------
 
+/// Draws what each arm pays on the coming step, from the adversary's fixed
+/// schedule, as a labelled bar per arm and the scalar part `arm_payoff`: the
+/// schedule has no means to draw.
+impl<const K: usize> rlevo_core::render::SceneSource for AdversarialBandit<K> {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        let payoffs: Vec<f32> = (0..K).map(|arm| self.reward_at(arm, self.steps)).collect();
+        super::k_armed::arm_scene("arm_payoff", &payoffs)
+    }
+}
+
 impl<const K: usize> crate::render::AsciiRenderable for AdversarialBandit<K> {
     fn render_ascii(&self) -> String {
         let rewards: Vec<f32> = (0..K).map(|a| self.reward_at(a, self.steps)).collect();
@@ -650,6 +660,49 @@ mod tests {
                 "line exceeds 80 cols: {line:?} ({} chars)",
                 line.chars().count()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Primitive, Scene, SceneSource};
+
+    use super::AdversarialBandit;
+    use crate::classic::bandit::KArmedBanditAction;
+
+    fn payoffs(scene: &Scene) -> Vec<f64> {
+        assert!(
+            scene.parts().all(|(n, _)| n != "arm_mean"),
+            "the schedule has no means"
+        );
+        match scene
+            .parts()
+            .find(|(n, _)| *n == "arm_payoff")
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::Scalar { values, .. }) => values.clone(),
+            other => panic!("arm_payoff: {other:?}"),
+        }
+    }
+
+    /// The payoff drawn for an arm is what the next step pays for it, every
+    /// step of the schedule.
+    #[test]
+    fn the_drawn_payoff_is_what_the_next_step_pays() {
+        let mut env: AdversarialBandit<4> = AdversarialBandit::with_seed(5);
+        env.reset().expect("reset");
+        for step in 0..30_usize {
+            let drawn = payoffs(&env.scene());
+            let arm = step % 4;
+            let snap = env
+                .step(KArmedBanditAction::new(arm).expect("arm"))
+                .expect("step");
+            assert_eq!(drawn[arm], f64::from(snap.reward.0), "step {step}");
+            if snap.status.is_done() {
+                break;
+            }
         }
     }
 }

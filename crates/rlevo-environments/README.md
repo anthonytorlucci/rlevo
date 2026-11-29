@@ -244,6 +244,10 @@ To replay one specific episode bit-for-bit, call the inherent `reset_with_seed(s
 
 `wrappers::TimeLimit<E>` wraps any `Environment` and injects a truncation signal after a configurable number of steps. The underlying environment's `Terminated` status is preserved separately from the wrapper's `Truncated` — algorithms that distinguish the two (PPO, SAC) can act on both signals correctly.
 
+### Drawing
+
+Every environment above that has a picture implements `rlevo_core::render::SceneSource`, so a suite given `Suite::with_scene(SceneSource::scene)` draws it in a sink such as `rlevo-rerun`'s: the grids, the toy-text games, classic control, the bandits, the Box2D environments and InvertedPendulum (a 2-D stick figure). `TimeLimit` forwards it. InvertedDoublePendulum, Swimmer and Reacher have no drawing yet, and `PixelGridEnv`'s observation can be drawn by any `Fn(&PixelGridEnv) -> Scene` given to `with_scene`.
+
 ### Episode Status
 
 `Snapshot::status` holds one of three variants:

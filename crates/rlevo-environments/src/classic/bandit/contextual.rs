@@ -490,6 +490,19 @@ impl<const C: usize, const K: usize> Environment for ContextualBandit<C, K> {
 // ASCII renderer
 // ---------------------------------------------------------------------------
 
+/// Draws the arm means of the context now shown, as the k-armed bandit draws
+/// its means, and the context's index as the scalar part `context`.
+impl<const C: usize, const K: usize> rlevo_core::render::SceneSource for ContextualBandit<C, K> {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        let context = self.state.context();
+        let means = self.arm_means.get(context).map_or(&[][..], |row| &row[..]);
+        super::k_armed::arm_scene("arm_mean", means).with_scalar(
+            "context",
+            f64::from(u32::try_from(context).unwrap_or(u32::MAX)),
+        )
+    }
+}
+
 impl<const C: usize, const K: usize> crate::render::AsciiRenderable for ContextualBandit<C, K> {
     fn render_ascii(&self) -> String {
         let ctx = self.state.context;
@@ -991,5 +1004,51 @@ mod tests {
                 line.chars().count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Primitive, Scene, SceneSource};
+
+    use super::ContextualBandit;
+    use crate::classic::bandit::KArmedBanditAction;
+
+    fn scalar(scene: &Scene, name: &str) -> Vec<f64> {
+        match scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p) {
+            Some(Primitive::Scalar { values, .. }) => values.clone(),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    /// The bars are the means of the context shown, and the context is its
+    /// own scalar part; when the context changes, so do the bars.
+    #[test]
+    fn the_bars_follow_the_context() {
+        let mut env: ContextualBandit<4, 3> = ContextualBandit::with_seed(11);
+        env.reset().expect("reset");
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..40 {
+            let scene = env.scene();
+            let context = env.state.context();
+            seen.insert(context);
+            let row: Vec<f64> = env.arm_means[context]
+                .iter()
+                .map(|&m| f64::from(m))
+                .collect();
+            assert_eq!(scalar(&scene, "arm_mean"), row);
+            assert_eq!(
+                scalar(&scene, "context"),
+                [f64::from(u8::try_from(context).expect("small"))]
+            );
+            let snap = env
+                .step(KArmedBanditAction::new(0).expect("arm"))
+                .expect("step");
+            if snap.status.is_done() {
+                break;
+            }
+        }
+        assert!(seen.len() > 1, "the context changed: {seen:?}");
     }
 }

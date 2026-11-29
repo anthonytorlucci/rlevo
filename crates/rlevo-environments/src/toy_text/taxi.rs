@@ -712,6 +712,53 @@ impl rlevo_core::render::payload::TabularPayloadSource for Taxi {
     }
 }
 
+/// Draws the 5 × 5 yard, `+y` up, one unit per cell, row 0 at the top:
+/// `tiles/floor`, the walls between cells as `walls` (one line strip each),
+/// the four named locations as points labelled `R`, `G`, `Y` and `B`, and
+/// `taxi`, `passenger` (at the taxi while it rides) and `destination`.
+impl rlevo_core::render::SceneSource for Taxi {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use crate::grids::core::render::{cell_centre, cell_tile};
+        use rlevo_core::render::{Point2, Rect, Scene};
+
+        const SIZE: u8 = 5;
+        let height = usize::from(SIZE);
+        let at = |(row, col): (u8, u8)| cell_centre(height, i32::from(col), i32::from(row));
+        let floor = (0..SIZE).flat_map(|row| {
+            (0..SIZE).map(move |col| cell_tile(height, i32::from(col), i32::from(row)))
+        });
+        // A wall between columns `lo` and `hi` of `row` is the vertical edge
+        // they share, the row's full height.
+        let walls = WALLS.iter().map(|&(row, _, hi)| {
+            let x = f32::from(hi);
+            let top = f32::from(SIZE - row);
+            [Point2::new(x, top), Point2::new(x, top - 1.0)]
+        });
+        let taxi = (self.state.taxi_row, self.state.taxi_col);
+        let passenger = LOCS
+            .get(usize::from(self.state.passenger_loc))
+            .copied()
+            .unwrap_or(taxi);
+        let destination = LOCS[usize::from(self.state.destination)];
+        Scene::new()
+            .with_boxes("tiles/floor", floor)
+            .with_line_strips("walls", walls)
+            .with_labeled_points(
+                "locations",
+                LOCS.iter()
+                    .zip(["R", "G", "Y", "B"])
+                    .map(|(&l, name)| (at(l), name)),
+            )
+            .with_points("taxi", [at(taxi)])
+            .with_points("passenger", [at(passenger)])
+            .with_points("destination", [at(destination)])
+            .with_bounds(Rect::new(
+                Point2::new(0.0, 0.0),
+                Point2::new(f32::from(SIZE), f32::from(SIZE)),
+            ))
+    }
+}
+
 #[cfg(test)]
 /// Unit tests for [`Taxi`], covering state encoding, wall collisions, pickup/dropoff rewards,
 /// stochastic modes, and RNG determinism.
@@ -1213,5 +1260,100 @@ mod tests {
                 line.chars().count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    // Wall ends and cell centres are small integers or halves: exact.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, Scene, SceneSource};
+
+    use super::{LOCS, Taxi, TaxiConfig, WALLS};
+
+    fn part<'a>(scene: &'a Scene, name: &str) -> &'a Primitive {
+        scene
+            .parts()
+            .find(|(n, _)| *n == name)
+            .map_or_else(|| panic!("no {name}"), |(_, p)| p)
+    }
+
+    fn point(scene: &Scene, name: &str) -> Point2 {
+        match part(scene, name) {
+            Primitive::Points { positions, .. } => positions[0],
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    /// Each wall is the vertical edge between the two cells it separates,
+    /// over that row's height; the named locations carry their letters.
+    #[test]
+    fn walls_are_drawn_where_they_block() {
+        let mut env = Taxi::with_config(TaxiConfig::default()).expect("valid config");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        let Primitive::LineStrips { strips, .. } = part(&scene, "walls") else {
+            panic!("walls are not line strips")
+        };
+        assert_eq!(strips.len(), WALLS.len());
+        for (&(row, lo, hi), strip) in WALLS.iter().zip(strips) {
+            assert_eq!(hi, lo + 1);
+            let top = 5.0 - f32::from(row);
+            assert_eq!(
+                strip,
+                &[
+                    Point2::new(f32::from(hi), top),
+                    Point2::new(f32::from(hi), top - 1.0)
+                ]
+            );
+        }
+        // One wall by hand: the one between columns 1 and 2 of the top row
+        // stands at x = 2 over that row, y from 5 down to 4.
+        assert_eq!(strips[0], [Point2::new(2.0, 5.0), Point2::new(2.0, 4.0)]);
+        // The walls drawn are exactly the moves the dynamics block: one
+        // strip, on the shared edge, per blocked east-west pair.
+        let mut blocked = Vec::new();
+        for row in 0..5_u8 {
+            for col in 0..4_u8 {
+                if super::has_wall(row, col, col + 1) {
+                    let top = 5.0 - f32::from(row);
+                    let x = f32::from(col + 1);
+                    blocked.push(vec![Point2::new(x, top), Point2::new(x, top - 1.0)]);
+                }
+            }
+        }
+        let mut drawn = strips.clone();
+        let key = |s: &Vec<Point2>| (s[0].x.to_bits(), s[0].y.to_bits());
+        drawn.sort_by_key(key);
+        blocked.sort_by_key(key);
+        assert_eq!(drawn, blocked);
+        let Primitive::Points {
+            positions, labels, ..
+        } = part(&scene, "locations")
+        else {
+            panic!("locations are not points")
+        };
+        assert_eq!(labels, &["R", "G", "Y", "B"]);
+        assert_eq!(positions[0], Point2::new(0.5, 4.5));
+        assert_eq!(positions[3], Point2::new(3.5, 0.5));
+    }
+
+    /// The passenger is drawn at its location while waiting, and at the taxi
+    /// while riding.
+    #[test]
+    fn a_riding_passenger_is_drawn_at_the_taxi() {
+        let mut env = Taxi::with_config(TaxiConfig::default()).expect("valid config");
+        env.reset().expect("reset");
+        env.state.passenger_loc = 1;
+        env.state.taxi_row = 2;
+        env.state.taxi_col = 2;
+        let (row, col) = LOCS[1];
+        let waiting = Point2::new(f32::from(col) + 0.5, 4.5 - f32::from(row));
+        assert_eq!(point(&env.scene(), "passenger"), waiting);
+        env.state.passenger_loc = 4;
+        assert_eq!(point(&env.scene(), "passenger"), Point2::new(2.5, 2.5));
+        assert_eq!(point(&env.scene(), "taxi"), Point2::new(2.5, 2.5));
     }
 }

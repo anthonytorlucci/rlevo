@@ -409,6 +409,53 @@ impl rlevo_core::render::Locomotion2DPayloadSource for InvertedPendulum {
     }
 }
 
+/// Draws the cart and pole side on, in the x–z plane with `+z` up: `cart`, a
+/// box of the cart's half-extents; `pole`, a line strip from its hinge on the
+/// cart's top face to its tip; `com`, the pole's centre of mass; and
+/// `ground`, the floor at `z = 0`. It is a side view of a 3-D model, so
+/// motion out of that plane is not shown. Each frame's bounds and floor are
+/// centred on the cart, which has no rail ends; a sink that keeps the first
+/// frame's bounds, as the rerun sink does, opens on where the cart starts.
+impl rlevo_core::render::SceneSource for InvertedPendulum {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use rlevo_core::render::{Point2, Rect, Scene};
+        const HALF_VIEW: f32 = 1.5;
+        let cart = Rapier3DBackend::get_pose(&self.world, self.state.cart).position;
+        let pole = Rapier3DBackend::get_pose(&self.world, self.state.pole).position;
+        let (cx, cz) = (cart[0], cart[2]);
+        let [hx, _, hz] = self.config.cart_half_extents;
+        // The joint is on the cart's top face and the pole is uniform, so the
+        // tip is the hinge reflected through the pole's centre.
+        let hinge = Point2::new(cx, cz + hz);
+        let tip = Point2::new(
+            2.0f32.mul_add(pole[0], -hinge.x),
+            2.0f32.mul_add(pole[2], -hinge.y),
+        );
+        let top = self.config.pole_length + 2.0 * hz + 0.3;
+        Scene::new()
+            .with_line_strips(
+                "ground",
+                [[
+                    Point2::new(cx - HALF_VIEW, 0.0),
+                    Point2::new(cx + HALF_VIEW, 0.0),
+                ]],
+            )
+            .with_boxes(
+                "cart",
+                [Rect::new(
+                    Point2::new(cx - hx, cz - hz),
+                    Point2::new(cx + hx, cz + hz),
+                )],
+            )
+            .with_line_strips("pole", [[hinge, tip]])
+            .with_points("com", [Point2::new(pole[0], pole[2])])
+            .with_bounds(Rect::new(
+                Point2::new(cx - HALF_VIEW, -0.3),
+                Point2::new(cx + HALF_VIEW, top),
+            ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Exact comparison is intentional throughout this test module: the values
@@ -874,6 +921,41 @@ mod tests {
         assert!(
             env.step(InvertedPendulumAction::new(0.0)).is_ok(),
             "reset_with_seed must re-open the environment for a new episode"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Primitive, SceneSource};
+
+    use super::{InvertedPendulum, InvertedPendulumConfig};
+
+    /// The pole is drawn from its hinge on the cart's top face, at its own
+    /// length, standing above the cart.
+    #[test]
+    fn the_pole_is_drawn_at_its_length_from_its_hinge() {
+        let config = InvertedPendulumConfig::default();
+        let mut env = InvertedPendulum::with_config(config.clone()).expect("valid config");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        let part = |name: &str| scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p);
+        let Some(Primitive::LineStrips { strips, .. }) = part("pole") else {
+            panic!("pole")
+        };
+        let [hinge, tip] = strips[0][..] else {
+            panic!("two points")
+        };
+        let length = (tip.x - hinge.x).hypot(tip.y - hinge.y);
+        assert!((length - config.pole_length).abs() < 1e-3, "{length}");
+        assert!(tip.y > hinge.y);
+        let Some(Primitive::Boxes { boxes, .. }) = part("cart") else {
+            panic!("cart")
+        };
+        assert!(
+            (boxes[0].max().y - hinge.y).abs() < 1e-5,
+            "hinge on the top face"
         );
     }
 }

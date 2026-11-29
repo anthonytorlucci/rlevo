@@ -818,6 +818,56 @@ impl rlevo_core::render::payload::TabularPayloadSource for FrozenLake {
     }
 }
 
+/// Draws the lake, `+y` up, one unit per cell, row 0 at the top: a tile per
+/// cell in a part per kind (`tiles/start`, `tiles/frozen`, `tiles/hole`,
+/// `tiles/goal`), and the agent as the point `agent`.
+impl rlevo_core::render::SceneSource for FrozenLake {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use crate::grids::core::render::{cell_centre, cell_tile};
+        use rlevo_core::render::{Point2, Rect, Scene};
+
+        let (nrow, ncol) = (self.map.nrow, self.map.ncol);
+        let index = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        let mut kinds: [(&str, Vec<Rect>); 4] = [
+            ("tiles/start", Vec::new()),
+            ("tiles/frozen", Vec::new()),
+            ("tiles/hole", Vec::new()),
+            ("tiles/goal", Vec::new()),
+        ];
+        for (i, tile) in self.map.tiles.iter().enumerate() {
+            let kind = match tile {
+                Tile::Start => 0,
+                Tile::Frozen => 1,
+                Tile::Hole => 2,
+                Tile::Goal => 3,
+            };
+            kinds[kind]
+                .1
+                .push(cell_tile(nrow, index(i % ncol), index(i / ncol)));
+        }
+        let mut scene = Scene::new();
+        for (part, tiles) in kinds {
+            if !tiles.is_empty() {
+                scene = scene.with_boxes(part, tiles);
+            }
+        }
+        let side = |n: usize| f32::from(u16::try_from(n).unwrap_or(u16::MAX));
+        scene
+            .with_points(
+                "agent",
+                [cell_centre(
+                    nrow,
+                    i32::from(self.state.col),
+                    i32::from(self.state.row),
+                )],
+            )
+            .with_bounds(Rect::new(
+                Point2::new(0.0, 0.0),
+                Point2::new(side(ncol), side(nrow)),
+            ))
+    }
+}
+
 #[cfg(test)]
 /// Unit tests for [`FrozenLake`], covering map validation, tile transitions,
 /// reward customisation, slippery distributions, random map generation, and determinism.
@@ -1423,5 +1473,60 @@ mod tests {
                 line.chars().count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    // Cell centres are integers plus 0.5: exact.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, Rect, SceneSource};
+
+    use super::{FrozenLake, FrozenLakeConfig, FrozenMapSpec, FrozenPreset};
+
+    fn centres(env: &FrozenLake, part: &str) -> Vec<Point2> {
+        match env
+            .scene()
+            .parts()
+            .find(|(n, _)| *n == part)
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::Boxes { boxes, .. }) => boxes
+                .iter()
+                .map(|b: &Rect| {
+                    Point2::new(
+                        f32::midpoint(b.min().x, b.max().x),
+                        f32::midpoint(b.min().y, b.max().y),
+                    )
+                })
+                .collect(),
+            Some(Primitive::Points { positions, .. }) => positions.clone(),
+            other => panic!("{part}: {other:?}"),
+        }
+    }
+
+    /// The 4 × 4 map `SFFF / FHFH / FFFH / HFFG` is drawn with its four holes
+    /// where the map has them, row 0 at the top, and the agent on the start.
+    #[test]
+    fn holes_are_drawn_where_the_map_has_them() {
+        let mut env = FrozenLake::with_config(FrozenLakeConfig {
+            map: FrozenMapSpec::Preset(FrozenPreset::Four4x4),
+            is_slippery: false,
+            seed: 0,
+            ..Default::default()
+        })
+        .expect("valid config");
+        env.reset().expect("reset");
+        let holes = centres(&env, "tiles/hole");
+        let expected = [(1, 1), (1, 3), (2, 3), (3, 0)].map(|(row, col): (u8, u8)| {
+            Point2::new(f32::from(col) + 0.5, 4.0 - f32::from(row) - 0.5)
+        });
+        assert_eq!(holes, expected);
+        assert_eq!(centres(&env, "tiles/start"), [Point2::new(0.5, 3.5)]);
+        assert_eq!(centres(&env, "tiles/goal"), [Point2::new(3.5, 0.5)]);
+        assert_eq!(centres(&env, "tiles/frozen").len(), 10);
+        assert_eq!(centres(&env, "agent"), [Point2::new(0.5, 3.5)]);
     }
 }

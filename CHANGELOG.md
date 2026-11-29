@@ -18,10 +18,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   bounds. It carries no colours or styles; the viewer adapter decides how
   each part looks. `SceneSource` is the opt-in trait an environment
   implements to supply one, through `&self`. It is not a supertrait of
-  `Environment`. CartPole, CarRacing (its observation, as an image) and
-  the k-armed bandit (a labelled bar per arm, and its means as named
-  scalars) implement it, and `TimeLimit` forwards it. `Point2` moves to
-  `render::scene` and is re-exported where it was.
+  `Environment`. Every environment in `rlevo-environments` that drew
+  before implements it, 31 in all, and `TimeLimit` forwards it; only the
+  three locomotion environments with no drawing (InvertedDoublePendulum,
+  Swimmer, Reacher) and `PixelGridEnv` do not. `Point2` moves to
+  `render::scene` and is re-exported where it was. What each draws:
+  - **The 13 grids**, the Santa Fe ant among them: a tile per cell in a
+    part per kind and door state, coloured objects labelled with their
+    colour, the agent and its heading; GoToDoor's agent carries its
+    mission. An agent off the grid is drawn where it is.
+  - **FrozenLake, CliffWalking and Taxi** as boards, Taxi with its walls
+    and named locations; **Blackjack** as labelled cards, the dealer's
+    second card face down until the episode ends, and the hand as scalars.
+  - **CartPole, MountainCar and its continuous twin, Pendulum and
+    Acrobot** as mechanisms; the mountain cars draw their goal, and Acrobot
+    the height its tip must clear, with its joint values as scalars.
+    InvertedPendulum stays a 2-D stick figure.
+  - **LunarLander (both) and BipedalWalker** from their rapier bodies:
+    each body's outline, the fixed bodies as ground, the feet of legs in
+    contact, LunarLander's shaping target and BipedalWalker's lidar rays.
+    **CarRacing** hands over its observation as an image.
+  - **The four bandits** as a labelled bar per arm: the k-armed,
+    non-stationary and contextual bandits their current means as
+    `arm_mean` (the contextual one its context too), the adversarial one
+    the coming step's payoffs as `arm_payoff`.
 - **The harness hands sampled frames to reporters.** `Suite::with_scene`
   takes any `Fn(&E) -> Scene` (an environment's `SceneSource::scene`, or a
   function of its state), and `Suite::with_frames` a `FrameSampling`. By
