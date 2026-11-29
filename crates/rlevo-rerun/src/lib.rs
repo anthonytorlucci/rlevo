@@ -33,6 +33,10 @@
 //! - the trial's identity, task and build, as properties of the recording;
 //! - a status entry, when the trial ended in an error.
 //!
+//! Beside them, at the suite's end, each environment's cross-seed band (see
+//! [The cross-seed band](#the-cross-seed-band)) and the run's blueprint
+//! (see [The run's blueprint](#the-runs-blueprint)).
+//!
 //! Values sit at `/metrics/<metric>/<run label>/<environment>/<trial>`, the
 //! metric first, so one view rooted at a metric overlays every trial.
 //! Episode return and length have their phase, `train` or `eval`, after the
@@ -143,10 +147,68 @@
 //!   logged, so a metric that one environment never logged is an empty view
 //!   in that environment's tab.
 //!
+//! ## The cross-seed band
+//!
+//! The viewer does no arithmetic across series, so at the suite's end the
+//! sink computes, for each environment, the mean across its seeds of every
+//! series they logged and their spread about it, and writes them to a file
+//! of the environment's own:
+//!
+//! ```text
+//! <output dir>/<run ID>/<run label>.<environment index>-<environment>.band.rrd
+//! ```
+//!
+//! cleaned as a trial file's name is. It is under the run's recording ID,
+//! so the viewer merges it into the run, and the open command's `*.rrd`
+//! takes it in. Each series has three lines, all grey and the mean the
+//! wider:
+//!
+//! ```text
+//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/mean
+//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/lo
+//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/hi
+//! ```
+//!
+//! below the path every trial logs the metric under, so the band is drawn in
+//! the metric's view over the seeds, and kept apart from the trials, which
+//! are numbered. `lo` and `hi` are the mean less and plus one standard
+//! deviation, the population one (divided by the number of seeds).
+//!
+//! - **An episodic trial's series** are on `step`, and seeds end their
+//!   episodes at different steps, so each seed is read at a grid of up to
+//!   200 evenly spaced steps by linear interpolation between its rows on
+//!   either side: the line the viewer draws between them. The grid runs
+//!   from the latest of the seeds' first steps to the earliest of their
+//!   last, so every point has every seed. Training and evaluation are
+//!   series of their own, each with its grid. The band is on `step` alone.
+//! - **A generation trial's series** are on `generation`, which means the
+//!   same point in every seed's run, so they are averaged as they stand, at
+//!   the generations every seed has.
+//! - A series has a band when two or more trials logged a finite value of
+//!   it. Non-finite values are dropped, and of several values at one time
+//!   the last logged counts.
+//! - **Left out:** trials that errored, which would cut every span short
+//!   (the file's `band_left_out` property counts them, and `band_seeds`
+//!   the trials averaged), and the `env/` series of frames, which are a
+//!   sample, by default of one trial.
+//! - **A resumed run** has the values only of the trials it ran. An
+//!   environment some of whose trials an earlier process ran gets no band,
+//!   with a warning, and a band file the earlier process wrote is left as
+//!   it was.
+//!
+//! ### Other statistics
+//!
+//! The band is the one statistic the sink computes. The files are ordinary
+//! rerun recordings, so any tool that reads them can compute others, such
+//! as an interquartile mean or a bootstrap interval: each seed's values are
+//! below `/metrics/<metric>[/<phase>]/<run label>/<environment>/<trial
+//! index>`, and the band's below `.../band/`, so a reader tells them apart
+//! by the numbered part.
+//!
 //! # What it touches
 //!
 //! The sink writes files, and only in the output directory it was given:
-//! the trial files and the blueprint. It reads an environment only through
+//! the trial files, the bands and the blueprint. It reads an environment only through
 //! the scene the harness hands it, drawn through `&E`. It opens no network connection and
 //! starts no server and no viewer. [`RerunSink::viewer_instructions`]
 //! returns the command that opens a run as text; running it is the

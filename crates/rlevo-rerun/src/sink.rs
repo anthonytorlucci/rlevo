@@ -207,11 +207,13 @@ impl RerunSink {
     /// reached an episode or a generation is written when the suite ends,
     /// and listed then.
     ///
-    /// Trial files only: the run's blueprint is not among them. It is
-    /// `<run directory>/<run label>.rbl`, the label cleaned as in a trial
-    /// file's name, and
-    /// [`viewer_instructions`](Self::viewer_instructions) names it when it
-    /// was written.
+    /// Trial files only: the run's bands and blueprint are not among them.
+    /// A band is `<run directory>/<run label>.<environment
+    /// index>-<environment>.band.rrd` and the blueprint
+    /// `<run directory>/<run label>.rbl`, with free text cleaned as in a
+    /// trial file's name.
+    /// [`viewer_instructions`](Self::viewer_instructions) names the
+    /// blueprint when it was written.
     #[must_use]
     pub fn files(&self) -> &[PathBuf] {
         &self.written
