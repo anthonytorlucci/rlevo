@@ -384,8 +384,10 @@ pub fn trial_files(run_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The parent of every entity under `/metrics/` in the run's trial files,
-/// as text: where a view must be rooted to show it.
+/// The parent of every entity under `/metrics/` in the run's files, as
+/// text: where a view must be rooted to show it. A band's lines
+/// (`<origin>/band/<line>`) are one level further down, so theirs is the
+/// grandparent.
 pub fn metric_parents(run_dir: &Path) -> Vec<(EntityPath, String)> {
     let files = trial_files(run_dir);
     assert!(
@@ -402,8 +404,14 @@ pub fn metric_parents(run_dir: &Path) -> Vec<(EntityPath, String)> {
                 .into_iter()
                 .filter(|e| e.to_string().starts_with("/metrics/"))
                 .map(|e| {
-                    let parent = e.parent().expect("a metric has a parent").to_string();
-                    (e, parent)
+                    let mut parent = e.parent().expect("a metric has a parent");
+                    if parent
+                        .last()
+                        .is_some_and(|part| part.unescaped_str() == "band")
+                    {
+                        parent = parent.parent().expect("a band has an origin");
+                    }
+                    (e, parent.to_string())
                 })
                 .collect::<Vec<_>>()
         })

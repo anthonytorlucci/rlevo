@@ -160,11 +160,14 @@ fn every_recorded_metric_has_one_view_and_no_view_is_empty() {
     assert_views_match_data(&layout, &run_dir);
     // Six metrics, two environments.
     assert_eq!(layout.views.len(), 12, "{layout:#?}");
-    // Three trials under each view.
+    // Three trials under each view, and the band's three lines.
     let parents = metric_parents(&run_dir);
     for view in &layout.views {
-        let below = parents.iter().filter(|(_, p)| *p == view.origin).count();
-        assert_eq!(below, 3, "{view:?}");
+        let (band, trials): (Vec<_>, Vec<_>) = parents
+            .iter()
+            .filter(|(_, p)| *p == view.origin)
+            .partition(|(e, _)| e.to_string().contains("/band/"));
+        assert_eq!((trials.len(), band.len()), (3, 3), "{view:?}");
     }
 }
 

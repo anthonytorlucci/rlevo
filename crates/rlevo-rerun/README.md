@@ -62,6 +62,11 @@ which is what makes the layout apply every time:
 cat runs/<run ID>/*.rrd runs/<run ID>/ppo.rbl | rerun --bind 127.0.0.1 -
 ```
 
+With two or more seeds of an environment, the run also gets that
+environment's cross-seed band, `runs/<run ID>/ppo.<env index>-<env>.band.rrd`:
+the seeds' mean and one standard deviation either side, drawn in grey over
+the seeds in each metric's view. The open command's `*.rrd` takes it in.
+
 ## Versions
 
 rerun guarantees that a recording opens only across adjacent minor

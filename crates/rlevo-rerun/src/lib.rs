@@ -33,6 +33,10 @@
 //! - the trial's identity, task and build, as properties of the recording;
 //! - a status entry, when the trial ended in an error.
 //!
+//! Beside them, at the suite's end, each environment's cross-seed band (see
+//! [The cross-seed band](#the-cross-seed-band)) and the run's blueprint
+//! (see [The run's blueprint](#the-runs-blueprint)).
+//!
 //! Values sit at `/metrics/<metric>/<run label>/<environment>/<trial>`, the
 //! metric first, so one view rooted at a metric overlays every trial.
 //! Episode return and length have their phase, `train` or `eval`, after the
@@ -143,10 +147,84 @@
 //!   logged, so a metric that one environment never logged is an empty view
 //!   in that environment's tab.
 //!
+//! ## The cross-seed band
+//!
+//! The viewer does no arithmetic across series, so at the suite's end the
+//! sink computes, for each environment, the mean across its seeds of every
+//! series they logged and their spread about it, and writes them to a file
+//! of the environment's own:
+//!
+//! ```text
+//! <output dir>/<run ID>/<run label>.<environment index>-<environment>.band.rrd
+//! ```
+//!
+//! cleaned as a trial file's name is. It is under the run's recording ID,
+//! so the viewer merges it into the run, and the open command's `*.rrd`
+//! takes it in. Each series has three lines, all grey and the mean the
+//! wider, which the legend names `mean of <n> seeds`:
+//!
+//! ```text
+//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/mean
+//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/lo
+//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/hi
+//! ```
+//!
+//! below the path every trial logs the metric under, so the band is drawn in
+//! the metric's view over the seeds, and kept apart from the trials, which
+//! are numbered. `lo` and `hi` are the mean less and plus one standard
+//! deviation, the population one (divided by the number of seeds).
+//!
+//! - **An episodic trial's series** are on `step`, and seeds end their
+//!   episodes at different steps, so each seed is read at a grid of up to
+//!   200 evenly spaced steps by linear interpolation between its rows on
+//!   either side: the line the viewer draws between them. The grid runs
+//!   from the latest of the seeds' first steps to the earliest of their
+//!   last, so every point has every seed of the series. Training and
+//!   evaluation are series of their own, each with its grid. The band is on
+//!   `step` alone.
+//!
+//!   A trial keeps at most 65,536 values of a series for this. Past that it
+//!   keeps every second, then every fourth, and so on, evenly, and always
+//!   its last, so a run's memory stays bounded; the band of so long a
+//!   series follows the thinned line, as close to the drawn one as the
+//!   kept values are spaced.
+//! - **A generation trial's series** are on `generation`, which means the
+//!   same point in every seed's run, so they are averaged as they stand, at
+//!   the generations every seed has. A generation trial's values on another
+//!   timeline, such as a learner's updates on `step`, have no band.
+//! - A series has a band when two or more trials logged a finite value of
+//!   it, and averages those trials: a trial that never logged the series,
+//!   or logged only non-finite values of it, is not one of its seeds, and
+//!   the legend's count says so. Non-finite values are dropped, and of
+//!   several values at one time the last logged counts.
+//! - **Left out:** trials that errored, which would cut every span short,
+//!   and the `env/` series of frames, which are a sample, by default of one
+//!   trial. The file's properties, under `/__properties/band/<run
+//!   label>/<environment>`, count both kinds of trial: `band_left_out` the
+//!   errored ones, and `band_seeds` the rest, the most any series averages.
+//! - **The band needs every trial's values.** An environment that has a
+//!   trial this process has no values of, one an earlier process ran before
+//!   a resume or one whose file could not be opened, gets no band, with a
+//!   warning, unless that trial errored and would be left out anyway.
+//! - **A band file that no longer matches is removed.** When this process
+//!   ran any trial of an environment, a band an earlier process wrote for
+//!   it averaged trials that have since changed: it is replaced by the new
+//!   band, or removed when there is none. An environment this process ran
+//!   nothing of keeps its band.
+//!
+//! ### Other statistics
+//!
+//! The band is the one statistic the sink computes. The files are ordinary
+//! rerun recordings, so any tool that reads them can compute others, such
+//! as an interquartile mean or a bootstrap interval: each seed's values are
+//! below `/metrics/<metric>[/<phase>]/<run label>/<environment>/<trial
+//! index>`, and the band's below `.../band/`, so a reader tells them apart
+//! by the numbered part.
+//!
 //! # What it touches
 //!
 //! The sink writes files, and only in the output directory it was given:
-//! the trial files and the blueprint. It reads an environment only through
+//! the trial files, the bands and the blueprint. It reads an environment only through
 //! the scene the harness hands it, drawn through `&E`. It opens no network connection and
 //! starts no server and no viewer. [`RerunSink::viewer_instructions`]
 //! returns the command that opens a run as text; running it is the
@@ -176,6 +254,7 @@
 //! # Ok::<(), rlevo_rerun::RerunError>(())
 //! ```
 
+mod band;
 mod blueprint;
 mod frame;
 mod layer;

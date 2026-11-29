@@ -1,6 +1,6 @@
 //! [`RerunSink`], its configuration and its error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,6 +10,7 @@ use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, TrialReport};
 use rlevo_harness::reporter::{Boundary, Frame, Reporter};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
 
+use crate::band::{self, BandFile, EnvSeries};
 use crate::blueprint;
 use crate::registry::{self, RunState};
 use crate::trial::{
@@ -82,6 +83,24 @@ impl std::error::Error for RerunError {
     }
 }
 
+/// Removes a band file that no longer matches its environment's trials, if
+/// there is one, and says whether it did. A failure is warned of.
+fn remove_stale(path: &std::path::Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(
+                target: "rlevo_rerun",
+                path = %path.display(),
+                %error,
+                "could not remove a band file that no longer matches its trials"
+            );
+            false
+        }
+    }
+}
+
 /// `path` as one word of a POSIX shell command: as it is when every
 /// character is safe unquoted, and in single quotes otherwise, so a
 /// directory with a space in its name is still one argument.
@@ -110,6 +129,8 @@ struct Ended {
     stream: Arc<TrialStream>,
     /// The status entry of a trial that errored.
     status: Option<String>,
+    /// Whether the trial errored, which leaves it out of the band.
+    errored: bool,
     /// Facts about the trial known only at its end.
     facts: Vec<(&'static str, String)>,
 }
@@ -156,6 +177,9 @@ pub struct RerunSink {
     metric_names: BTreeSet<(String, Option<&'static str>)>,
     /// The trials of the run that drew frames, gathered as each is written.
     frame_views: Vec<FrameView>,
+    /// What each environment's trials kept for its band, by environment
+    /// index, gathered as each trial is written.
+    series: BTreeMap<usize, EnvSeries>,
     /// The run's blueprint, once it is written at the suite's end.
     blueprint: Option<PathBuf>,
     histograms_skipped: BTreeSet<String>,
@@ -189,6 +213,7 @@ impl RerunSink {
             env_ids: Vec::new(),
             metric_names: BTreeSet::new(),
             frame_views: Vec::new(),
+            series: BTreeMap::new(),
             blueprint: None,
             histograms_skipped: BTreeSet::new(),
             failures: 0,
@@ -200,11 +225,13 @@ impl RerunSink {
     /// reached an episode or a generation is written when the suite ends,
     /// and listed then.
     ///
-    /// Trial files only: the run's blueprint is not among them. It is
-    /// `<run directory>/<run label>.rbl`, the label cleaned as in a trial
-    /// file's name, and
-    /// [`viewer_instructions`](Self::viewer_instructions) names it when it
-    /// was written.
+    /// Trial files only: the run's bands and blueprint are not among them.
+    /// A band is `<run directory>/<run label>.<environment
+    /// index>-<environment>.band.rrd` and the blueprint
+    /// `<run directory>/<run label>.rbl`, with free text cleaned as in a
+    /// trial file's name.
+    /// [`viewer_instructions`](Self::viewer_instructions) names the
+    /// blueprint when it was written.
     #[must_use]
     pub fn files(&self) -> &[PathBuf] {
         &self.written
@@ -306,8 +333,116 @@ impl RerunSink {
         entry.flush(stream);
         self.metric_names.append(&mut entry.take_logged());
         self.frame_views.extend(entry.frame_view());
+        let id = entry.identity();
+        self.series.entry(id.env_idx).or_default().add(
+            id.trial_idx,
+            ended.errored,
+            entry.take_kept(),
+        );
         self.failures += entry.failures();
         self.written.push(entry.path().to_path_buf());
+    }
+
+    /// Writes each environment's band, `<run directory>/<label>.<env
+    /// index>-<env ID>.band.rrd`, with the label and ID cleaned as in a trial
+    /// file's name.
+    ///
+    /// The band averages the trials of the environment that did not error.
+    /// A series has a band when two or more of them logged it
+    /// ([`band::env_bands`]), and the file is not written when no series
+    /// has one. It is not written either, with a warning, when the report
+    /// holds a trial of the environment that did not error and whose values
+    /// this process does not have: a resumed run's checkpointed trial, or a
+    /// trial whose file could not be opened.
+    ///
+    /// Only environments this process ran a trial of are here, so a band
+    /// file of one from an earlier process averaged trials that have since
+    /// changed: it is replaced, or removed when no band is written.
+    fn write_bands(&mut self, report: &BenchmarkReport) {
+        let series = std::mem::take(&mut self.series);
+        let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
+            return;
+        };
+        let label = &self.config.run_label;
+        for (env_idx, env) in &series {
+            let env_name = env_name(&self.env_ids, *env_idx).unwrap_or_else(|| {
+                report
+                    .trials
+                    .iter()
+                    .find(|t| t.key.env_idx == *env_idx)
+                    .map_or_else(String::new, |t| t.env_id.clone())
+            });
+            let env_id = self
+                .env_ids
+                .get(*env_idx)
+                .cloned()
+                .unwrap_or_else(|| env_name.clone());
+            let path = run.dir.join(format!(
+                "{}.{env_idx}-{}.band.rrd",
+                file_safe(label),
+                file_safe(&env_id)
+            ));
+            // The environment's trials in the report: an errored one is left
+            // out whether or not this process ran it.
+            let trials = report.trials.iter().filter(|t| t.key.env_idx == *env_idx);
+            let mut left_out = env.errored.clone();
+            left_out.extend(
+                trials
+                    .clone()
+                    .filter(|t| t.errored)
+                    .map(|t| t.key.trial_idx),
+            );
+            let missing = trials
+                .filter(|t| !env.recorded.contains(&t.key.trial_idx) && !t.errored)
+                .count();
+            // This process ran a trial of the environment, so a band file
+            // already there is of trials that have since changed.
+            if missing > 0 {
+                let removed = remove_stale(&path);
+                tracing::warn!(
+                    target: "rlevo_rerun",
+                    env = %env_name,
+                    missing,
+                    removed,
+                    "the band needs every trial's values, and this process does not have some \
+                     of this environment's; its band is not written"
+                );
+                continue;
+            }
+            let included: Vec<usize> = env.recorded.difference(&left_out).copied().collect();
+            let bands = band::env_bands(env, &included, kind);
+            if bands.is_empty() {
+                remove_stale(&path);
+                continue;
+            }
+            let file = BandFile {
+                kind,
+                run_id: &run.id,
+                label,
+                env_name: &env_name,
+                env_id: &env_id,
+                seeds: included.len(),
+                left_out: left_out.len(),
+            };
+            match band::write(&path, &file, &bands) {
+                Ok(0) => {}
+                Ok(refused) => {
+                    self.failures += refused;
+                    tracing::warn!(
+                        target: "rlevo_rerun",
+                        path = %path.display(),
+                        refused,
+                        "some of the band's values could not be logged"
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    target: "rlevo_rerun",
+                    path = %path.display(),
+                    %error,
+                    "could not open the band's file; the band is not written"
+                ),
+            }
+        }
     }
 
     /// Writes the run's blueprint, `<run directory>/<label>.rbl`, with the
@@ -362,6 +497,7 @@ impl Reporter for RerunSink {
         self.written.clear();
         self.metric_names.clear();
         self.frame_views.clear();
+        self.series.clear();
         self.blueprint = None;
         self.histograms_skipped.clear();
         self.failures = 0;
@@ -547,6 +683,7 @@ impl Reporter for RerunSink {
         let ended = Ended {
             stream: entry,
             status,
+            errored: report.errored,
             facts,
         };
         match (ended.stream.opened(), self.seen_kind) {
@@ -564,7 +701,7 @@ impl Reporter for RerunSink {
         }
     }
 
-    fn on_suite_end(&mut self, _report: &BenchmarkReport) {
+    fn on_suite_end(&mut self, report: &BenchmarkReport) {
         // Every trial of a run is of one kind. If none reached an episode or
         // a generation, the run says nothing either, and its files are filed
         // as episodic: arbitrary, but together.
@@ -572,6 +709,7 @@ impl Reporter for RerunSink {
         for ended in std::mem::take(&mut self.kindless) {
             self.finish(&ended, kind);
         }
+        self.write_bands(report);
         self.write_blueprint();
         // A view rooted at a metric shows everything below it, so a metric
         // whose name is another's prefix would draw the other's trials too.

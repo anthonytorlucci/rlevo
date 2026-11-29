@@ -128,7 +128,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     environment's tab, in its scene's bounds.
   - **Every series is drawn min/max**, so a sparse spike is not averaged
     away over a long run.
-  - Not yet recorded: the cross-seed band.
+  - **The cross-seed band.** At the suite's end the sink writes, per
+    environment, `<output dir>/<run ID>/<run label>.<environment
+    index>-<environment>.band.rrd`: the mean across seeds of every series
+    two or more trials logged, and the mean less and plus one standard
+    deviation, as three grey lines at
+    `/metrics/<metric>/<run label>/<environment>/band/{mean,lo,hi}`, in the
+    view each metric already has. An episodic series is read at up to 200
+    steps over the span every seed covers, each seed by linear
+    interpolation between its rows; a generation series at the generations
+    every seed has. The deviation is the population one. Errored trials and
+    the `env/` frame series are left out, and the legend names how many
+    seeds each mean averages. A trial keeps at most 65,536 values of a
+    series for the band, thinned evenly past that, so memory stays
+    bounded. An environment with a trial the process has no values of (run
+    before a resume, or whose file could not be opened) gets no band, and
+    the sink says so; a band an earlier process wrote for an environment
+    this one ran trials of is replaced or removed.
 
 ### Breaking changes
 
