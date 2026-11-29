@@ -394,8 +394,8 @@ impl StrategyMetrics {
         // `$+\infty$` is `f32::MAX`, is finite, and *is* averaged in.
         //
         // The filter re-sanitizes (`sanitize_fitness` is idempotent and is two
-        // branches) rather than materialising the sanitized values, keeping this
-        // once-per-generation statistic allocation-free.
+        // branches) rather than reuse the sorted copy below, so the mean is
+        // summed in the order the members were given, as it always was.
         //
         // An all-broken population leaves the filter empty, and `sanitized_mean` documents that
         // case as `$-\infty$` — degenerate but well-defined, and exactly the value this function
@@ -558,8 +558,10 @@ fn quantile(sorted: &[f32], p: f64) -> f64 {
 /// that member lies inside the box: with every member above the third
 /// quartile beyond the upper fence, the largest member inside it is below the
 /// quartile. (The old report client's `box_stats_for` drew such a whisker
-/// inside the box.) There is always a member inside both fences, one lying
-/// between the two quartiles; the fallback to the quartile only guards that
+/// inside the box.) There is always a member inside both fences: the one at
+/// the first quartile's position rounded up lies at or above the first
+/// quartile and at or below the third, as linear interpolation never passes
+/// the members on either side. The fallback to the quartile only guards that
 /// argument against rounding.
 #[allow(
     clippy::cast_possible_truncation,
@@ -1664,6 +1666,19 @@ mod tests {
     // The population's spread: the five numbers of a box plot.
     // ------------------------------------------------------------------
 
+    /// Asserts each of `actual`'s five equals `expected`'s to within a
+    /// millionth of its size (an infinity exactly), saying `what` was checked.
+    fn assert_spread(actual: [f32; 5], expected: [f32; 5], what: &str) {
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            let close = if e.is_finite() {
+                (a - e).abs() <= 1e-6 * e.abs().max(1.0)
+            } else {
+                a.to_bits() == e.to_bits()
+            };
+            assert!(close, "{what}: value {i} is {a}, not {e}, in {actual:?}");
+        }
+    }
+
     fn spread(m: &StrategyMetrics) -> [f32; 5] {
         [
             m.fitness_whisker_lo(),
@@ -1677,7 +1692,7 @@ mod tests {
     #[test]
     fn the_spread_of_one_to_five_is_one_to_five() {
         let m = StrategyMetrics::from_host_fitness(1, &[3.0, 1.0, 5.0, 2.0, 4.0], 0.0);
-        assert_eq!(spread(&m), [1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_spread(spread(&m), [1.0, 2.0, 3.0, 4.0, 5.0], "the five numbers");
     }
 
     /// Positions `(n - 1) p` = 1.75, 3.5 and 5.25 interpolate to 2.75, 4.5
@@ -1687,7 +1702,7 @@ mod tests {
     fn an_outlier_is_beyond_the_whisker() {
         let values = [100.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
         let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
-        assert_eq!(spread(&m), [1.0, 2.75, 4.5, 6.25, 7.0]);
+        assert_spread(spread(&m), [1.0, 2.75, 4.5, 6.25, 7.0], "the five numbers");
         assert!(
             (m.best_fitness() - 100.0).abs() < f32::EPSILON,
             "best is the outlier"
@@ -1701,7 +1716,7 @@ mod tests {
         let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 10.0];
         let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
         // Quartiles 2.75 and 6.25, IQR 3.5: fences at -2.5 and 11.5.
-        assert_eq!(spread(&m), [1.0, 2.75, 4.5, 6.25, 10.0]);
+        assert_spread(spread(&m), [1.0, 2.75, 4.5, 6.25, 10.0], "the five numbers");
     }
 
     /// An outlier below the lower fence, too: the lower whisker is the
@@ -1711,7 +1726,7 @@ mod tests {
         let values = [-100.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
         let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
         // Positions 1.75, 3.5, 5.25: quartiles 1.75 and 5.25, fences -4.25 and 11.25.
-        assert_eq!(spread(&m), [1.0, 1.75, 3.5, 5.25, 7.0]);
+        assert_spread(spread(&m), [1.0, 1.75, 3.5, 5.25, 7.0], "the five numbers");
     }
 
     /// Every member above the third quartile is beyond the upper fence, so
@@ -1723,16 +1738,24 @@ mod tests {
     fn a_whisker_never_ends_inside_the_box() {
         let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 50.0, 60.0];
         let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
-        assert_eq!(spread(&m), [0.0, 1.75, 3.5, 16.25, 16.25]);
+        assert_spread(
+            spread(&m),
+            [0.0, 1.75, 3.5, 16.25, 16.25],
+            "the five numbers",
+        );
         let mirrored: Vec<f32> = values.iter().map(|v| -v).collect();
         let m = StrategyMetrics::from_host_fitness(1, &mirrored, 0.0);
-        assert_eq!(spread(&m), [-16.25, -16.25, -3.5, -1.75, 0.0]);
+        assert_spread(
+            spread(&m),
+            [-16.25, -16.25, -3.5, -1.75, 0.0],
+            "the five numbers",
+        );
     }
 
     #[test]
     fn one_member_is_all_five() {
         let m = StrategyMetrics::from_host_fitness(1, &[2.5], 0.0);
-        assert_eq!(spread(&m), [2.5; 5]);
+        assert_spread(spread(&m), [2.5; 5], "the five numbers");
     }
 
     /// Broken members are left out, as they are from the mean; a population
@@ -1740,9 +1763,9 @@ mod tests {
     #[test]
     fn broken_members_are_not_in_the_spread() {
         let m = StrategyMetrics::from_host_fitness(1, &[1.0, f32::NAN, 3.0], 0.0);
-        assert_eq!(spread(&m), [1.0, 1.5, 2.0, 2.5, 3.0]);
+        assert_spread(spread(&m), [1.0, 1.5, 2.0, 2.5, 3.0], "the five numbers");
         let m = StrategyMetrics::from_host_fitness(1, &[f32::NAN, f32::NEG_INFINITY], 0.0);
-        assert_eq!(spread(&m), [f32::NEG_INFINITY; 5]);
+        assert_spread(spread(&m), [f32::NEG_INFINITY; 5], "the five numbers");
         // `+inf` is sanitised to `f32::MAX`, which is finite and counts.
         let m = StrategyMetrics::from_host_fitness(1, &[1.0, f32::INFINITY], 0.0);
         assert!((m.fitness_whisker_hi() - f32::MAX).abs() < f32::EPSILON);
@@ -1755,14 +1778,18 @@ mod tests {
         let canonical =
             StrategyMetrics::from_host_fitness(1, &[-5.0, -4.0, -3.0, -2.0, -1.0], -1.0);
         let natural = canonical.in_sense(ObjectiveSense::Minimize);
-        assert_eq!(spread(&natural), [1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_spread(
+            spread(&natural),
+            [1.0, 2.0, 3.0, 4.0, 5.0],
+            "the five numbers",
+        );
         assert!(
             (natural.best_fitness() - 1.0).abs() < f32::EPSILON,
             "best is the smallest cost"
         );
         assert!((natural.worst_fitness() - 5.0).abs() < f32::EPSILON);
         let same = canonical.in_sense(ObjectiveSense::Maximize);
-        assert_eq!(spread(&same), spread(&canonical));
+        assert_spread(spread(&same), spread(&canonical), "Maximize maps nothing");
     }
 
     /// The same population every generation: `1..=7` and an outlier at 100,
@@ -1845,12 +1872,16 @@ mod tests {
             let metrics = evo_loop.latest_metrics().expect("two generations");
             let guard = observer.lock();
             let snapshot = guard.snapshots.last().expect("a snapshot");
-            assert_eq!(
+            // To within rounding: under `Minimize` the loop negates the
+            // canonical quartiles, and an interpolated quartile of the negated
+            // values can differ from the negated quartile by one ulp.
+            let what = format!("{sense:?}: the loop's five against the snapshot's");
+            assert_spread(
                 spread(metrics),
                 reference_spread(&snapshot.fitnesses),
-                "{sense:?}"
+                &what,
             );
-            assert_eq!(spread(metrics), [1.0, 2.75, 4.5, 6.25, 7.0], "{sense:?}");
+            assert_spread(spread(metrics), [1.0, 2.75, 4.5, 6.25, 7.0], &what);
             let (best, worst) = match sense {
                 ObjectiveSense::Minimize => (1.0, 100.0),
                 ObjectiveSense::Maximize => (100.0, 1.0),

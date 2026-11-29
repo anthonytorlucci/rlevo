@@ -163,25 +163,25 @@ fn layout(
                 origin: frame_origin(label, env, view.trial_idx),
                 kind: ViewKind::Frames(view.bounds),
             });
-            // A fan per family, each trial's in trial order.
-            let fan_views = fans
-                .iter()
-                .filter(|fan| fan.env_name == *env)
-                .map(|fan| ViewSpec {
-                    title: format!("{}, trial {}", fan.family, fan.trial_idx),
-                    origin: fan::origin(&fan.family),
-                    kind: ViewKind::Fan(
-                        fan.members
-                            .iter()
-                            .map(|&place| {
-                                let metric = format!("{}/{}", fan.family, fan::MEMBERS[place]);
-                                metric_origin(label, env, &metric, None).join(&EntityPath::new(
-                                    vec![EntityPathPart::new(fan.trial_idx.to_string())],
-                                ))
-                            })
-                            .collect(),
-                    ),
-                });
+            // A fan per family, each trial's in trial order, whatever order
+            // the trials ended in.
+            let mut own: Vec<&FanView> = fans.iter().filter(|fan| fan.env_name == *env).collect();
+            own.sort_by(|a, b| (&a.family, a.trial_idx).cmp(&(&b.family, b.trial_idx)));
+            let fan_views = own.into_iter().map(|fan| ViewSpec {
+                title: format!("{}, trial {}", fan.family, fan.trial_idx),
+                origin: fan::origin(&fan.family),
+                kind: ViewKind::Fan(
+                    fan.members
+                        .iter()
+                        .map(|&place| {
+                            let metric = format!("{}/{}", fan.family, fan::MEMBERS[place]);
+                            metric_origin(label, env, &metric, None).join(&EntityPath::new(vec![
+                                EntityPathPart::new(fan.trial_idx.to_string()),
+                            ]))
+                        })
+                        .collect(),
+                ),
+            });
             let series = pairs.iter().map(|&(metric, phase)| ViewSpec {
                 title: title(metric, phase),
                 // From the one function the trials' paths come from, so
@@ -260,7 +260,20 @@ fn store(
         for view in &env.views {
             let path = format!(
                 "view/{}",
-                hyphenated(id(&["view", application, label, &env.name, &view.title]))
+                // A fan's view has an ID of its own kind: its title,
+                // `<family>, trial <n>`, can equal a frame view's,
+                // `<env>, trial <n>`.
+                hyphenated(id(&[
+                    if matches!(view.kind, ViewKind::Fan(_)) {
+                        "fan-view"
+                    } else {
+                        "view"
+                    },
+                    application,
+                    label,
+                    &env.name,
+                    &view.title,
+                ]))
             );
             let contents: Vec<QueryExpression> = match &view.kind {
                 ViewKind::Fan(entities) => entities

@@ -4,7 +4,8 @@
 //! A producer that names five metrics `<family>/whisker_lo`, `<family>/q25`,
 //! `<family>/median`, `<family>/q75` and `<family>/whisker_hi` (with no
 //! phase) gets one time-series view per trial with the five as one fan, in
-//! one colour, the median widest. A member gets no view of its own and no
+//! one colour, the median widest. A family under `env/`, the sink's own
+//! namespace for a frame's series, is never a fan. A member gets no view of its own and no
 //! cross-seed band: a fan is one trial's distribution, and seeds compare on
 //! their other series. `EvolutionaryLoop` reports a generation's fitness so,
 //! as `ea/fitness/...`; any other producer may too.
@@ -34,6 +35,12 @@ pub(crate) fn member<'a>(metric: &'a str, phase: Option<&str>) -> Option<(&'a st
     }
     let (family, last) = metric.rsplit_once('/')?;
     if family.split('/').all(str::is_empty) {
+        return None;
+    }
+    // `env/` is the sink's own namespace for a frame's series: a scene's
+    // scalar part or a reward component that happens to be called `median`
+    // is not a fan's member.
+    if family == crate::trial::SCENE_SCALAR || family.starts_with("env/") {
         return None;
     }
     MEMBERS
@@ -118,6 +125,12 @@ mod tests {
         assert_eq!(member("/q25", None), None, "an empty family");
         assert_eq!(member("ea/fitness/q90", None), None);
         assert_eq!(member("ea/best_fitness", None), None);
+        assert_eq!(member("env/median", None), None, "a scene's scalar part");
+        assert_eq!(
+            member("env/reward_component/q25", None),
+            None,
+            "a reward component"
+        );
     }
 
     #[test]

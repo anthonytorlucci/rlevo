@@ -320,3 +320,213 @@ fn a_real_generation_run_draws_its_fans() {
     let reported = trial.scalars[StrategyMetrics::FITNESS_MEDIAN];
     assert!((series[2][5].1 - reported).abs() < 1e-9);
 }
+
+/// A sink on `RUN_ID` with one environment of `trials` trials.
+fn sink_on(dir: &Path, env: &str, trials: usize) -> RerunSink {
+    let mut sink = RerunSink::new(RerunConfig::new(dir, "ppo")).expect("a sink");
+    sink.on_suite_start(&SuiteInfo::new(
+        "fan".to_string(),
+        vec![env.to_string()],
+        trials,
+        None,
+        RUN_ID.to_string(),
+    ));
+    sink
+}
+
+/// Runs trial `idx` of `env` on `sink`, logging `names` at two generations,
+/// and returns its report.
+fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String]) -> TrialReport {
+    let key = TrialKey {
+        env_idx: 0,
+        trial_idx: idx,
+    };
+    let info = TrialInfo::new(key, env.to_string(), idx as u64);
+    sink.on_trial_start(&info);
+    for generation in 1..=2 {
+        let metrics: Vec<Metric> = names.iter().map(|n| scalar(n, 1.0)).collect();
+        sink.on_metrics(&info, Boundary::Generation { generation }, &metrics);
+    }
+    let report = TrialReport::new(key, env.to_string(), idx as u64);
+    sink.on_trial_end(&info, &report);
+    report
+}
+
+/// The titles of the views in the first grid, in the grid's order.
+fn grid_titles(layout: &Layout) -> Vec<String> {
+    let grid = layout
+        .containers
+        .iter()
+        .find(|c| c.kind == "Grid")
+        .expect("a grid");
+    grid.contents
+        .iter()
+        .map(|entity| {
+            layout
+                .views
+                .iter()
+                .find(|v| v.entity == *entity)
+                .map_or_else(|| format!("? {entity}"), |v| v.title.clone())
+        })
+        .collect()
+}
+
+/// A run resumed after trial 0: the second process rewrites the blueprint,
+/// and trial 0's fan, written by the first, still has its view.
+#[test]
+fn a_resumed_run_keeps_the_earlier_trials_fans() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let names = fan_names("ea/fitness");
+    let mut first = sink_on(dir.path(), "sphere", 2);
+    let earlier = generation_trial(&mut first, "sphere", 0, &names);
+    // The first process stops here; nothing writes its suite's end.
+    drop(first);
+    let mut resumed = sink_on(dir.path(), "sphere", 2);
+    let later = generation_trial(&mut resumed, "sphere", 1, &names);
+    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    report.trials.extend([earlier, later]);
+    resumed.on_suite_end(&report);
+
+    let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
+    for idx in 0..2 {
+        assert_eq!(
+            layout.titled(&format!("ea/fitness, trial {idx}")).len(),
+            1,
+            "{layout:#?}"
+        );
+    }
+    assert_views_match_data(&layout, &dir.path().join(RUN_ID));
+}
+
+/// Fans are laid out by family, then trial, however the trials ended.
+#[test]
+fn fans_are_in_family_then_trial_order() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut names = fan_names("ea/fitness");
+    names.extend(fan_names("ea/novelty"));
+    let mut sink = sink_on(dir.path(), "env", 3);
+    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    for idx in [2, 0, 1] {
+        report
+            .trials
+            .push(generation_trial(&mut sink, "env", idx, &names));
+    }
+    sink.on_suite_end(&report);
+    let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
+    let fans: Vec<String> = grid_titles(&layout)
+        .into_iter()
+        .filter(|t| t.contains(", trial "))
+        .collect();
+    assert_eq!(
+        fans,
+        [
+            "ea/fitness, trial 0",
+            "ea/fitness, trial 1",
+            "ea/fitness, trial 2",
+            "ea/novelty, trial 0",
+            "ea/novelty, trial 1",
+            "ea/novelty, trial 2",
+        ]
+    );
+}
+
+/// A scene's scalar part named `median` is a frame series under `env/`, not
+/// a fan's member: it keeps its own view, and no fan is drawn.
+#[test]
+fn a_scene_scalar_called_median_is_not_a_fan() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut sink = sink_on(dir.path(), "env", 1);
+    let key = TrialKey {
+        env_idx: 0,
+        trial_idx: 0,
+    };
+    let info = TrialInfo::new(key, "env".to_string(), 0);
+    sink.on_trial_start(&info);
+    let scene = rlevo_core::render::Scene::new().with_scalar("median", 2.0);
+    let none = std::collections::BTreeMap::new();
+    for step in 0..3 {
+        let frame = rlevo_harness::reporter::Frame::new(
+            rlevo_harness::report::Phase::Evaluation,
+            0,
+            0,
+            step,
+            None,
+            &none,
+            Some(&scene),
+        );
+        sink.on_frame(&info, &frame);
+    }
+    let report = TrialReport::new(key, "env".to_string(), 0);
+    sink.on_trial_end(&info, &report);
+    let mut run = BenchmarkReport::new("fan".to_string(), 0);
+    run.trials.push(report);
+    sink.on_suite_end(&run);
+    let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
+    assert_eq!(layout.titled("env/median").len(), 1, "{layout:#?}");
+    assert!(layout.titled("env, trial 0").is_empty(), "{layout:#?}");
+}
+
+/// A fan whose family is its environment's name has the frame view's title,
+/// `<env>, trial <n>`, and still a view of its own.
+#[test]
+fn a_fan_named_as_its_environment_keeps_its_own_view() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut sink = sink_on(dir.path(), "cartpole", 1);
+    let key = TrialKey {
+        env_idx: 0,
+        trial_idx: 0,
+    };
+    let info = TrialInfo::new(key, "cartpole".to_string(), 0);
+    sink.on_trial_start(&info);
+    let scene = rlevo_core::render::Scene::new()
+        .with_points("cart", [rlevo_core::render::Point2::new(0.0, 0.0)]);
+    let none = std::collections::BTreeMap::new();
+    for step in 0..2_usize {
+        let frame = rlevo_harness::reporter::Frame::new(
+            rlevo_harness::report::Phase::Training,
+            0,
+            step,
+            step as u64,
+            None,
+            &none,
+            Some(&scene),
+        );
+        sink.on_frame(&info, &frame);
+        let metrics: Vec<Metric> = fan_names("cartpole")
+            .iter()
+            .map(|n| scalar(n, 1.0))
+            .collect();
+        sink.on_metrics(
+            &info,
+            Boundary::TrainingEpisode {
+                index: step,
+                step: step as u64,
+            },
+            &metrics,
+        );
+    }
+    let report = TrialReport::new(key, "cartpole".to_string(), 0);
+    sink.on_trial_end(&info, &report);
+    let mut run = BenchmarkReport::new("fan".to_string(), 0);
+    run.trials.push(report);
+    sink.on_suite_end(&run);
+    let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
+    let views = layout.titled("cartpole, trial 0");
+    assert_eq!(views.len(), 2, "{layout:#?}");
+    assert_ne!(views[0].entity, views[1].entity);
+    let mut classes: Vec<&str> = views.iter().map(|v| v.class.as_str()).collect();
+    classes.sort_unstable();
+    assert_eq!(classes, ["2D", "TimeSeries"]);
+}

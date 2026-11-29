@@ -245,6 +245,14 @@
 //! metrics so gets one too, an agent's return quantiles say, with no change
 //! here.
 //!
+//! A family under `env/` is never a fan: that is the sink's own namespace
+//! for a frame's series, so a scene's scalar part called `median` keeps its
+//! own view. A fan view names its members in rerun's query language, where
+//! `$origin` stands for the view's origin; a run label, environment or
+//! family containing that text gives an empty fan view, and the sink warns
+//! when it writes one. A run resumed after some of its trials gives each of
+//! the earlier trials the fans its other trials logged.
+//!
 //! # What it touches
 //!
 //! The sink writes files, and only in the output directory it was given:

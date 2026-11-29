@@ -180,6 +180,8 @@ pub struct RerunSink {
     frame_views: Vec<FrameView>,
     /// The fans the run's trials logged, gathered as each is written.
     fan_views: Vec<FanView>,
+    /// The trials this process wrote, as `(environment index, trial index)`.
+    recorded: BTreeSet<(usize, usize)>,
     /// What each environment's trials kept for its band, by environment
     /// index, gathered as each trial is written.
     series: BTreeMap<usize, EnvSeries>,
@@ -217,6 +219,7 @@ impl RerunSink {
             metric_names: BTreeSet::new(),
             frame_views: Vec::new(),
             fan_views: Vec::new(),
+            recorded: BTreeSet::new(),
             series: BTreeMap::new(),
             blueprint: None,
             histograms_skipped: BTreeSet::new(),
@@ -336,6 +339,7 @@ impl RerunSink {
         entry.send_properties(stream, &ended.facts);
         entry.flush(stream);
         let id = entry.identity();
+        self.recorded.insert((id.env_idx, id.trial_idx));
         let mut logged = entry.take_logged();
         self.fan_views
             .extend(fan::views(&id.env_name, id.trial_idx, &logged));
@@ -452,6 +456,48 @@ impl RerunSink {
         }
     }
 
+    /// The fans of this process's trials, and a fan for each family of them
+    /// for every trial of the report this process did not write: one an
+    /// earlier process ran before a resume. Their files are in the run
+    /// directory, and the blueprint is rewritten whole, so without this their
+    /// fans would be in no view. Such a trial is given the families, and the
+    /// members, this process's trials of its environment logged, or of any
+    /// environment when none of its trials ran here.
+    fn with_earlier_fans(&self, report: &BenchmarkReport) -> Vec<FanView> {
+        let mut fans = self.fan_views.clone();
+        for trial in &report.trials {
+            let key = (trial.key.env_idx, trial.key.trial_idx);
+            if self.recorded.contains(&key) {
+                continue;
+            }
+            let env = env_name(&self.env_ids, key.0).unwrap_or_else(|| trial.env_id.clone());
+            let here: Vec<&FanView> = self
+                .fan_views
+                .iter()
+                .filter(|f| f.env_name == env)
+                .collect();
+            let known: Vec<&FanView> = if here.is_empty() {
+                self.fan_views.iter().collect()
+            } else {
+                here
+            };
+            let mut families: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+            for fan in known {
+                families
+                    .entry(fan.family.as_str())
+                    .or_default()
+                    .extend(fan.members.iter().copied());
+            }
+            fans.extend(families.into_iter().map(|(family, members)| FanView {
+                env_name: env.clone(),
+                family: family.to_string(),
+                trial_idx: key.1,
+                members,
+            }));
+        }
+        fans
+    }
+
     /// Writes the run's blueprint, `<run directory>/<label>.rbl`, with the
     /// label cleaned as a trial file's is, and notes where.
     ///
@@ -462,7 +508,7 @@ impl RerunSink {
     /// that names no environment, or trials that logged no metric. A
     /// blueprint of empty grids would stand in for the viewer's own layout
     /// and show less than it.
-    fn write_blueprint(&mut self) {
+    fn write_blueprint(&mut self, report: &BenchmarkReport) {
         let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
             return;
         };
@@ -474,6 +520,19 @@ impl RerunSink {
             .collect();
         let label = &self.config.run_label;
         let path = run.dir.join(format!("{}.rbl", file_safe(label)));
+        let fans = self.with_earlier_fans(report);
+        if !fans.is_empty()
+            && (label.contains("$origin")
+                || fans
+                    .iter()
+                    .any(|f| f.family.contains("$origin") || f.env_name.contains("$origin")))
+        {
+            tracing::warn!(
+                target: "rlevo_rerun",
+                "a run label, environment or fan family contains `$origin`, which a view's \
+                 query reads as its origin; those fan views show nothing"
+            );
+        }
         match blueprint::write(
             &path,
             kind,
@@ -481,7 +540,7 @@ impl RerunSink {
             &env_names,
             &self.metric_names,
             &self.frame_views,
-            &self.fan_views,
+            &fans,
         ) {
             Ok(()) => self.blueprint = Some(path),
             Err(error) => tracing::warn!(
@@ -506,6 +565,7 @@ impl Reporter for RerunSink {
         self.metric_names.clear();
         self.frame_views.clear();
         self.fan_views.clear();
+        self.recorded.clear();
         self.series.clear();
         self.blueprint = None;
         self.histograms_skipped.clear();
@@ -719,7 +779,7 @@ impl Reporter for RerunSink {
             self.finish(&ended, kind);
         }
         self.write_bands(report);
-        self.write_blueprint();
+        self.write_blueprint(report);
         // A view rooted at a metric shows everything below it, so a metric
         // whose name is another's prefix would draw the other's trials too.
         // Names alone: one name under two phases is not its own prefix.
