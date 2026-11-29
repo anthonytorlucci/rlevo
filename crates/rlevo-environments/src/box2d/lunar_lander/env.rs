@@ -61,6 +61,8 @@ const VIEWPORT_H: f32 = 400.0;
 const LANDER_W: f32 = 14.0 / SCALE;
 /// Height of the lander hull.
 const LANDER_H: f32 = 17.0 / SCALE;
+/// A leg's half-length: its foot is this far below its centre.
+const LEG_HALF_H: f32 = 0.3;
 /// Initial spawn y-position (world units).
 const INITIAL_Y: f32 = VIEWPORT_H / SCALE / 2.0 + 1.0;
 /// Helipad centre x.
@@ -176,7 +178,7 @@ impl LunarLanderCore {
                 .world
                 .add_body(RigidBodyBuilder::dynamic().translation(Vector::new(leg_x, leg_y)));
             self.world.add_collider(
-                ColliderBuilder::cuboid(0.05, 0.3)
+                ColliderBuilder::cuboid(0.05, LEG_HALF_H)
                     .density(1.0)
                     .friction(0.5),
                 leg_rb,
@@ -768,6 +770,61 @@ impl LunarLanderCore {
             bodies,
             contacts,
         }
+    }
+}
+
+impl LunarLanderCore {
+    /// The lander's scene; see [`LunarLanderDiscrete`]'s `SceneSource`.
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use crate::box2d::physics::{body_point, cuboid_outlines, fixed_outlines};
+        use rlevo_core::render::{Point2, Rect, Scene};
+
+        let world = &self.world;
+        let s = &self.state;
+        // The ground is drawn where its collider is: the box the lander lands
+        // on, top face at y = 0.5.
+        let ground = fixed_outlines(world)
+            .into_iter()
+            .map(|outline| Rect::new(outline[0], outline[2]));
+        let legs = [s.leg1_handle, s.leg2_handle]
+            .into_iter()
+            .flat_map(|leg| cuboid_outlines(world, leg));
+        // A leg in contact touches down at its foot, its bottom end.
+        let contacts = [
+            (s.leg1_contact, s.leg1_handle),
+            (s.leg2_contact, s.leg2_handle),
+        ]
+        .into_iter()
+        .filter(|(touching, _)| *touching)
+        .filter_map(|(_, leg)| body_point(world, leg, (0.0, -LEG_HALF_H)));
+        let view = lander_viewport();
+        Scene::new()
+            .with_boxes("ground", ground)
+            .with_points("target", [Point2::new(HELIPAD_X, HELIPAD_Y)])
+            .with_line_strips("hull", cuboid_outlines(world, s.lander_handle))
+            .with_line_strips("legs", legs)
+            .with_points("contacts", contacts)
+            .with_bounds(Rect::new(
+                Point2::new(view.x_min, view.y_min),
+                Point2::new(view.x_max, view.y_max),
+            ))
+    }
+}
+
+/// Draws the lander, `+y` up, in the world's units: `ground`, the box its
+/// collider is (top face at `y = 0.5`); `target`, the point the shaping term
+/// measures the distance to; `hull` and `legs`, each body's outline in its
+/// own pose; and `contacts`, the foot of each leg touching the ground.
+impl rlevo_core::render::SceneSource for LunarLanderDiscrete {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        self.core.scene()
+    }
+}
+
+/// Draws the lander as [`LunarLanderDiscrete`] does.
+impl rlevo_core::render::SceneSource for LunarLanderContinuous {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        self.core.scene()
     }
 }
 
@@ -1386,5 +1443,128 @@ mod tests {
                 line.chars().count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    // The target and the ground's faces are literals read back: exact.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, Scene, SceneSource};
+
+    use rlevo_core::action::DiscreteAction;
+
+    use super::super::action_discrete::LunarLanderDiscreteAction;
+    use super::super::config::LunarLanderConfig;
+    use super::{HELIPAD_X, HELIPAD_Y, LunarLanderContinuous, LunarLanderDiscrete};
+
+    fn part<'a>(scene: &'a Scene, name: &str) -> &'a Primitive {
+        scene
+            .parts()
+            .find(|(n, _)| *n == name)
+            .map_or_else(|| panic!("no {name}"), |(_, p)| p)
+    }
+
+    fn points(scene: &Scene, name: &str) -> Vec<Point2> {
+        match part(scene, name) {
+            Primitive::Points { positions, .. } => positions.clone(),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    /// The ground is drawn where its collider is, its top face at 0.5 (the
+    /// payload's slab topped out at 0.1), and the target where the shaping
+    /// term measures from.
+    #[test]
+    fn the_ground_is_drawn_where_the_lander_lands() {
+        let mut env = LunarLanderDiscrete::with_config(LunarLanderConfig::default()).expect("ok");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        let Primitive::Boxes { boxes, .. } = part(&scene, "ground") else {
+            panic!("ground is not boxes")
+        };
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes[0].max().y - 0.5).abs() < 1e-5, "{:?}", boxes[0]);
+        assert!((boxes[0].min().y + 0.5).abs() < 1e-5, "{:?}", boxes[0]);
+        assert_eq!(
+            points(&scene, "target"),
+            [Point2::new(HELIPAD_X, HELIPAD_Y)]
+        );
+        let Primitive::LineStrips { strips, .. } = part(&scene, "legs") else {
+            panic!("legs are not line strips")
+        };
+        assert_eq!(strips.len(), 2);
+        assert!(strips.iter().all(|s| s.len() == 5 && s[0] == s[4]));
+    }
+
+    /// In the air no contact is drawn; once a leg touches down its foot is
+    /// drawn, on the ground's top face.
+    #[test]
+    fn a_leg_in_contact_draws_its_foot() {
+        let mut env = LunarLanderDiscrete::with_config(LunarLanderConfig::default()).expect("ok");
+        env.reset().expect("reset");
+        assert_eq!(points(&env.scene(), "contacts"), Vec::<Point2>::new());
+        for _ in 0..1000 {
+            let snap = env
+                .step(LunarLanderDiscreteAction::DoNothing)
+                .expect("step");
+            if env.core.state.leg1_contact || env.core.state.leg2_contact || snap.status.is_done() {
+                break;
+            }
+        }
+        let touching =
+            usize::from(env.core.state.leg1_contact) + usize::from(env.core.state.leg2_contact);
+        assert!(touching > 0, "a leg touched down");
+        let feet = points(&env.scene(), "contacts");
+        assert_eq!(feet.len(), touching);
+        // Contact allows some penetration: the foot is near the top face
+        // (0.5), far above the payload's slab (0.1).
+        for foot in feet {
+            assert!(
+                (0.3..0.6).contains(&foot.y),
+                "a foot on the ground: {foot:?}"
+            );
+        }
+    }
+
+    /// The continuous lander is drawn as the discrete one is: from the same
+    /// configuration, the two start in the same state and draw the same scene.
+    #[test]
+    fn the_continuous_lander_draws_as_the_discrete_one() {
+        let mut discrete =
+            LunarLanderDiscrete::with_config(LunarLanderConfig::default()).expect("ok");
+        let mut continuous =
+            LunarLanderContinuous::with_config(LunarLanderConfig::default()).expect("ok");
+        discrete.reset().expect("reset");
+        continuous.reset().expect("reset");
+        let scene = continuous.scene();
+        assert!(scene.parts().count() >= 5);
+        assert_eq!(scene, discrete.scene());
+    }
+
+    /// Drawing every step leaves the trajectory bit for bit the same.
+    #[test]
+    fn drawing_does_not_change_the_dynamics() {
+        let run = |draw: bool| {
+            let mut env =
+                LunarLanderDiscrete::with_config(LunarLanderConfig::default()).expect("ok");
+            env.reset().expect("reset");
+            let mut rewards = Vec::new();
+            for i in 0..200 {
+                if draw {
+                    let _ = env.scene();
+                }
+                let action = LunarLanderDiscreteAction::from_index(i % 4);
+                let snap = env.step(action).expect("step");
+                rewards.push(snap.reward.0.to_bits());
+                if snap.status.is_done() {
+                    break;
+                }
+            }
+            rewards
+        };
+        assert_eq!(run(false), run(true));
     }
 }

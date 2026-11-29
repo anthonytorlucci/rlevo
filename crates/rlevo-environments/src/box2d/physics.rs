@@ -336,3 +336,98 @@ mod tests {
         );
     }
 }
+
+/// The outline of every cuboid collider attached to `body`, in world
+/// coordinates, `+y` up: each a closed line strip of five points (the first
+/// repeated), in the collider's own pose, so a rotated body is drawn rotated.
+/// A body that is gone, and a collider that is not a cuboid, draw nothing.
+pub(crate) fn cuboid_outlines(
+    world: &RapierWorld,
+    body: RigidBodyHandle,
+) -> Vec<[rlevo_core::render::Point2; 5]> {
+    use rlevo_core::render::Point2;
+    let Some(rb) = world.bodies().get(body) else {
+        return Vec::new();
+    };
+    rb.colliders()
+        .iter()
+        .filter_map(|&handle| {
+            let collider = world.colliders().get(handle)?;
+            let half = collider.shape().as_cuboid()?.half_extents;
+            let (t, angle) = (collider.translation(), collider.rotation().angle());
+            let (sin, cos) = angle.sin_cos();
+            let corner =
+                |x: f32, y: f32| Point2::new(t.x + x * cos - y * sin, t.y + x * sin + y * cos);
+            let first = corner(-half.x, -half.y);
+            Some([
+                first,
+                corner(half.x, -half.y),
+                corner(half.x, half.y),
+                corner(-half.x, half.y),
+                first,
+            ])
+        })
+        .collect()
+}
+
+/// The outline of every cuboid collider on every fixed body: the ground and
+/// any terrain, in the order the bodies were added.
+pub(crate) fn fixed_outlines(world: &RapierWorld) -> Vec<[rlevo_core::render::Point2; 5]> {
+    world
+        .bodies()
+        .iter()
+        .filter(|(_, rb)| rb.is_fixed())
+        .flat_map(|(handle, _)| cuboid_outlines(world, handle))
+        .collect()
+}
+
+/// A point fixed to `body`, at `local` in the body's frame, in world
+/// coordinates; `None` if the body is gone.
+pub(crate) fn body_point(
+    world: &RapierWorld,
+    body: RigidBodyHandle,
+    local: (f32, f32),
+) -> Option<rlevo_core::render::Point2> {
+    let rb = world.bodies().get(body)?;
+    let (t, (sin, cos)) = (rb.translation(), rb.rotation().angle().sin_cos());
+    Some(rlevo_core::render::Point2::new(
+        t.x + local.0 * cos - local.1 * sin,
+        t.y + local.0 * sin + local.1 * cos,
+    ))
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use rapier2d::prelude::*;
+
+    use super::{RapierWorld, body_point, cuboid_outlines};
+
+    /// A body turned a quarter turn draws its 2 × 1 half-extent box standing
+    /// on end: its outline spans 2 in x and 4 in y, closed, and a point fixed
+    /// to it turns with it.
+    #[test]
+    fn a_turned_body_is_drawn_turned() {
+        let mut world = RapierWorld::new(Vector::new(0.0, 0.0), 1.0 / 50.0);
+        let body = world.add_body(
+            RigidBodyBuilder::fixed()
+                .translation(Vector::new(3.0, 5.0))
+                .rotation(std::f32::consts::FRAC_PI_2),
+        );
+        world.add_collider(ColliderBuilder::cuboid(2.0, 1.0), body);
+        let outlines = cuboid_outlines(&world, body);
+        assert_eq!(outlines.len(), 1);
+        let o = outlines[0];
+        assert_eq!(o[0], o[4]);
+        let span = |f: fn(&rlevo_core::render::Point2) -> f32| {
+            let v: Vec<f32> = o.iter().map(f).collect();
+            v.iter().copied().fold(f32::MIN, f32::max) - v.iter().copied().fold(f32::MAX, f32::min)
+        };
+        assert!((span(|p| p.x) - 2.0).abs() < 1e-5, "{o:?}");
+        assert!((span(|p| p.y) - 4.0).abs() < 1e-5, "{o:?}");
+        let tip = body_point(&world, body, (1.0, 0.0)).expect("the body");
+        assert!(
+            (tip.x - 3.0).abs() < 1e-5 && (tip.y - 6.0).abs() < 1e-5,
+            "{tip:?}"
+        );
+    }
+}

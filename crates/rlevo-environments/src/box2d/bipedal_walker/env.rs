@@ -425,8 +425,7 @@ impl BipedalWalker {
         if let Some(hull) = self.world.bodies().get(state.hull_handle) {
             let origin = hull.translation();
             for (i, reading) in readings.iter_mut().enumerate() {
-                let angle = std::f32::consts::PI * (i as f32 / 9.0 - 0.5); // −90° to +90°
-                let dir = Vector::new(angle.cos(), angle.sin());
+                let dir = lidar_direction(i);
                 if let Some(toi) = self.world.cast_ray(
                     Vector::new(origin.x, origin.y),
                     dir,
@@ -629,6 +628,76 @@ impl Environment for BipedalWalker {
 // ---------------------------------------------------------------------------
 // ASCII renderer
 // ---------------------------------------------------------------------------
+
+/// The unit direction of lidar ray `i` of 10, from straight down (`i = 0`)
+/// to straight up (`i = 9`) through straight ahead.
+fn lidar_direction(i: usize) -> Vector {
+    let step = f32::from(u8::try_from(i).unwrap_or(u8::MAX));
+    let angle = std::f32::consts::PI * (step / 9.0 - 0.5);
+    Vector::new(angle.cos(), angle.sin())
+}
+
+/// Draws the walker, `+y` up, in the world's units: `ground`, the outline of
+/// every fixed collider (the slab and each terrain segment);
+/// `hull` and `legs`, each body's outline in its own pose; `lidar`, each ray
+/// from the hull to what it hits, or to its full range; and `contacts`, the
+/// foot of each lower leg touching the ground. The view follows the hull.
+impl rlevo_core::render::SceneSource for BipedalWalker {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use crate::box2d::physics::{body_point, cuboid_outlines, fixed_outlines};
+        use rlevo_core::render::{Point2, Rect, Scene};
+
+        let world = &self.world;
+        let s = &self.state;
+        let ground = fixed_outlines(world);
+        let legs = [
+            s.leg1_upper_handle,
+            s.leg1_lower_handle,
+            s.leg2_upper_handle,
+            s.leg2_lower_handle,
+        ]
+        .into_iter()
+        .flat_map(|leg| cuboid_outlines(world, leg));
+        let lidar: Vec<[Point2; 2]> = world
+            .bodies()
+            .get(s.hull_handle)
+            .map(|hull| {
+                let origin = hull.translation();
+                let range = self.config.lidar_range;
+                self.cast_lidar(s)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, reading)| {
+                        let reach = lidar_direction(i) * (reading * range);
+                        [
+                            Point2::new(origin.x, origin.y),
+                            Point2::new(origin.x + reach.x, origin.y + reach.y),
+                        ]
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let foot = (0.0, -LOWER_H / SCALE);
+        let contacts = [
+            (s.leg1_contact, s.leg1_lower_handle),
+            (s.leg2_contact, s.leg2_lower_handle),
+        ]
+        .into_iter()
+        .filter(|(touching, _)| *touching)
+        .filter_map(|(_, leg)| body_point(world, leg, foot));
+        let view = self.viewport();
+        Scene::new()
+            .with_line_strips("ground", ground)
+            .with_line_strips("hull", cuboid_outlines(world, s.hull_handle))
+            .with_line_strips("legs", legs)
+            .with_line_strips("lidar", lidar)
+            .with_points("contacts", contacts)
+            .with_bounds(Rect::new(
+                Point2::new(view.x_min, view.y_min),
+                Point2::new(view.x_max, view.y_max),
+            ))
+    }
+}
 
 impl crate::render::AsciiRenderable for BipedalWalker {
     fn render_ascii(&self) -> String {
@@ -1213,5 +1282,120 @@ mod tests {
                 line.chars().count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, Scene, SceneSource};
+
+    use super::BipedalWalker;
+    use crate::box2d::bipedal_walker::action::BipedalWalkerAction;
+    use crate::box2d::bipedal_walker::config::{BipedalTerrain, BipedalWalkerConfig};
+
+    fn strips(scene: &Scene, name: &str) -> Vec<Vec<Point2>> {
+        match scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p) {
+            Some(Primitive::LineStrips { strips, .. }) => strips.clone(),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    fn walker(terrain: BipedalTerrain, seed: u64) -> BipedalWalker {
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig {
+            terrain,
+            seed,
+            ..BipedalWalkerConfig::default()
+        })
+        .expect("valid config");
+        env.reset().expect("reset");
+        env
+    }
+
+    /// The ground is the slab plus one segment per pair of terrain points,
+    /// and a reset with rough terrain draws a different ground.
+    #[test]
+    fn the_ground_is_every_fixed_collider_and_changes_with_the_terrain() {
+        let env = walker(BipedalTerrain::Rough, 1);
+        let ground = strips(&env.scene(), "ground");
+        assert!(ground.len() > 2, "slab and segments: {}", ground.len());
+        assert!(ground.iter().all(|s| s.len() == 5 && s[0] == s[4]));
+        let mut again = env;
+        again.reset().expect("reset");
+        assert_ne!(strips(&again.scene(), "ground"), ground);
+    }
+
+    /// The lidar is one ray per reading, from the hull's centre, as long as
+    /// its reading times the range, along the direction the observation casts
+    /// it: ray 0 straight down, ray 9 straight up.
+    #[test]
+    fn the_lidar_rays_are_as_long_as_their_readings() {
+        let env = walker(BipedalTerrain::Flat, 0);
+        let rays = strips(&env.scene(), "lidar");
+        assert_eq!(rays.len(), 10);
+        let hull = env.world.bodies().get(env.state.hull_handle).expect("hull");
+        let origin = Point2::new(hull.translation().x, hull.translation().y);
+        let readings = env.cast_lidar(&env.state);
+        for (ray, reading) in rays.iter().zip(readings) {
+            assert_eq!(ray[0], origin);
+            let length = (ray[1].x - ray[0].x).hypot(ray[1].y - ray[0].y);
+            assert!((length - reading * env.config.lidar_range).abs() < 1e-4);
+        }
+        let (down, up) = (super::lidar_direction(0), super::lidar_direction(9));
+        assert!(
+            down.x.abs() < 1e-6 && (down.y + 1.0).abs() < 1e-6,
+            "{down:?}"
+        );
+        assert!(up.x.abs() < 1e-6 && (up.y - 1.0).abs() < 1e-6, "{up:?}");
+    }
+
+    /// Drawing every step, lidar cast again included, leaves the trajectory
+    /// bit for bit the same.
+    #[test]
+    fn drawing_does_not_change_the_dynamics() {
+        let run = |draw: bool| {
+            let mut env = walker(BipedalTerrain::Rough, 3);
+            let mut rewards = Vec::new();
+            for i in 0..150_u16 {
+                if draw {
+                    let _ = env.scene();
+                }
+                let a = f32::from(i % 7) / 7.0 - 0.5;
+                let snap = env
+                    .step(BipedalWalkerAction([a, -a, 0.5 * a, 0.0]))
+                    .expect("step");
+                rewards.push(snap.reward.0.to_bits());
+                if snap.status.is_done() {
+                    break;
+                }
+            }
+            rewards
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    /// A lower leg in contact draws its foot; with neither in contact,
+    /// nothing is drawn.
+    #[test]
+    fn contacts_follow_the_flags() {
+        let mut env = walker(BipedalTerrain::Flat, 0);
+        for _ in 0..50 {
+            env.step(BipedalWalkerAction([0.0; 4])).expect("step");
+        }
+        let count = |env: &BipedalWalker| match env
+            .scene()
+            .parts()
+            .find(|(n, _)| *n == "contacts")
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::Points { positions, .. }) => positions.len(),
+            other => panic!("contacts: {other:?}"),
+        };
+        let flags = usize::from(env.state.leg1_contact) + usize::from(env.state.leg2_contact);
+        assert!(flags > 0, "standing, a leg touches");
+        assert_eq!(count(&env), flags);
+        env.state.leg1_contact = false;
+        env.state.leg2_contact = false;
+        assert_eq!(count(&env), 0);
     }
 }
