@@ -115,6 +115,20 @@ fn strategy_metrics(m: &StrategyMetrics) -> Vec<Metric> {
         scalar(StrategyMetrics::MEAN_FITNESS, f64::from(m.mean_fitness())),
         scalar(StrategyMetrics::WORST_FITNESS, f64::from(m.worst_fitness())),
         scalar(StrategyMetrics::BROKEN_COUNT, m.broken_count() as f64),
+        scalar(
+            StrategyMetrics::FITNESS_WHISKER_LO,
+            f64::from(m.fitness_whisker_lo()),
+        ),
+        scalar(StrategyMetrics::FITNESS_Q25, f64::from(m.fitness_q25())),
+        scalar(
+            StrategyMetrics::FITNESS_MEDIAN,
+            f64::from(m.fitness_median()),
+        ),
+        scalar(StrategyMetrics::FITNESS_Q75, f64::from(m.fitness_q75())),
+        scalar(
+            StrategyMetrics::FITNESS_WHISKER_HI,
+            f64::from(m.fitness_whisker_hi()),
+        ),
     ]
 }
 
@@ -445,6 +459,26 @@ mod tests {
         );
     }
 
+    /// Each spread value is emitted under its own name.
+    #[test]
+    fn the_spread_is_emitted_under_its_names() {
+        let m = super::StrategyMetrics::from_host_fitness(1, &[1.0, 2.0, 3.0, 4.0, 5.0], 5.0);
+        let read = super::strategy_metrics(&m);
+        for (name, value) in [
+            (super::StrategyMetrics::FITNESS_WHISKER_LO, 1.0),
+            (super::StrategyMetrics::FITNESS_Q25, 2.0),
+            (super::StrategyMetrics::FITNESS_MEDIAN, 3.0),
+            (super::StrategyMetrics::FITNESS_Q75, 4.0),
+            (super::StrategyMetrics::FITNESS_WHISKER_HI, 5.0),
+        ] {
+            let got = scalar_named(&read, name);
+            assert!(
+                got.is_some_and(|v| (v - value).abs() < 1e-9),
+                "{name}: {got:?}"
+            );
+        }
+    }
+
     /// The metric names are wire format, pinned here as strings: a report or
     /// recording an earlier binary wrote carries them, so changing one of the
     /// constants is a breaking change, not a rename. Each summary emits every
@@ -472,6 +506,11 @@ mod tests {
                 "ea/mean_fitness",
                 "ea/worst_fitness",
                 "ea/broken_count",
+                "ea/fitness/whisker_lo",
+                "ea/fitness/q25",
+                "ea/fitness/median",
+                "ea/fitness/q75",
+                "ea/fitness/whisker_hi",
             ]
         );
 

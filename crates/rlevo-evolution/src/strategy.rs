@@ -241,6 +241,24 @@ pub trait Strategy: Send + Sync {
 /// [`BEST_FITNESS_EVER`](Self::BEST_FITNESS_EVER), `"ea/best_fitness_ever"`.
 /// Read a trial's report through the constants. The strings are wire format: a
 /// report or recording an earlier binary wrote carries them.
+///
+/// # The population's spread
+///
+/// Five values summarise how the generation's fitness is spread: the lower
+/// whisker, the first quartile, the median, the third quartile and the upper
+/// whisker, a box plot's five numbers. They are taken over the finite members,
+/// as the mean is. The quartiles interpolate linearly between the sorted
+/// members at position `$(n - 1)p$` (numpy's default), and each whisker is the
+/// most extreme member within `$1.5 \times \text{IQR}$` of its quartile
+/// (Tukey's fences), or the quartile itself when every member beyond the
+/// quartile is outside the fence, as matplotlib draws it, so a whisker never
+/// ends inside the box. "Lower" and "upper" are numeric, in whichever space the
+/// metrics are in: canonical as a strategy reports them, the objective's sense
+/// once the loop has mapped them, so the lower whisker of a minimised cost is
+/// still its smaller end. [`best_fitness`](Self::best_fitness) and
+/// [`worst_fitness`](Self::worst_fitness) are the members the sense ranks first
+/// and last, outliers included. With every member broken, all five are
+/// `$-\infty$` in canonical space, as the mean is.
 #[derive(Debug, Clone)]
 pub struct StrategyMetrics {
     /// Number of generations completed, this one included: 1 after the
@@ -276,6 +294,9 @@ pub struct StrategyMetrics {
     /// a non-zero value flags a population carrying broken individuals without
     /// letting them blank the mean to `$-\infty$`.
     broken_count: usize,
+    /// The lower whisker, the quartiles, the median and the upper whisker of
+    /// the finite members, numerically ascending (see the type's docs).
+    spread: [f32; 5],
 }
 
 impl StrategyMetrics {
@@ -293,6 +314,16 @@ impl StrategyMetrics {
     pub const WORST_FITNESS: &str = "ea/worst_fitness";
     /// The name the loop reports [`broken_count`](Self::broken_count) under.
     pub const BROKEN_COUNT: &str = "ea/broken_count";
+    /// The name the loop reports [`fitness_whisker_lo`](Self::fitness_whisker_lo) under.
+    pub const FITNESS_WHISKER_LO: &str = "ea/fitness/whisker_lo";
+    /// The name the loop reports [`fitness_q25`](Self::fitness_q25) under.
+    pub const FITNESS_Q25: &str = "ea/fitness/q25";
+    /// The name the loop reports [`fitness_median`](Self::fitness_median) under.
+    pub const FITNESS_MEDIAN: &str = "ea/fitness/median";
+    /// The name the loop reports [`fitness_q75`](Self::fitness_q75) under.
+    pub const FITNESS_Q75: &str = "ea/fitness/q75";
+    /// The name the loop reports [`fitness_whisker_hi`](Self::fitness_whisker_hi) under.
+    pub const FITNESS_WHISKER_HI: &str = "ea/fitness/whisker_hi";
 
     /// Computes population statistics from a host-side fitness slice.
     ///
@@ -375,6 +406,16 @@ impl StrategyMetrics {
                 .copied()
                 .filter(|&f| crate::fitness::sanitize_fitness(f).is_finite()),
         );
+        // The spread is an order statistic over the same finite members the
+        // mean averages. Sorting a copy is the one allocation this function
+        // makes, once per generation: about 8 µs at 1,000 members (an
+        // unstable `f32` sort, the cheapest of three measured ways).
+        let mut finite: Vec<f32> = fitnesses
+            .iter()
+            .map(|&f| crate::fitness::sanitize_fitness(f))
+            .filter(|f| f.is_finite())
+            .collect();
+        finite.sort_unstable_by(f32::total_cmp);
         Self {
             generation,
             population_size,
@@ -383,7 +424,62 @@ impl StrategyMetrics {
             worst_fitness: worst,
             best_fitness_ever: best_fitness_ever.max(best),
             broken_count,
+            spread: five_numbers(&finite),
         }
+    }
+
+    /// These metrics in the objective's declared sense: the canonical
+    /// (maximise) values a strategy reports, mapped back. Under `Minimize`
+    /// each value is negated, which reverses their order, so the spread is
+    /// reversed too and its lower whisker stays the numerically lower end.
+    pub(crate) fn in_sense(&self, sense: ObjectiveSense) -> Self {
+        let mut spread = self.spread.map(|v| sense.from_canonical(v));
+        if sense == ObjectiveSense::Minimize {
+            spread.reverse();
+        }
+        Self {
+            generation: self.generation,
+            population_size: self.population_size,
+            best_fitness: sense.from_canonical(self.best_fitness),
+            mean_fitness: sense.from_canonical(self.mean_fitness),
+            worst_fitness: sense.from_canonical(self.worst_fitness),
+            best_fitness_ever: sense.from_canonical(self.best_fitness_ever),
+            // A count, not a value — sense-invariant, carried through verbatim.
+            broken_count: self.broken_count,
+            spread,
+        }
+    }
+
+    /// The lower whisker: the smallest finite member no further than
+    /// `$1.5 \times \text{IQR}$` below the first quartile (see the type's docs).
+    #[must_use]
+    pub fn fitness_whisker_lo(&self) -> f32 {
+        self.spread[0]
+    }
+
+    /// The first quartile of the finite members, linearly interpolated.
+    #[must_use]
+    pub fn fitness_q25(&self) -> f32 {
+        self.spread[1]
+    }
+
+    /// The median of the finite members, linearly interpolated.
+    #[must_use]
+    pub fn fitness_median(&self) -> f32 {
+        self.spread[2]
+    }
+
+    /// The third quartile of the finite members, linearly interpolated.
+    #[must_use]
+    pub fn fitness_q75(&self) -> f32 {
+        self.spread[3]
+    }
+
+    /// The upper whisker: the largest finite member no further than
+    /// `$1.5 \times \text{IQR}$` above the third quartile (see the type's docs).
+    #[must_use]
+    pub fn fitness_whisker_hi(&self) -> f32 {
+        self.spread[4]
     }
 
     /// Number of generations completed, this one included: 1 after the
@@ -435,6 +531,61 @@ impl StrategyMetrics {
     pub fn best_fitness_ever(&self) -> f32 {
         self.best_fitness_ever
     }
+}
+
+/// The quantile `p` of `sorted` (ascending, non-empty), interpolated linearly
+/// in `f64` between the members on either side of position `$(n - 1)p$`.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a population is far below 2^52 members, and the position lies in 0..n"
+)]
+fn quantile(sorted: &[f32], p: f64) -> f64 {
+    let position = p * (sorted.len() - 1) as f64;
+    let below = position.floor() as usize;
+    let above = position.ceil() as usize;
+    let fraction = position - below as f64;
+    let low = f64::from(sorted[below]);
+    low + fraction * (f64::from(sorted[above]) - low)
+}
+
+/// The lower whisker, the first quartile, the median, the third quartile and
+/// the upper whisker of `sorted` (ascending), narrowed to `f32`; all five
+/// `$-\infty$` when `sorted` is empty.
+///
+/// A whisker is the most extreme member within its fence, or its quartile when
+/// that member lies inside the box: with every member above the third
+/// quartile beyond the upper fence, the largest member inside it is below the
+/// quartile. (The old report client's `box_stats_for` drew such a whisker
+/// inside the box.) There is always a member inside both fences, one lying
+/// between the two quartiles; the fallback to the quartile only guards that
+/// argument against rounding.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "every value came from an f32, and the quantiles lie between two of them"
+)]
+fn five_numbers(sorted: &[f32]) -> [f32; 5] {
+    if sorted.is_empty() {
+        return [f32::NEG_INFINITY; 5];
+    }
+    let q25 = quantile(sorted, 0.25);
+    let median = quantile(sorted, 0.5);
+    let q75 = quantile(sorted, 0.75);
+    let reach = 1.5 * (q75 - q25);
+    let (low_fence, high_fence) = (q25 - reach, q75 + reach);
+    let whisker_lo = sorted
+        .iter()
+        .map(|&v| f64::from(v))
+        .find(|&v| v >= low_fence)
+        .map_or(q25, |v| v.min(q25));
+    let whisker_hi = sorted
+        .iter()
+        .rev()
+        .map(|&v| f64::from(v))
+        .find(|&v| v <= high_fence)
+        .map_or(q75, |v| v.max(q75));
+    [whisker_lo, q25, median, q75, whisker_hi].map(|v| v as f32)
 }
 
 /// Builds a per-generation [`PopulationSnapshot`] from a host-side fitness
@@ -886,16 +1037,7 @@ where
         // every surfaced value (tracing, `latest_metrics`, records) reads in
         // user space — a `Minimize` landscape's `best_fitness` is its natural
         // cost (Sphere → 0).
-        let metrics = StrategyMetrics {
-            generation: metrics_canon.generation,
-            population_size: metrics_canon.population_size,
-            best_fitness: sense.from_canonical(metrics_canon.best_fitness),
-            mean_fitness: sense.from_canonical(metrics_canon.mean_fitness),
-            worst_fitness: sense.from_canonical(metrics_canon.worst_fitness),
-            best_fitness_ever: sense.from_canonical(metrics_canon.best_fitness_ever),
-            // A count, not a value — sense-invariant, carried through verbatim.
-            broken_count: metrics_canon.broken_count,
-        };
+        let metrics = metrics_canon.in_sense(sense);
         // Structured per-generation event. Picked up by the
         // canonical-metric registry (`rlevo-metrics-registry`'s
         // `CANONICAL_METRICS`) so the recording layer stores the fitness
@@ -1516,6 +1658,247 @@ mod tests {
         evo_loop.reset();
         evo_loop.step();
         assert!(evo_loop.is_done());
+    }
+
+    // ------------------------------------------------------------------
+    // The population's spread: the five numbers of a box plot.
+    // ------------------------------------------------------------------
+
+    fn spread(m: &StrategyMetrics) -> [f32; 5] {
+        [
+            m.fitness_whisker_lo(),
+            m.fitness_q25(),
+            m.fitness_median(),
+            m.fitness_q75(),
+            m.fitness_whisker_hi(),
+        ]
+    }
+
+    #[test]
+    fn the_spread_of_one_to_five_is_one_to_five() {
+        let m = StrategyMetrics::from_host_fitness(1, &[3.0, 1.0, 5.0, 2.0, 4.0], 0.0);
+        assert_eq!(spread(&m), [1.0, 2.0, 3.0, 4.0, 5.0]);
+    }
+
+    /// Positions `(n - 1) p` = 1.75, 3.5 and 5.25 interpolate to 2.75, 4.5
+    /// and 6.25. The fences are 2.75 - 5.25 and 6.25 + 5.25, so 100 is an
+    /// outlier and the upper whisker is 7, the largest member inside.
+    #[test]
+    fn an_outlier_is_beyond_the_whisker() {
+        let values = [100.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
+        assert_eq!(spread(&m), [1.0, 2.75, 4.5, 6.25, 7.0]);
+        assert!(
+            (m.best_fitness() - 100.0).abs() < f32::EPSILON,
+            "best is the outlier"
+        );
+    }
+
+    /// 10 lies between one and one and a half IQRs above the third
+    /// quartile: inside Tukey's fence, so it is the whisker.
+    #[test]
+    fn a_member_within_one_and_a_half_iqr_is_the_whisker() {
+        let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 10.0];
+        let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
+        // Quartiles 2.75 and 6.25, IQR 3.5: fences at -2.5 and 11.5.
+        assert_eq!(spread(&m), [1.0, 2.75, 4.5, 6.25, 10.0]);
+    }
+
+    /// An outlier below the lower fence, too: the lower whisker is the
+    /// smallest member inside it.
+    #[test]
+    fn a_low_outlier_is_below_the_whisker() {
+        let values = [-100.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
+        // Positions 1.75, 3.5, 5.25: quartiles 1.75 and 5.25, fences -4.25 and 11.25.
+        assert_eq!(spread(&m), [1.0, 1.75, 3.5, 5.25, 7.0]);
+    }
+
+    /// Every member above the third quartile is beyond the upper fence, so
+    /// the largest member inside it, 5, is below the quartile: the whisker is
+    /// the quartile, 16.25, and does not end inside the box. Positions 1.75,
+    /// 3.5 and 5.25; the fences are -20 and 38. Found by the ordering
+    /// property.
+    #[test]
+    fn a_whisker_never_ends_inside_the_box() {
+        let values = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 50.0, 60.0];
+        let m = StrategyMetrics::from_host_fitness(1, &values, 0.0);
+        assert_eq!(spread(&m), [0.0, 1.75, 3.5, 16.25, 16.25]);
+        let mirrored: Vec<f32> = values.iter().map(|v| -v).collect();
+        let m = StrategyMetrics::from_host_fitness(1, &mirrored, 0.0);
+        assert_eq!(spread(&m), [-16.25, -16.25, -3.5, -1.75, 0.0]);
+    }
+
+    #[test]
+    fn one_member_is_all_five() {
+        let m = StrategyMetrics::from_host_fitness(1, &[2.5], 0.0);
+        assert_eq!(spread(&m), [2.5; 5]);
+    }
+
+    /// Broken members are left out, as they are from the mean; a population
+    /// of nothing else is `-inf` throughout, as its mean is.
+    #[test]
+    fn broken_members_are_not_in_the_spread() {
+        let m = StrategyMetrics::from_host_fitness(1, &[1.0, f32::NAN, 3.0], 0.0);
+        assert_eq!(spread(&m), [1.0, 1.5, 2.0, 2.5, 3.0]);
+        let m = StrategyMetrics::from_host_fitness(1, &[f32::NAN, f32::NEG_INFINITY], 0.0);
+        assert_eq!(spread(&m), [f32::NEG_INFINITY; 5]);
+        // `+inf` is sanitised to `f32::MAX`, which is finite and counts.
+        let m = StrategyMetrics::from_host_fitness(1, &[1.0, f32::INFINITY], 0.0);
+        assert!((m.fitness_whisker_hi() - f32::MAX).abs() < f32::EPSILON);
+    }
+
+    /// Mapped to `Minimize`, every value is negated and the five are
+    /// reversed, so the lower whisker is still the numerically lower end.
+    #[test]
+    fn a_minimised_spread_keeps_its_low_end_low() {
+        let canonical =
+            StrategyMetrics::from_host_fitness(1, &[-5.0, -4.0, -3.0, -2.0, -1.0], -1.0);
+        let natural = canonical.in_sense(ObjectiveSense::Minimize);
+        assert_eq!(spread(&natural), [1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!(
+            (natural.best_fitness() - 1.0).abs() < f32::EPSILON,
+            "best is the smallest cost"
+        );
+        assert!((natural.worst_fitness() - 5.0).abs() < f32::EPSILON);
+        let same = canonical.in_sense(ObjectiveSense::Maximize);
+        assert_eq!(spread(&same), spread(&canonical));
+    }
+
+    /// The same population every generation: `1..=7` and an outlier at 100,
+    /// in the objective's natural sense.
+    struct WithOutlier(ObjectiveSense);
+    impl BatchFitnessFn<Tensor<2>> for WithOutlier {
+        fn evaluate_batch(&mut self, population: &Tensor<2>, device: &Device) -> Tensor<1> {
+            let n = population.dims()[0];
+            assert_eq!(n, 8, "the test's population");
+            let values = vec![3.0_f32, 100.0, 1.0, 7.0, 2.0, 6.0, 4.0, 5.0];
+            Tensor::<1>::from_data(TensorData::new(values, [n]), device)
+        }
+
+        fn sense(&self) -> ObjectiveSense {
+            self.0
+        }
+    }
+
+    /// The five numbers of `values`, worked here apart from the crate's:
+    /// sorted, quartiles by linear interpolation, whiskers at Tukey's fences.
+    fn reference_spread(values: &[f32]) -> [f32; 5] {
+        let mut v: Vec<f64> = values.iter().map(|&x| f64::from(x)).collect();
+        v.sort_by(f64::total_cmp);
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let at = |p: f64| {
+            let h = p * (v.len() - 1) as f64;
+            let i = h as usize;
+            let j = (i + 1).min(v.len() - 1);
+            v[i] + (h - i as f64) * (v[j] - v[i])
+        };
+        let (a, m, b) = (at(0.25), at(0.5), at(0.75));
+        // matplotlib's rule: the most extreme member inside the fence, but
+        // never inside the box.
+        let lo = v
+            .iter()
+            .copied()
+            .filter(|&x| x >= a - 1.5 * (b - a))
+            .fold(a, f64::min);
+        let hi = v
+            .iter()
+            .copied()
+            .filter(|&x| x <= b + 1.5 * (b - a))
+            .fold(b, f64::max);
+        #[allow(clippy::cast_possible_truncation)]
+        [lo, a, m, b, hi].map(|x| x as f32)
+    }
+
+    /// Telemetry row 30, through a real loop in both senses: the five numbers
+    /// the loop reports equal those of the natural fitness vector the
+    /// observer was handed, an outlier beyond the upper fence included. And
+    /// row 31: best is the smallest member under `Minimize`, the largest
+    /// under `Maximize`, outlier or not.
+    #[test]
+    fn the_loop_reports_the_spread_of_what_it_evaluated() {
+        use std::sync::Arc;
+
+        use parking_lot::Mutex;
+        for sense in [ObjectiveSense::Minimize, ObjectiveSense::Maximize] {
+            let observer = Arc::new(Mutex::new(CountingObserver::default()));
+            let mut evo_loop = EvolutionaryLoop::new(
+                Constant,
+                Params {
+                    pop_size: 8,
+                    dim: 2,
+                },
+                WithOutlier(sense),
+                1,
+                Device::flex(),
+                2,
+            )
+            .expect("valid params")
+            .with_observer(observer.clone() as SharedPopulationObserver);
+            evo_loop.reset();
+            evo_loop.step();
+            evo_loop.step();
+            let metrics = evo_loop.latest_metrics().expect("two generations");
+            let guard = observer.lock();
+            let snapshot = guard.snapshots.last().expect("a snapshot");
+            assert_eq!(
+                spread(metrics),
+                reference_spread(&snapshot.fitnesses),
+                "{sense:?}"
+            );
+            assert_eq!(spread(metrics), [1.0, 2.75, 4.5, 6.25, 7.0], "{sense:?}");
+            let (best, worst) = match sense {
+                ObjectiveSense::Minimize => (1.0, 100.0),
+                ObjectiveSense::Maximize => (100.0, 1.0),
+            };
+            assert!(
+                (metrics.best_fitness() - best).abs() < f32::EPSILON,
+                "{sense:?}"
+            );
+            assert!(
+                (metrics.worst_fitness() - worst).abs() < f32::EPSILON,
+                "{sense:?}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+        /// For any population, in either sense, the five numbers ascend and lie
+        /// between the smallest and the largest finite member, and best sits
+        /// at the end the sense gives it.
+        #[test]
+        fn prop_the_spread_ascends_and_best_is_at_its_end(
+            members in prop_vec(-1.0e6_f32..1.0e6, 1..=64),
+            broken in 0usize..4,
+            minimise in any::<bool>(),
+        ) {
+            let mut values = members.clone();
+            values.extend(std::iter::repeat_n(f32::NAN, broken));
+            let sense = if minimise { ObjectiveSense::Minimize } else { ObjectiveSense::Maximize };
+            let canonical: Vec<f32> = values.iter().map(|&v| sense.to_canonical(v)).collect();
+            let m = StrategyMetrics::from_host_fitness(1, &canonical, f32::NEG_INFINITY).in_sense(sense);
+            let s = spread(&m);
+            prop_assert!(s.windows(2).all(|w| w[0] <= w[1]), "{s:?}");
+            let least = members.iter().copied().fold(f32::INFINITY, f32::min);
+            let most = members.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            prop_assert!(least <= s[0] && s[4] <= most, "{s:?} outside {least}..={most}");
+            // Best is the finite member the sense ranks first. Worst is the
+            // member it ranks last, and a broken member is ranked last (ADR
+            // 0034), so it is the finite end only when none is broken.
+            let (best_end, worst_end) = if minimise { (least, most) } else { (most, least) };
+            // Exact: a member, negated twice under `Minimize`.
+            prop_assert_eq!(m.best_fitness().to_bits(), best_end.to_bits());
+            if broken == 0 {
+                prop_assert_eq!(m.worst_fitness().to_bits(), worst_end.to_bits());
+            }
+            prop_assert_eq!(m.broken_count(), broken);
+        }
     }
 
     // ------------------------------------------------------------------
