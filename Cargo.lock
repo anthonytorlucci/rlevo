@@ -9248,6 +9248,7 @@ dependencies = [
  "rerun",
  "rlevo-core",
  "rlevo-environments",
+ "rlevo-evolution",
  "rlevo-harness",
  "rlevo-reinforcement-learning",
  "tempfile",

@@ -43,6 +43,9 @@ rand = { workspace = true }
 # so both physics families too.
 rlevo-environments = { path = "../rlevo-environments", version = "0.6.1", default-features = false, features = ["box2d", "locomotion"] }
 tempfile = "3"
+# A real generation run for the fan's test: a strategy, and a landscape as
+# its fitness.
+rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1" }
 
 [package.metadata.docs.rs]
 all-features = true

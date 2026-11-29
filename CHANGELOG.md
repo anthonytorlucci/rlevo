@@ -145,6 +145,26 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     before a resume, or whose file could not be opened) gets no band, and
     the sink says so; a band an earlier process wrote for an environment
     this one ran trials of is replaced or removed.
+  - **A fan.** Five metrics named `<family>/{whisker_lo, q25, median, q75,
+    whisker_hi}` are drawn as one fan per trial: a time-series view listing
+    them, in the trial's colour, the median widest. A member gets no view
+    of its own and no band. A generation run gets one from
+    `ea/fitness/...`, below.
+- **A generation run reports its population's spread.**
+  `StrategyMetrics` (`rlevo-evolution`) gains `fitness_whisker_lo`,
+  `fitness_q25`, `fitness_median`, `fitness_q75` and `fitness_whisker_hi`,
+  a box plot's five numbers over the generation's finite members, with
+  their names as constants, and `EvolutionaryLoop`'s generation trials
+  report them as `ea/fitness/whisker_lo`, `ea/fitness/q25`,
+  `ea/fitness/median`, `ea/fitness/q75` and `ea/fitness/whisker_hi`.
+  Quartiles interpolate linearly at `(n - 1) p`; a whisker is the most
+  extreme member within 1.5 IQR of its quartile, and never inside the
+  box. They are computed in `StrategyMetrics::from_host_fitness`, which
+  every strategy already calls, so no strategy changes; the sort costs
+  about 8 µs a generation at 1,000 members on an Apple M2 Pro. Under
+  `Minimize` they read in the objective's sense with the lower whisker
+  still the numerically lower end. A report's trial carries the last
+  generation's five.
 
 ### Breaking changes
 

@@ -14,6 +14,7 @@ use rlevo_harness::report::{EpisodeSummary, Phase};
 use rlevo_harness::reporter::Frame;
 
 use crate::band::Thinned;
+use crate::fan;
 use crate::frame::{self, Drawn};
 
 /// The metric a frame's reward is logged as.
@@ -517,7 +518,8 @@ impl TrialStream {
         self.log_series(stream, metric, phase, times, &[value], &[]);
     }
 
-    /// Keeps `value` for the band when `times` holds a band timeline, with
+    /// Keeps `value` for the band when `times` holds a band timeline and the
+    /// metric is not a fan's member ([`fan`]), with
     /// the timeline: an update in a generation trial is on `step`, which is
     /// not that trial's band timeline.
     fn keep(
@@ -527,6 +529,9 @@ impl TrialStream {
         times: &[(&'static str, i64)],
         value: f64,
     ) {
+        if fan::member(metric, phase).is_some() {
+            return;
+        }
         let Some(&(timeline, at)) = times
             .iter()
             .find(|(timeline, _)| BAND_TIMELINES.contains(timeline))
@@ -599,11 +604,17 @@ impl TrialStream {
         }
         let path = self.metric_path(metric, phase);
         if self.styled.lock().insert(path.clone()) {
-            let mut lines = rerun::SeriesLines::new()
-                .with_aggregation_policy(rerun::components::AggregationPolicy::MinMax);
-            if !names.is_empty() {
-                lines = lines.with_names(names.iter().cloned());
-            }
+            let lines = if let Some((_, place)) = fan::member(metric, phase) {
+                fan::style(place, self.identity.trial_idx)
+            } else {
+                let lines = rerun::SeriesLines::new()
+                    .with_aggregation_policy(rerun::components::AggregationPolicy::MinMax);
+                if names.is_empty() {
+                    lines
+                } else {
+                    lines.with_names(names.iter().cloned())
+                }
+            };
             self.check(stream.log_static(path.clone(), &lines));
         }
         self.log_at(
