@@ -1,0 +1,298 @@
+//! The cross-seed band: the mean of one series across a run's seeds, and
+//! their spread about it.
+//!
+//! A series here is one environment's one metric under one phase, and a
+//! seed's part of it is that trial's `(time, value)` rows. The arithmetic is
+//! kept apart from writing the band ([`crate::sink`] does that), so it is
+//! tested without a file.
+//!
+//! - **On a grid** ([`on_grid`]), for an episodic trial's series, which are
+//!   on `step`. Seeds end their episodes at different steps, so no two
+//!   seeds' rows need share a time. Each seed is read at a grid of steps by
+//!   linear interpolation between its rows on either side, which is what
+//!   the viewer draws between them, so the band's mean at a step is the
+//!   mean of the lines on the screen there. The grid covers only the span
+//!   every seed covers, so every point has every seed.
+//! - **Aligned** ([`aligned`]), for a generation trial's series, which are
+//!   on `generation`. Generation `g` is the same point in every seed's run,
+//!   so values are averaged as they stand, at the generations every seed
+//!   has.
+//!
+//! The spread is the population standard deviation (divided by `n`, as
+//! numpy's default is). A seed's rows are cleaned first: non-finite values
+//! are dropped, and of several rows at one time the last logged is kept.
+//! Sums run in the order the seeds are given, so a band is the same bit for
+//! bit however its trials were scheduled.
+
+/// The most steps a series' grid has. Fewer when its span is shorter.
+pub(crate) const GRID_POINTS: usize = 200;
+
+/// One point of a band: the mean across seeds at a time, and their
+/// population standard deviation about it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Point {
+    pub(crate) at: i64,
+    pub(crate) mean: f64,
+    pub(crate) sd: f64,
+}
+
+/// A seed's rows with non-finite values dropped, in time order, keeping the
+/// last row logged at each time.
+fn clean(rows: &[(i64, f64)]) -> Vec<(i64, f64)> {
+    let mut rows: Vec<(i64, f64)> = rows.iter().copied().filter(|r| r.1.is_finite()).collect();
+    // Stable, so rows at one time stay in the order they were logged.
+    rows.sort_by_key(|r| r.0);
+    let mut kept: Vec<(i64, f64)> = Vec::with_capacity(rows.len());
+    for row in rows {
+        match kept.last_mut() {
+            Some(last) if last.0 == row.0 => *last = row,
+            _ => kept.push(row),
+        }
+    }
+    kept
+}
+
+/// The seeds that have a finite value, cleaned, in the order given.
+fn cleaned(seeds: &[Vec<(i64, f64)>]) -> Vec<Vec<(i64, f64)>> {
+    seeds
+        .iter()
+        .map(|rows| clean(rows))
+        .filter(|rows| !rows.is_empty())
+        .collect()
+}
+
+/// The mean of `values` and their population standard deviation, summed in
+/// order.
+#[allow(clippy::cast_precision_loss, reason = "a seed count is far below 2^53")]
+fn spread(values: &[f64]) -> (f64, f64) {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    (mean, var.sqrt())
+}
+
+/// Up to `points` integer steps from `start` to `end`, both included,
+/// evenly spaced and each rounded to the nearest step, with duplicates
+/// removed.
+fn grid(start: i64, end: i64, points: usize) -> Vec<i64> {
+    if points == 0 || start > end {
+        return Vec::new();
+    }
+    if points == 1 || start == end {
+        return vec![start];
+    }
+    let span = i128::from(end) - i128::from(start);
+    let gaps = (points - 1) as i128;
+    let mut steps: Vec<i64> = Vec::with_capacity(points);
+    for k in 0..points as i128 {
+        // Rounded to the nearest; within `start..=end`, so it fits.
+        let offset = (k * span + gaps / 2) / gaps;
+        let step = i64::try_from(i128::from(start) + offset).unwrap_or(end);
+        if steps.last() != Some(&step) {
+            steps.push(step);
+        }
+    }
+    steps
+}
+
+/// A cleaned seed's value at `at`, which lies within its rows' span: its
+/// row there, or the line between its rows on either side.
+#[allow(clippy::cast_precision_loss, reason = "a step is far below 2^53")]
+fn read_at(rows: &[(i64, f64)], at: i64) -> f64 {
+    let after = rows.partition_point(|r| r.0 < at);
+    let (t1, v1) = rows[after];
+    if t1 == at {
+        return v1;
+    }
+    let (t0, v0) = rows[after - 1];
+    let fraction = (at - t0) as f64 / (t1 - t0) as f64;
+    v0 + (v1 - v0) * fraction
+}
+
+/// The band of an episodic series: each seed read at a grid of at most
+/// `points` steps over the span every seed covers, from the latest of their
+/// first steps to the earliest of their last. Empty for fewer than two
+/// seeds with a finite value, or when their spans do not overlap.
+pub(crate) fn on_grid(seeds: &[Vec<(i64, f64)>], points: usize) -> Vec<Point> {
+    let seeds = cleaned(seeds);
+    if seeds.len() < 2 {
+        return Vec::new();
+    }
+    let start = seeds.iter().map(|rows| rows[0].0).max().unwrap_or(0);
+    let end = seeds
+        .iter()
+        .map(|rows| rows[rows.len() - 1].0)
+        .min()
+        .unwrap_or(0);
+    let mut values = Vec::with_capacity(seeds.len());
+    grid(start, end, points)
+        .into_iter()
+        .map(|at| {
+            values.clear();
+            values.extend(seeds.iter().map(|rows| read_at(rows, at)));
+            let (mean, sd) = spread(&values);
+            Point { at, mean, sd }
+        })
+        .collect()
+}
+
+/// The band of a generation series: at each generation every seed has, the
+/// mean of their values there. Empty for fewer than two seeds with a finite
+/// value.
+pub(crate) fn aligned(seeds: &[Vec<(i64, f64)>]) -> Vec<Point> {
+    let seeds = cleaned(seeds);
+    if seeds.len() < 2 {
+        return Vec::new();
+    }
+    let mut values = Vec::with_capacity(seeds.len());
+    seeds[0]
+        .iter()
+        .filter_map(|&(at, _)| {
+            values.clear();
+            for rows in &seeds {
+                let i = rows.partition_point(|r| r.0 < at);
+                match rows.get(i) {
+                    Some(&(t, v)) if t == at => values.push(v),
+                    _ => return None,
+                }
+            }
+            let (mean, sd) = spread(&values);
+            Some(Point { at, mean, sd })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    /// Three seeds with no time in common. At step 5 seed a is halfway from
+    /// 0 to 10, seed b a quarter of the way from 4 to 8, seed c at its row:
+    /// 5, 5 and 2, so a mean of 4 and a population variance of 2.
+    #[test]
+    fn a_grid_step_between_rows_is_the_mean_of_the_lines() {
+        let seeds = vec![
+            vec![(0, 0.0), (10, 10.0)],
+            vec![(4, 4.0), (8, 8.0), (12, 0.0)],
+            vec![(2, 0.0), (5, 2.0), (9, 2.0)],
+        ];
+        // Span 4..=9; six points land on every step.
+        let band = on_grid(&seeds, 6);
+        assert_eq!(
+            band.iter().map(|p| p.at).collect::<Vec<_>>(),
+            [4, 5, 6, 7, 8, 9]
+        );
+        let at5 = band[1];
+        assert!(close(at5.mean, 4.0), "{at5:?}");
+        assert!(close(at5.sd, 2.0_f64.sqrt()), "{at5:?}");
+    }
+
+    /// From the latest first step to the earliest last.
+    #[test]
+    fn the_grid_spans_what_every_seed_covers() {
+        let seeds = vec![vec![(0, 1.0), (100, 1.0)], vec![(30, 3.0), (70, 3.0)]];
+        let band = on_grid(&seeds, GRID_POINTS);
+        assert_eq!(band.first().map(|p| p.at), Some(30));
+        assert_eq!(band.last().map(|p| p.at), Some(70));
+        assert!(band.iter().all(|p| close(p.mean, 2.0) && close(p.sd, 1.0)));
+    }
+
+    #[test]
+    fn seeds_that_do_not_overlap_have_no_band() {
+        let seeds = vec![vec![(0, 1.0), (10, 1.0)], vec![(11, 3.0), (20, 3.0)]];
+        assert_eq!(on_grid(&seeds, GRID_POINTS), Vec::<Point>::new());
+    }
+
+    #[test]
+    fn of_two_rows_at_one_step_the_last_is_kept() {
+        let seeds = vec![vec![(0, 1.0), (0, 5.0)], vec![(0, 3.0)]];
+        let band = on_grid(&seeds, GRID_POINTS);
+        assert_eq!(band.len(), 1, "a span of one step is one point");
+        assert!(close(band[0].mean, 4.0), "{band:?}");
+    }
+
+    /// A `NaN` row is dropped, and the line runs between its neighbours.
+    #[test]
+    fn a_non_finite_row_is_bridged() {
+        let seeds = vec![
+            vec![(0, 0.0), (5, f64::NAN), (10, 10.0)],
+            vec![(0, 0.0), (10, 10.0)],
+        ];
+        let band = on_grid(&seeds, 11);
+        let at5 = band.iter().find(|p| p.at == 5).expect("a point at 5");
+        assert!(close(at5.mean, 5.0) && close(at5.sd, 0.0), "{at5:?}");
+    }
+
+    #[test]
+    fn one_seed_has_no_band() {
+        assert_eq!(
+            on_grid(&[vec![(0, 1.0), (5, 2.0)]], GRID_POINTS),
+            Vec::<Point>::new()
+        );
+        assert_eq!(aligned(&[vec![(1, 1.0)]]), Vec::<Point>::new());
+        // A seed with no finite value is no seed.
+        let seeds = vec![vec![(0, 1.0)], vec![(0, f64::NAN)]];
+        assert_eq!(on_grid(&seeds, GRID_POINTS), Vec::<Point>::new());
+        assert_eq!(aligned(&seeds), Vec::<Point>::new());
+    }
+
+    /// At most the cap, both ends included, no step twice.
+    #[test]
+    fn the_grid_has_at_most_its_points_and_no_duplicates() {
+        let long = grid(0, 10_000, GRID_POINTS);
+        assert_eq!(long.len(), GRID_POINTS);
+        assert_eq!((long[0], long[GRID_POINTS - 1]), (0, 10_000));
+        let short = grid(3, 50, GRID_POINTS);
+        assert_eq!(short, (3..=50).collect::<Vec<_>>());
+        for g in [&long, &short] {
+            assert!(g.windows(2).all(|w| w[0] < w[1]), "{g:?}");
+        }
+        // Each step rounded to the nearest: 10/3 and 20/3 are 3 and 7.
+        assert_eq!(grid(0, 10, 4), [0, 3, 7, 10]);
+        assert_eq!(grid(7, 7, GRID_POINTS), [7]);
+        assert_eq!(grid(8, 7, GRID_POINTS), Vec::<i64>::new());
+        let wide = grid(i64::MIN, i64::MAX, 3);
+        assert_eq!((wide[0], wide[2]), (i64::MIN, i64::MAX));
+    }
+
+    #[test]
+    fn the_spread_is_the_population_standard_deviation() {
+        let (mean, sd) = spread(&[1.0, 2.0, 3.0]);
+        assert!(close(mean, 2.0));
+        assert!(close(sd, (2.0_f64 / 3.0).sqrt()));
+    }
+
+    #[test]
+    fn generations_align_and_one_a_seed_lacks_is_no_point() {
+        let seeds = vec![
+            vec![(1, 1.0), (2, 2.0), (3, 3.0)],
+            vec![(1, 3.0), (3, 5.0)],
+            vec![(1, 5.0), (2, 4.0), (3, 7.0)],
+        ];
+        let band = aligned(&seeds);
+        assert_eq!(band.iter().map(|p| p.at).collect::<Vec<_>>(), [1, 3]);
+        assert!(close(band[0].mean, 3.0));
+        assert!(close(band[1].mean, 5.0));
+        assert!(close(band[1].sd, (8.0_f64 / 3.0).sqrt()));
+    }
+
+    /// The same seeds in another order give the same band: no seed is
+    /// special, and the grid comes from all of them.
+    #[test]
+    fn the_order_of_the_seeds_moves_no_point() {
+        let a = vec![(0, 0.1), (7, 0.7), (13, 1.3)];
+        let b = vec![(2, 2.0), (9, -1.0), (15, 0.5)];
+        let c = vec![(1, 0.3), (6, 0.6), (14, 1.4)];
+        let one = on_grid(&[a.clone(), b.clone(), c.clone()], 5);
+        let two = on_grid(&[c, a, b], 5);
+        assert_eq!(one.len(), two.len());
+        for (x, y) in one.iter().zip(&two) {
+            assert_eq!(x.at, y.at);
+            assert!((x.mean - y.mean).abs() < 1e-12 && (x.sd - y.sd).abs() < 1e-12);
+        }
+    }
+}

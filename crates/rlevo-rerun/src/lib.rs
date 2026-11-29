@@ -176,6 +176,8 @@
 //! # Ok::<(), rlevo_rerun::RerunError>(())
 //! ```
 
+#[allow(dead_code, reason = "the sink logs the band from a later commit")]
+mod band;
 mod blueprint;
 mod frame;
 mod layer;
