@@ -39,7 +39,12 @@ struct Run {
 
 impl Run {
     fn start(dir: &Path, envs: &[&str], trials: usize) -> Self {
-        let mut sink = RerunSink::new(RerunConfig::new(dir, "ppo")).expect("a sink");
+        let sink = RerunSink::new(RerunConfig::new(dir, "ppo")).expect("a sink");
+        Self::on(sink, envs, trials)
+    }
+
+    /// A run on `sink`, whatever it recorded before.
+    fn on(mut sink: RerunSink, envs: &[&str], trials: usize) -> Self {
         sink.on_suite_start(&SuiteInfo::new(
             "band".to_string(),
             envs.iter().map(ToString::to_string).collect(),
@@ -84,13 +89,17 @@ impl Run {
     /// Puts a trial in the report that this process did not record, as a
     /// resumed run's checkpointed trial is.
     fn checkpointed(&mut self, env: (usize, &str), idx: usize) {
+        self.checkpointed_as(env, idx, false);
+    }
+
+    fn checkpointed_as(&mut self, env: (usize, &str), idx: usize, errored: bool) {
         let key = TrialKey {
             env_idx: env.0,
             trial_idx: idx,
         };
-        self.report
-            .trials
-            .push(TrialReport::new(key, env.1.to_string(), 1000 + idx as u64));
+        let mut report = TrialReport::new(key, env.1.to_string(), 1000 + idx as u64);
+        report.errored = errored;
+        self.report.trials.push(report);
     }
 
     fn end(mut self) -> RerunSink {
@@ -115,6 +124,15 @@ fn three_seeds(run: &mut Run, env: (usize, &str)) {
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-12
+}
+
+/// The name a band line is given in the legend.
+fn legend(rec: &common::Recorded, entity: &str) -> Vec<String> {
+    common::frame_strings(
+        rec,
+        &path(entity),
+        rerun::SeriesLines::descriptor_names().component,
+    )
 }
 
 /// Row 13. The seeds' common span is steps 4 to 9. At step 5 seed 0's line
@@ -158,6 +176,12 @@ fn an_episodic_band_is_the_mean_of_the_lines_at_a_grid_step() {
     assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("3"));
     assert_eq!(rec.text(&props, "band_left_out").as_deref(), Some("0"));
     assert_eq!(rec.text(&props, "env_id").as_deref(), Some("env"));
+    assert_eq!(
+        legend(&rec, "/metrics/loss/ppo/env/band/mean"),
+        ["mean of 3 seeds"]
+    );
+    assert_eq!(legend(&rec, "/metrics/loss/ppo/env/band/lo"), ["mean − sd"]);
+    assert_eq!(legend(&rec, "/metrics/loss/ppo/env/band/hi"), ["mean + sd"]);
     assert_eq!(rec.text(&props, "run_id").as_deref(), Some(RUN_ID));
 }
 
@@ -177,7 +201,9 @@ fn a_generation_band_is_the_mean_at_each_generation() {
 
     let rec = read(&band_file(dir.path(), 0, "sphere"));
     let entity = path("/metrics/loss/ppo/sphere/band/mean");
-    assert_eq!(rec.series(&entity, "generation"), [(1, 3.0), (3, 5.0)]);
+    let mean = rec.series(&entity, "generation");
+    assert_eq!(mean.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 3]);
+    assert!(close(mean[0].1, 3.0) && close(mean[1].1, 5.0), "{mean:?}");
     assert_eq!(rec.timelines(&entity), ["generation".to_string()].into());
     let hi = rec.series(&path("/metrics/loss/ppo/sphere/band/hi"), "generation");
     assert!(close(hi[1].1, 5.0 + (8.0_f64 / 3.0).sqrt()), "{hi:?}");
@@ -376,4 +402,234 @@ fn a_real_run_writes_a_band_within_its_seeds() {
     );
     let props = path("/__properties/band/alt/cartpole");
     assert_eq!(band.text(&props, "band_seeds").as_deref(), Some("3"));
+}
+
+/// The band is computed in trial order, whatever order the trials ended
+/// in: the same bit for bit.
+#[test]
+fn the_order_trials_end_in_moves_no_bit() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let rows = [
+        vec![(0, 0.1), (7, 0.7), (13, 1.3)],
+        vec![(2, 2.0), (9, -1.0), (15, 0.5)],
+        vec![(1, 0.3), (6, 0.6), (14, 1.4)],
+    ];
+    let mut bands = Vec::new();
+    for order in [[0, 1, 2], [2, 0, 1]] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let mut run = Run::start(dir.path(), &["env"], 3);
+        for idx in order {
+            run.trial((0, "env"), idx, &rows[idx], How::Episodes);
+        }
+        run.end();
+        let rec = read(&band_file(dir.path(), 0, "env"));
+        let mean = rec.series(&path("/metrics/loss/ppo/env/band/hi"), "step");
+        bands.push(
+            mean.into_iter()
+                .map(|(at, v)| (at, v.to_bits()))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(bands[0], bands[1]);
+}
+
+/// A resumed run that re-runs one trial of an environment whose band an
+/// earlier process wrote removes that band: it averaged trials that have
+/// since changed.
+#[test]
+fn a_stale_band_is_removed_when_it_cannot_be_rewritten() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut first = Run::start(dir.path(), &["env"], 3);
+    three_seeds(&mut first, (0, "env"));
+    first.end();
+    let file = band_file(dir.path(), 0, "env");
+    assert!(file.exists());
+
+    let mut resumed = Run::start(dir.path(), &["env"], 3);
+    resumed.checkpointed((0, "env"), 0);
+    resumed.checkpointed((0, "env"), 1);
+    resumed.trial((0, "env"), 2, &[(0, 9.0), (5, 9.0)], How::Episodes);
+    resumed.end();
+    assert!(!file.exists(), "the earlier band is gone");
+}
+
+/// An environment this process ran nothing of keeps its earlier band.
+#[test]
+fn an_environment_not_run_again_keeps_its_band() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut first = Run::start(dir.path(), &["kept", "rerun"], 3);
+    three_seeds(&mut first, (0, "kept"));
+    three_seeds(&mut first, (1, "rerun"));
+    first.end();
+
+    let mut resumed = Run::start(dir.path(), &["kept", "rerun"], 3);
+    for idx in 0..3 {
+        resumed.checkpointed((0, "kept"), idx);
+    }
+    resumed.checkpointed((1, "rerun"), 0);
+    resumed.checkpointed((1, "rerun"), 1);
+    resumed.trial((1, "rerun"), 2, &[(0, 9.0), (5, 9.0)], How::Episodes);
+    resumed.end();
+    assert!(band_file(dir.path(), 0, "kept").exists());
+    assert!(!band_file(dir.path(), 1, "rerun").exists());
+}
+
+/// A checkpointed trial that errored is left out, as a trial run here that
+/// errored is, and does not stop the band.
+#[test]
+fn a_checkpointed_errored_trial_is_left_out() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut run = Run::start(dir.path(), &["env"], 3);
+    run.checkpointed_as((0, "env"), 0, true);
+    run.trial((0, "env"), 1, &[(0, 1.0), (5, 1.0)], How::Episodes);
+    run.trial((0, "env"), 2, &[(0, 3.0), (5, 3.0)], How::Episodes);
+    run.end();
+    let rec = read(&band_file(dir.path(), 0, "env"));
+    let props = path("/__properties/band/ppo/env");
+    assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("2"));
+    assert_eq!(rec.text(&props, "band_left_out").as_deref(), Some("1"));
+}
+
+/// A trial that errored before its first episode ends with no kind of its
+/// own and is written at the suite's end: it is still left out, and
+/// counted.
+#[test]
+fn a_kindless_errored_trial_is_counted_as_left_out() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut run = Run::start(dir.path(), &["env"], 3);
+    run.trial((0, "env"), 0, &[], How::Errors);
+    run.trial((0, "env"), 1, &[(0, 1.0), (5, 1.0)], How::Episodes);
+    run.trial((0, "env"), 2, &[(0, 3.0), (5, 3.0)], How::Episodes);
+    run.end();
+    let rec = read(&band_file(dir.path(), 0, "env"));
+    let props = path("/__properties/band/ppo/env");
+    assert_eq!(rec.text(&props, "band_left_out").as_deref(), Some("1"));
+    assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("2"));
+}
+
+/// Through the sink, a seed whose values are all `NaN` is no seed of that
+/// series, and the band's legend says how many it averages.
+#[test]
+fn a_seed_with_no_finite_value_is_not_averaged() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut run = Run::start(dir.path(), &["env"], 3);
+    run.trial((0, "env"), 0, &[(0, 1.0), (5, 1.0)], How::Episodes);
+    run.trial((0, "env"), 1, &[(0, 3.0), (5, 3.0)], How::Episodes);
+    run.trial(
+        (0, "env"),
+        2,
+        &[(0, f64::NAN), (5, f64::NAN)],
+        How::Episodes,
+    );
+    run.end();
+    let rec = read(&band_file(dir.path(), 0, "env"));
+    let mean = rec.series(&path("/metrics/loss/ppo/env/band/mean"), "step");
+    assert!(mean.iter().all(|r| close(r.1, 2.0)), "{mean:?}");
+    assert_eq!(
+        legend(&rec, "/metrics/loss/ppo/env/band/mean"),
+        ["mean of 2 seeds"]
+    );
+}
+
+/// Two environments under one ID are `<index>-<ID>` in paths, each with a
+/// band of its own; an environment the suite's list does not cover is
+/// named by its trials' ID.
+#[test]
+fn environments_are_named_as_the_trials_name_them() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut run = Run::start(dir.path(), &["a", "a"], 2);
+    for env in [(0, "a"), (1, "a"), (2, "extra")] {
+        run.trial(env, 0, &[(0, 1.0), (5, 1.0)], How::Episodes);
+        run.trial(env, 1, &[(0, 3.0), (5, 3.0)], How::Episodes);
+    }
+    run.end();
+    for (idx, name, id) in [(0, "0-a", "a"), (1, "1-a", "a"), (2, "extra", "extra")] {
+        let rec = read(&band_file(dir.path(), idx, id));
+        let entity = format!("/metrics/loss/ppo/{name}/band/mean");
+        assert!(rec.entities().contains(&entity), "{:?}", rec.entities());
+    }
+}
+
+/// A trial whose file cannot be opened has no values here: its environment
+/// gets no band.
+#[test]
+fn a_trial_whose_file_cannot_open_stops_the_band() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut run = Run::start(dir.path(), &["env"], 3);
+    // A directory where trial 1's file would go.
+    std::fs::create_dir_all(trial_file(dir.path(), RUN_ID, "ppo", 0, "env", 1)).expect("a dir");
+    three_seeds(&mut run, (0, "env"));
+    run.end();
+    assert!(!band_file(dir.path(), 0, "env").exists());
+}
+
+/// A sink handed a new run before the last one ended starts its band from
+/// nothing: the abandoned run's values are not averaged in.
+#[test]
+fn a_new_run_forgets_an_abandoned_ones_values() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut abandoned = Run::start(dir.path(), &["env"], 3);
+    for idx in 0..3 {
+        abandoned.trial((0, "env"), idx, &[(0, 100.0), (20, 100.0)], How::Episodes);
+    }
+    let mut run = Run::on(abandoned.sink, &["env"], 3);
+    run.trial((0, "env"), 0, &[(0, 1.0), (20, 1.0)], How::Episodes);
+    run.trial((0, "env"), 1, &[(0, 3.0), (20, 3.0)], How::Episodes);
+    run.end();
+    let rec = read(&band_file(dir.path(), 0, "env"));
+    let mean = rec.series(&path("/metrics/loss/ppo/env/band/mean"), "step");
+    assert!(
+        !mean.is_empty() && mean.iter().all(|r| close(r.1, 2.0)),
+        "{mean:?}"
+    );
+    let props = path("/__properties/band/ppo/env");
+    assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("2"));
+}
+
+/// A resumed run that re-runs every trial of an environment and finds too
+/// few good ones for a band removes the earlier band too.
+#[test]
+fn a_stale_band_is_removed_when_no_band_is_left() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut first = Run::start(dir.path(), &["env"], 2);
+    first.trial((0, "env"), 0, &[(0, 1.0), (5, 1.0)], How::Episodes);
+    first.trial((0, "env"), 1, &[(0, 3.0), (5, 3.0)], How::Episodes);
+    first.end();
+    let file = band_file(dir.path(), 0, "env");
+    assert!(file.exists());
+
+    let mut again = Run::start(dir.path(), &["env"], 2);
+    again.trial((0, "env"), 0, &[(0, 1.0), (5, 1.0)], How::Episodes);
+    again.trial((0, "env"), 1, &[(0, 3.0)], How::Errors);
+    again.end();
+    assert!(!file.exists(), "a band of one seed is no band");
 }

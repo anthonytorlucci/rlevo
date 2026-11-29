@@ -13,6 +13,7 @@ use rlevo_core::render::{Primitive, Rect, Scene};
 use rlevo_harness::report::{EpisodeSummary, Phase};
 use rlevo_harness::reporter::Frame;
 
+use crate::band::Thinned;
 use crate::frame::{self, Drawn};
 
 /// The metric a frame's reward is logged as.
@@ -32,12 +33,16 @@ const BAND_TIMELINES: [&str; 2] = ["step", "generation"];
 /// logged.
 pub(crate) type Rows = Vec<(i64, f64)>;
 
-/// A trial's series kept for the band: each metric and phase, and its rows.
-pub(crate) type Kept = BTreeMap<(String, Option<&'static str>), Rows>;
+/// A kept series: its metric, its phase, and the band timeline its rows
+/// are on.
+pub(crate) type SeriesKey = (String, Option<&'static str>, &'static str);
 
-/// [`Kept`] as a trial holds it: by name and then phase, so a name already
-/// seen is found by `&str`.
-type KeptByName = BTreeMap<String, BTreeMap<Option<&'static str>, Rows>>;
+/// A trial's series kept for the band, each with its rows.
+pub(crate) type Kept = BTreeMap<SeriesKey, Rows>;
+
+/// [`Kept`] as a trial holds it: by name, then phase and timeline, so a
+/// name already seen is found by `&str`.
+type KeptByName = BTreeMap<String, BTreeMap<(Option<&'static str>, &'static str), Thinned>>;
 
 /// Which loop a trial drives. The application ID follows it, because the
 /// viewer keeps a layout per application ID and the two kinds want different
@@ -56,6 +61,15 @@ impl TrialKind {
         match self {
             Self::Episodic => "rlevo-episodic",
             Self::Generation => "rlevo-generation",
+        }
+    }
+
+    /// The timeline a band of this kind's series is on: `step` for an
+    /// episodic trial, `generation` for a generation trial.
+    pub(crate) fn band_timeline(self) -> &'static str {
+        match self {
+            Self::Episodic => "step",
+            Self::Generation => "generation",
         }
     }
 }
@@ -503,7 +517,9 @@ impl TrialStream {
         self.log_series(stream, metric, phase, times, &[value], &[]);
     }
 
-    /// Keeps `value` for the band when `times` holds a band timeline.
+    /// Keeps `value` for the band when `times` holds a band timeline, with
+    /// the timeline: an update in a generation trial is on `step`, which is
+    /// not that trial's band timeline.
     fn keep(
         &self,
         metric: &str,
@@ -511,7 +527,7 @@ impl TrialStream {
         times: &[(&'static str, i64)],
         value: f64,
     ) {
-        let Some(&(_, at)) = times
+        let Some(&(timeline, at)) = times
             .iter()
             .find(|(timeline, _)| BAND_TIMELINES.contains(timeline))
         else {
@@ -524,7 +540,10 @@ impl TrialStream {
         } else {
             kept.entry(metric.to_string()).or_default()
         };
-        phases.entry(phase).or_default().push((at, value));
+        phases
+            .entry((phase, timeline))
+            .or_insert_with(Thinned::new)
+            .push((at, value));
     }
 
     /// [`log_metric`](Self::log_metric) for a frame's rows, which are not
@@ -545,9 +564,9 @@ impl TrialStream {
         std::mem::take(&mut *self.kept.lock())
             .into_iter()
             .flat_map(|(name, phases)| {
-                phases
-                    .into_iter()
-                    .map(move |(phase, rows)| ((name.clone(), phase), rows))
+                phases.into_iter().map(move |((phase, timeline), rows)| {
+                    ((name.clone(), phase, timeline), rows.into_rows())
+                })
             })
             .collect()
     }
@@ -922,13 +941,15 @@ mod tests {
             (("loss", None), vec![(9, 0.25), (12, 0.5)]),
         ]
         .into_iter()
-        .map(|((name, phase), rows)| ((name.to_string(), phase), rows))
+        .map(|((name, phase), rows)| ((name.to_string(), phase, "step"), rows))
         .collect();
         assert_eq!(trial.take_kept(), expected);
         assert_eq!(trial.take_kept(), Kept::new(), "taken, not copied");
     }
 
-    /// A generation trial's values are kept on `generation`.
+    /// A generation trial's values are kept on `generation`, and an update
+    /// it logs is kept on `step`, the timeline it was logged on, so the band
+    /// does not read its steps as generations.
     #[test]
     fn a_generation_trial_keeps_its_generations() {
         if !rerun::decide_logging_enabled(true) {
@@ -939,11 +960,16 @@ mod tests {
         let stream = trial.stream(TrialKind::Generation).expect("an open stream");
         trial.log_metric(stream, "ea/best_fitness", None, &[("generation", 1)], 3.0);
         trial.log_metric(stream, "ea/best_fitness", None, &[("generation", 2)], 2.0);
+        trial.log_update(Some(2048), vec![("rl/loss", 0.5)]);
         trial.flush(stream);
         let kept = trial.take_kept();
         assert_eq!(
-            kept.get(&("ea/best_fitness".to_string(), None)),
+            kept.get(&("ea/best_fitness".to_string(), None, "generation")),
             Some(&vec![(1, 3.0), (2, 2.0)])
+        );
+        assert_eq!(
+            kept.get(&("rl/loss".to_string(), None, "step")),
+            Some(&vec![(2048, 0.5)])
         );
     }
 }

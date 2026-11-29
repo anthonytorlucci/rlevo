@@ -138,8 +138,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     steps over the span every seed covers, each seed by linear
     interpolation between its rows; a generation series at the generations
     every seed has. The deviation is the population one. Errored trials and
-    the `env/` frame series are left out. A resumed run that lacks some of
-    an environment's trials writes no band for it, and says so.
+    the `env/` frame series are left out, and the legend names how many
+    seeds each mean averages. A trial keeps at most 65,536 values of a
+    series for the band, thinned evenly past that, so memory stays
+    bounded. An environment with a trial the process has no values of (run
+    before a resume, or whose file could not be opened) gets no band, and
+    the sink says so; a band an earlier process wrote for an environment
+    this one ran trials of is replaced or removed.
 
 ### Breaking changes
 

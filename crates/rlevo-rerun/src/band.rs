@@ -12,7 +12,8 @@
 //!   linear interpolation between its rows on either side, which is what
 //!   the viewer draws between them, so the band's mean at a step is the
 //!   mean of the lines on the screen there. The grid covers only the span
-//!   every seed covers, so every point has every seed.
+//!   every seed of the series covers, so every point has every one of
+//!   them.
 //! - **Aligned** ([`aligned`]), for a generation trial's series, which are
 //!   on `generation`. Generation `g` is the same point in every seed's run,
 //!   so values are averaged as they stand, at the generations every seed
@@ -29,10 +30,70 @@ use std::path::Path;
 
 use rerun::{EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
 
-use crate::trial::{Kept, Rows, TrialKind, batching, metric_origin};
+use crate::trial::{Kept, Rows, SeriesKey, TrialKind, batching, metric_origin};
 
-/// Each metric and phase, and each trial's rows of it, by trial index.
-type BySeries = BTreeMap<(String, Option<&'static str>), BTreeMap<usize, Rows>>;
+/// Each series, and each trial's rows of it, by trial index.
+type BySeries = BTreeMap<SeriesKey, BTreeMap<usize, Rows>>;
+
+/// The most rows a trial keeps of one series: 1 MiB of them.
+pub(crate) const KEPT_ROWS: usize = 1 << 16;
+
+/// One series' rows as a trial keeps them, so a trial's memory stays
+/// bounded however long it runs. Every row is kept until there are
+/// [`KEPT_ROWS`]; then every second, then every fourth, and so on, evenly
+/// by the order rows were logged. The last row logged is always kept, so
+/// the series' span is whole.
+#[derive(Debug)]
+pub(crate) struct Thinned {
+    rows: Rows,
+    /// A row is kept when its index among all rows logged is a multiple of
+    /// this.
+    stride: u64,
+    /// Rows logged so far.
+    seen: u64,
+    /// The last row logged, when it was not kept.
+    tail: Option<(i64, f64)>,
+}
+
+impl Thinned {
+    pub(crate) fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            stride: 1,
+            seen: 0,
+            tail: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, row: (i64, f64)) {
+        let keep = self.seen.is_multiple_of(self.stride);
+        self.seen += 1;
+        if !keep {
+            self.tail = Some(row);
+            return;
+        }
+        self.rows.push(row);
+        self.tail = None;
+        if self.rows.len() >= KEPT_ROWS {
+            // The rows kept are those whose index is a multiple of the
+            // stride; every other one of them is a multiple of twice it.
+            let mut index = 0_usize;
+            self.rows.retain(|_| {
+                index += 1;
+                index % 2 == 1
+            });
+            self.stride *= 2;
+            // `KEPT_ROWS` is even, so this row, the last, was dropped.
+            self.tail = Some(row);
+        }
+    }
+
+    /// The rows kept, the last row logged among them.
+    pub(crate) fn into_rows(mut self) -> Rows {
+        self.rows.extend(self.tail);
+        self.rows
+    }
+}
 
 /// What one environment's trials kept for its band, gathered as each
 /// trial's file is written.
@@ -199,9 +260,10 @@ pub(crate) fn aligned<S: AsRef<[(i64, f64)]>>(seeds: &[S]) -> Vec<Point> {
 
 /// The band's three series below a metric's origin, each its path's last
 /// part, its name in the legend and its line width. One colour for all
-/// three, the mean the wider.
+/// three, the mean the wider. The mean's name is completed with the number
+/// of seeds the series averages.
 const LINES: [(&str, &str, f32); 3] = [
-    ("mean", "mean", 2.5),
+    ("mean", "mean of", 2.5),
     ("lo", "mean − sd", 1.0),
     ("hi", "mean + sd", 1.0),
 ];
@@ -220,14 +282,58 @@ pub(crate) struct BandFile<'a> {
     pub(crate) label: &'a str,
     pub(crate) env_name: &'a str,
     pub(crate) env_id: &'a str,
-    /// The trials the band averages.
+    /// The trials the band may average: those not left out. A series
+    /// averages those of them that logged it ([`Band::seeds`]).
     pub(crate) seeds: usize,
     /// The trials it leaves out because they errored.
     pub(crate) left_out: usize,
 }
 
-/// One series' band: its metric, its phase, and its points.
-pub(crate) type Band<'a> = (&'a str, Option<&'static str>, Vec<Point>);
+/// One series' band: its metric, its phase, the number of seeds it
+/// averages, and its points.
+#[derive(Debug)]
+pub(crate) struct Band<'a> {
+    pub(crate) metric: &'a str,
+    pub(crate) phase: Option<&'static str>,
+    pub(crate) seeds: usize,
+    pub(crate) points: Vec<Point>,
+}
+
+/// The bands of one environment's series in a run of `kind`: each series on
+/// the kind's band timeline that two or more of the `included` trials gave
+/// a finite value, averaged over those trials. A series on another timeline
+/// (an update in a generation trial is on `step`) has no band.
+pub(crate) fn env_bands<'a>(
+    env: &'a EnvSeries,
+    included: &[usize],
+    kind: TrialKind,
+) -> Vec<Band<'a>> {
+    let timeline = kind.band_timeline();
+    env.series
+        .iter()
+        .filter(|((_, _, on), _)| *on == timeline)
+        .filter_map(|((metric, phase, _), by_trial)| {
+            let seeds: Vec<&[(i64, f64)]> = included
+                .iter()
+                .filter_map(|trial| by_trial.get(trial).map(Vec::as_slice))
+                .collect();
+            let points = match kind {
+                TrialKind::Episodic => on_grid(&seeds, GRID_POINTS),
+                TrialKind::Generation => aligned(&seeds),
+            };
+            let finite = seeds
+                .iter()
+                .filter(|rows| rows.iter().any(|r| r.1.is_finite()))
+                .count();
+            (!points.is_empty()).then_some(Band {
+                metric: metric.as_str(),
+                phase: *phase,
+                seeds: finite,
+                points,
+            })
+        })
+        .collect()
+}
 
 /// `/metrics/<metric>[/<phase>]/<label>/<env>/band/<line>`: inside the view
 /// rooted at the metric's origin, beside the trials' numeric indices.
@@ -262,26 +368,28 @@ pub(crate) fn write(
         .save(path)?;
     // The wall clock would make two runs of one seed differ.
     stream.set_log_time_enabled(false);
-    let timeline = match file.kind {
-        TrialKind::Episodic => "step",
-        TrialKind::Generation => "generation",
-    };
+    let timeline = file.kind.band_timeline();
     let mut refused = 0_u64;
     let mut check = |ok: bool| {
         if !ok {
             refused += 1;
         }
     };
-    for (metric, phase, points) in bands {
+    for band in bands {
         for (line, name, width) in LINES {
-            let entity = line_path(file.label, file.env_name, metric, *phase, line);
+            let entity = line_path(file.label, file.env_name, band.metric, band.phase, line);
+            let name = if line == "mean" {
+                format!("{name} {} seeds", band.seeds)
+            } else {
+                name.to_string()
+            };
             let style = rerun::SeriesLines::new()
                 .with_colors([grey()])
                 .with_widths([width])
                 .with_names([name])
                 .with_aggregation_policy(rerun::components::AggregationPolicy::MinMax);
             check(stream.log_static(entity.clone(), &style).is_ok());
-            for point in points {
+            for point in &band.points {
                 let value = match line {
                     "mean" => point.mean,
                     "lo" => point.mean - point.sd,
@@ -449,6 +557,103 @@ mod tests {
         assert!(close(band[0].mean, 3.0));
         assert!(close(band[1].mean, 5.0));
         assert!(close(band[1].sd, (8.0_f64 / 3.0).sqrt()));
+    }
+
+    /// A long series is thinned evenly, keeps its first and last rows, and
+    /// never holds more than the cap.
+    #[test]
+    fn a_long_series_is_thinned_evenly_and_keeps_its_ends() {
+        let mut series = Thinned::new();
+        // Not a multiple of the final stride, 4, so the last row is a tail.
+        let logged = 3 * KEPT_ROWS + 6;
+        let mut most = 0;
+        for i in 0..logged {
+            let i = i64::try_from(i).expect("small");
+            series.push((i, 0.0));
+            most = most.max(series.rows.len());
+        }
+        assert!(most < KEPT_ROWS, "{most}");
+        let rows = series.into_rows();
+        let last = i64::try_from(logged - 1).expect("small");
+        assert_eq!(rows.first().map(|r| r.0), Some(0));
+        assert_eq!(rows.last().map(|r| r.0), Some(last));
+        let gaps: Vec<i64> = rows.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        let body = &gaps[..gaps.len() - 1];
+        assert!(
+            body.iter().all(|g| *g == body[0]),
+            "uneven: {:?}",
+            &body[..4]
+        );
+        assert_eq!(body[0], 4, "thinned twice");
+        // A short one is kept whole.
+        let mut short = Thinned::new();
+        for i in 0..10 {
+            short.push((i, 1.0));
+        }
+        assert_eq!(short.into_rows().len(), 10);
+    }
+
+    /// A series' name and timeline, and each trial's rows of it.
+    type Given<'a> = ((&'a str, &'static str), &'a [(usize, Rows)]);
+
+    fn env(series: &[Given<'_>]) -> EnvSeries {
+        let mut env = EnvSeries::default();
+        for ((name, timeline), trials) in series {
+            let by_trial = trials.iter().cloned().collect();
+            env.series
+                .insert(((*name).to_string(), None, timeline), by_trial);
+        }
+        env
+    }
+
+    /// A generation run bands only its generation series: an update logged
+    /// on `step` in it has no band, and the step values are not read as
+    /// generations.
+    #[test]
+    fn a_run_bands_only_its_own_timeline() {
+        let rows = vec![(1, 1.0), (2, 2.0)];
+        let env = env(&[
+            (
+                ("ea/best", "generation"),
+                &[(0, rows.clone()), (1, rows.clone())],
+            ),
+            (("rl/loss", "step"), &[(0, rows.clone()), (1, rows.clone())]),
+        ]);
+        let bands = env_bands(&env, &[0, 1], TrialKind::Generation);
+        assert_eq!(
+            bands.iter().map(|b| b.metric).collect::<Vec<_>>(),
+            ["ea/best"]
+        );
+        let bands = env_bands(&env, &[0, 1], TrialKind::Episodic);
+        assert_eq!(
+            bands.iter().map(|b| b.metric).collect::<Vec<_>>(),
+            ["rl/loss"]
+        );
+    }
+
+    /// A series some included trials did not log, or logged only non-finite
+    /// values of, says how many it averages.
+    #[test]
+    fn a_band_counts_the_seeds_it_averages() {
+        let good = vec![(0, 1.0), (10, 3.0)];
+        let nan = vec![(0, f64::NAN), (10, f64::NAN)];
+        let env = env(&[
+            (
+                ("all", "step"),
+                &[(0, good.clone()), (1, good.clone()), (2, good.clone())],
+            ),
+            (("two", "step"), &[(0, good.clone()), (2, good.clone())]),
+            (
+                ("diverged", "step"),
+                &[(0, good.clone()), (1, good.clone()), (2, nan)],
+            ),
+        ]);
+        let bands = env_bands(&env, &[0, 1, 2], TrialKind::Episodic);
+        let seeds: Vec<(&str, usize)> = bands.iter().map(|b| (b.metric, b.seeds)).collect();
+        assert_eq!(seeds, [("all", 3), ("diverged", 2), ("two", 2)]);
+        // Trials not included count for nothing.
+        let bands = env_bands(&env, &[0, 2], TrialKind::Episodic);
+        assert!(bands.iter().all(|b| b.seeds <= 2));
     }
 
     /// The same seeds in another order give the same band: no seed is

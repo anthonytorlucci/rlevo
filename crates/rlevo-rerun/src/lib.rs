@@ -161,7 +161,7 @@
 //! cleaned as a trial file's name is. It is under the run's recording ID,
 //! so the viewer merges it into the run, and the open command's `*.rrd`
 //! takes it in. Each series has three lines, all grey and the mean the
-//! wider:
+//! wider, which the legend names `mean of <n> seeds`:
 //!
 //! ```text
 //! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/mean
@@ -179,22 +179,38 @@
 //!   200 evenly spaced steps by linear interpolation between its rows on
 //!   either side: the line the viewer draws between them. The grid runs
 //!   from the latest of the seeds' first steps to the earliest of their
-//!   last, so every point has every seed. Training and evaluation are
-//!   series of their own, each with its grid. The band is on `step` alone.
+//!   last, so every point has every seed of the series. Training and
+//!   evaluation are series of their own, each with its grid. The band is on
+//!   `step` alone.
+//!
+//!   A trial keeps at most 65,536 values of a series for this. Past that it
+//!   keeps every second, then every fourth, and so on, evenly, and always
+//!   its last, so a run's memory stays bounded; the band of so long a
+//!   series follows the thinned line, as close to the drawn one as the
+//!   kept values are spaced.
 //! - **A generation trial's series** are on `generation`, which means the
 //!   same point in every seed's run, so they are averaged as they stand, at
-//!   the generations every seed has.
+//!   the generations every seed has. A generation trial's values on another
+//!   timeline, such as a learner's updates on `step`, have no band.
 //! - A series has a band when two or more trials logged a finite value of
-//!   it. Non-finite values are dropped, and of several values at one time
-//!   the last logged counts.
-//! - **Left out:** trials that errored, which would cut every span short
-//!   (the file's `band_left_out` property counts them, and `band_seeds`
-//!   the trials averaged), and the `env/` series of frames, which are a
-//!   sample, by default of one trial.
-//! - **A resumed run** has the values only of the trials it ran. An
-//!   environment some of whose trials an earlier process ran gets no band,
-//!   with a warning, and a band file the earlier process wrote is left as
-//!   it was.
+//!   it, and averages those trials: a trial that never logged the series,
+//!   or logged only non-finite values of it, is not one of its seeds, and
+//!   the legend's count says so. Non-finite values are dropped, and of
+//!   several values at one time the last logged counts.
+//! - **Left out:** trials that errored, which would cut every span short,
+//!   and the `env/` series of frames, which are a sample, by default of one
+//!   trial. The file's properties, under `/__properties/band/<run
+//!   label>/<environment>`, count both kinds of trial: `band_left_out` the
+//!   errored ones, and `band_seeds` the rest, the most any series averages.
+//! - **The band needs every trial's values.** An environment that has a
+//!   trial this process has no values of, one an earlier process ran before
+//!   a resume or one whose file could not be opened, gets no band, with a
+//!   warning, unless that trial errored and would be left out anyway.
+//! - **A band file that no longer matches is removed.** When this process
+//!   ran any trial of an environment, a band an earlier process wrote for
+//!   it averaged trials that have since changed: it is replaced by the new
+//!   band, or removed when there is none. An environment this process ran
+//!   nothing of keeps its band.
 //!
 //! ### Other statistics
 //!

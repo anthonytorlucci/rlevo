@@ -83,6 +83,24 @@ impl std::error::Error for RerunError {
     }
 }
 
+/// Removes a band file that no longer matches its environment's trials, if
+/// there is one, and says whether it did. A failure is warned of.
+fn remove_stale(path: &std::path::Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(
+                target: "rlevo_rerun",
+                path = %path.display(),
+                %error,
+                "could not remove a band file that no longer matches its trials"
+            );
+            false
+        }
+    }
+}
+
 /// `path` as one word of a POSIX shell command: as it is when every
 /// character is safe unquoted, and in single quotes otherwise, so a
 /// directory with a space in its name is still one argument.
@@ -331,12 +349,15 @@ impl RerunSink {
     ///
     /// The band averages the trials of the environment that did not error.
     /// A series has a band when two or more of them logged it
-    /// ([`band::on_grid`], [`band::aligned`]), and the file is not written
-    /// when no series has one. It is not written either, with a warning, when the
-    /// report holds a trial of the environment whose values this process
-    /// does not have: a resumed run's checkpointed trials, or a trial whose
-    /// file could not be opened. A band file from an earlier process is
-    /// then left as it was.
+    /// ([`band::env_bands`]), and the file is not written when no series
+    /// has one. It is not written either, with a warning, when the report
+    /// holds a trial of the environment that did not error and whose values
+    /// this process does not have: a resumed run's checkpointed trial, or a
+    /// trial whose file could not be opened.
+    ///
+    /// Only environments this process ran a trial of are here, so a band
+    /// file of one from an earlier process averaged trials that have since
+    /// changed: it is replaced, or removed when no band is written.
     fn write_bands(&mut self, report: &BenchmarkReport) {
         let series = std::mem::take(&mut self.series);
         let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
@@ -356,45 +377,44 @@ impl RerunSink {
                 .get(*env_idx)
                 .cloned()
                 .unwrap_or_else(|| env_name.clone());
-            let missing = report
-                .trials
-                .iter()
-                .filter(|t| t.key.env_idx == *env_idx && !env.recorded.contains(&t.key.trial_idx))
-                .count();
-            if missing > 0 {
-                tracing::warn!(
-                    target: "rlevo_rerun",
-                    env = %env_name,
-                    missing,
-                    "the band needs every trial's values, and this process does not have some \
-                     of this environment's; its band is not written"
-                );
-                continue;
-            }
-            let included: Vec<usize> = env.recorded.difference(&env.errored).copied().collect();
-            let bands: Vec<band::Band<'_>> = env
-                .series
-                .iter()
-                .filter_map(|((metric, phase), by_trial)| {
-                    let seeds: Vec<&[(i64, f64)]> = included
-                        .iter()
-                        .filter_map(|trial| by_trial.get(trial).map(Vec::as_slice))
-                        .collect();
-                    let points = match kind {
-                        TrialKind::Episodic => band::on_grid(&seeds, band::GRID_POINTS),
-                        TrialKind::Generation => band::aligned(&seeds),
-                    };
-                    (!points.is_empty()).then_some((metric.as_str(), *phase, points))
-                })
-                .collect();
-            if bands.is_empty() {
-                continue;
-            }
             let path = run.dir.join(format!(
                 "{}.{env_idx}-{}.band.rrd",
                 file_safe(label),
                 file_safe(&env_id)
             ));
+            // The environment's trials in the report: an errored one is left
+            // out whether or not this process ran it.
+            let trials = report.trials.iter().filter(|t| t.key.env_idx == *env_idx);
+            let mut left_out = env.errored.clone();
+            left_out.extend(
+                trials
+                    .clone()
+                    .filter(|t| t.errored)
+                    .map(|t| t.key.trial_idx),
+            );
+            let missing = trials
+                .filter(|t| !env.recorded.contains(&t.key.trial_idx) && !t.errored)
+                .count();
+            // This process ran a trial of the environment, so a band file
+            // already there is of trials that have since changed.
+            if missing > 0 {
+                let removed = remove_stale(&path);
+                tracing::warn!(
+                    target: "rlevo_rerun",
+                    env = %env_name,
+                    missing,
+                    removed,
+                    "the band needs every trial's values, and this process does not have some \
+                     of this environment's; its band is not written"
+                );
+                continue;
+            }
+            let included: Vec<usize> = env.recorded.difference(&left_out).copied().collect();
+            let bands = band::env_bands(env, &included, kind);
+            if bands.is_empty() {
+                remove_stale(&path);
+                continue;
+            }
             let file = BandFile {
                 kind,
                 run_id: &run.id,
@@ -402,7 +422,7 @@ impl RerunSink {
                 env_name: &env_name,
                 env_id: &env_id,
                 seeds: included.len(),
-                left_out: env.errored.len(),
+                left_out: left_out.len(),
             };
             match band::write(&path, &file, &bands) {
                 Ok(0) => {}
