@@ -309,8 +309,7 @@ impl SantaFeAnt {
     /// The pristine start state: the full Santa Fe Trail, ant at the `S` marker
     /// facing east, zero steps elapsed.
     fn fresh_state() -> SantaFeAntState {
-        let (food, (row, col)): ([[bool; GRID_SIZE]; GRID_SIZE], (usize, usize)) =
-            parse_trail(SANTA_FE_TRAIL);
+        let (food, (row, col)): ([[bool; GRID_SIZE]; GRID_SIZE], (usize, usize)) = *ORIGINAL_TRAIL;
         let pellets: usize = food.iter().flatten().filter(|&&cell| cell).count();
         let pellets_remaining: u32 = u32::try_from(pellets).unwrap_or(u32::MAX);
         SantaFeAntState {
@@ -518,6 +517,14 @@ S###............................
 ..####..........................
 ................................";
 
+/// A parsed trail: where food is, by row then column, and the start cell.
+type Trail = ([[bool; GRID_SIZE]; GRID_SIZE], (usize, usize));
+
+/// [`SANTA_FE_TRAIL`] parsed once: where food starts, and the start cell.
+/// The renderers read it to tell an eaten cell from one that never held food.
+static ORIGINAL_TRAIL: std::sync::LazyLock<Trail> =
+    std::sync::LazyLock::new(|| parse_trail(SANTA_FE_TRAIL));
+
 /// Parse the ASCII trail into a food grid plus the derived `S` start position.
 ///
 /// The `S` cell is treated as empty (no phantom pellet at the start). The start
@@ -612,7 +619,7 @@ impl rlevo_core::render::payload::GridPayloadSource for SantaFeAnt {
     fn grid_snapshot(&self) -> rlevo_core::render::payload::GridSnapshot {
         use rlevo_core::render::payload::{GridAgentMarker, GridColor, GridSnapshot, GridTile};
 
-        let (original, _): ([[bool; GRID_SIZE]; GRID_SIZE], _) = parse_trail(SANTA_FE_TRAIL);
+        let original: &[[bool; GRID_SIZE]; GRID_SIZE] = &ORIGINAL_TRAIL.0;
         let mut tiles: Vec<GridTile> = Vec::with_capacity(GRID_SIZE * GRID_SIZE);
         for (food_row, orig_row) in self.state.food.iter().zip(original.iter()) {
             for (live, orig) in food_row.iter().zip(orig_row.iter()) {
@@ -642,6 +649,52 @@ impl rlevo_core::render::payload::GridPayloadSource for SantaFeAnt {
     }
 }
 
+/// Draws the trail and the ant, `+y` up, one unit per cell, row 0 at the
+/// top: `food` for the pellets still there, `eaten` for the cells that held
+/// one, and the ant as every grid environment draws its agent.
+impl rlevo_core::render::SceneSource for SantaFeAnt {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        use crate::grids::core::render::{cell_centre, with_agent};
+        use rlevo_core::render::{Point2, Rect, Scene};
+
+        let cell = |row: usize, col: usize| {
+            cell_centre(
+                GRID_SIZE,
+                i32::try_from(col).unwrap_or(i32::MAX),
+                i32::try_from(row).unwrap_or(i32::MAX),
+            )
+        };
+        let (mut food, mut eaten) = (Vec::new(), Vec::new());
+        for (row, (live_row, original_row)) in self
+            .state
+            .food
+            .iter()
+            .zip(ORIGINAL_TRAIL.0.iter())
+            .enumerate()
+        {
+            for (col, (live, original)) in live_row.iter().zip(original_row).enumerate() {
+                if *live {
+                    food.push(cell(row, col));
+                } else if *original {
+                    eaten.push(cell(row, col));
+                }
+            }
+        }
+        let (row, col) = self.state.position();
+        let side = f32::from(u8::try_from(GRID_SIZE).unwrap_or(u8::MAX));
+        with_agent(
+            Scene::new()
+                .with_points("food", food)
+                .with_points("eaten", eaten),
+            GRID_SIZE,
+            i32::try_from(col).unwrap_or(i32::MAX),
+            i32::try_from(row).unwrap_or(i32::MAX),
+            self.state.heading,
+        )
+        .with_bounds(Rect::new(Point2::new(0.0, 0.0), Point2::new(side, side)))
+    }
+}
+
 /// Optional library-tier debug renderer (ADR 0013 demotes this to an opt-in
 /// helper; neither product depends on it). Glyphs are shape-redundant: ant by
 /// heading (`> v < ^`), `#` live pellet, `·` eaten cell, `.` never-food. The styled
@@ -649,7 +702,7 @@ impl rlevo_core::render::payload::GridPayloadSource for SantaFeAnt {
 /// accessibility contract holds.
 impl crate::render::AsciiRenderable for SantaFeAnt {
     fn render_ascii(&self) -> String {
-        let (original, _): ([[bool; GRID_SIZE]; GRID_SIZE], _) = parse_trail(SANTA_FE_TRAIL);
+        let original: &[[bool; GRID_SIZE]; GRID_SIZE] = &ORIGINAL_TRAIL.0;
         let (arow, acol): (usize, usize) = self.state.position();
         let mut out = String::with_capacity(GRID_SIZE * GRID_SIZE * 2);
         for (row, (food_row, orig_row)) in self.state.food.iter().zip(original.iter()).enumerate() {
@@ -675,7 +728,7 @@ impl crate::render::AsciiRenderable for SantaFeAnt {
         use crate::render::palette::{AGENT_FG, AGENT_MODIFIER, GOAL_FG, GOAL_MODIFIER};
         use crate::render::{SpanStyle, StyledFrame, StyledLine, StyledSpan};
 
-        let (original, _): ([[bool; GRID_SIZE]; GRID_SIZE], _) = parse_trail(SANTA_FE_TRAIL);
+        let original: &[[bool; GRID_SIZE]; GRID_SIZE] = &ORIGINAL_TRAIL.0;
         let (arow, acol): (usize, usize) = self.state.position();
         let mut lines: Vec<StyledLine> = Vec::with_capacity(GRID_SIZE);
         let mut spans: Vec<StyledSpan> = Vec::new();
@@ -1239,5 +1292,53 @@ mod tests {
             styles.iter().any(|s| s.fg == Some(GOAL_FG)),
             "pellet spans must use the GOAL_FG palette colour"
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    // Cell centres are integers plus 0.5: exact.
+    #![allow(clippy::float_cmp)]
+
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point2, Primitive, SceneSource};
+
+    use super::{SantaFeAnt, SantaFeAntAction};
+
+    fn points(env: &SantaFeAnt, name: &str) -> Vec<Point2> {
+        match env
+            .scene()
+            .parts()
+            .find(|(n, _)| *n == name)
+            .map(|(_, p)| p)
+        {
+            Some(Primitive::Points { positions, .. }) => positions.clone(),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    /// The trail's 89 pellets are drawn as food at the start. Three moves
+    /// east along row 0, which holds food in columns 1 to 3, turn those three
+    /// cells into eaten ones, drawn on the top row, and the ant is drawn at
+    /// column 3.
+    #[test]
+    fn eaten_cells_are_drawn_apart_from_food() {
+        let mut env = SantaFeAnt::default();
+        env.reset().expect("reset");
+        assert_eq!(points(&env, "food").len(), 89);
+        assert_eq!(points(&env, "eaten"), Vec::<Point2>::new());
+        for _ in 0..3 {
+            env.step(SantaFeAntAction::Move).expect("step");
+        }
+        assert_eq!(points(&env, "food").len(), 86);
+        assert_eq!(
+            points(&env, "eaten"),
+            [
+                Point2::new(1.5, 31.5),
+                Point2::new(2.5, 31.5),
+                Point2::new(3.5, 31.5)
+            ]
+        );
+        assert_eq!(points(&env, "agent"), [Point2::new(3.5, 31.5)]);
     }
 }

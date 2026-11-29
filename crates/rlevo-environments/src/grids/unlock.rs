@@ -487,6 +487,13 @@ impl rlevo_core::render::payload::GridPayloadSource for UnlockEnv {
     }
 }
 
+/// Draws the grid and the agent, as every grid environment does.
+impl rlevo_core::render::SceneSource for UnlockEnv {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        crate::grids::core::render::grid_scene(&self.state.grid, &self.state.agent)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
