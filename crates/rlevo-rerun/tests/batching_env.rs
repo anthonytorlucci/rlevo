@@ -74,7 +74,7 @@ fn a_flush_interval_from_the_environment_is_used() {
     sink.on_trial_end(&trial, &TrialReport::new(key, "cartpole".to_string(), 1));
 
     let rec = read_as_written(&trial_file(dir.path(), RUN_ID, "ppo", 0, "cartpole", 0));
-    let loss = path("/metrics/rl/loss/ppo/cartpole/0");
+    let loss = path("/metrics/rl/loss/cartpole/ppo/0");
     assert_eq!(rec.series(&loss, "step").len(), 3);
     assert_eq!(
         rec.chunks(&loss),

@@ -198,10 +198,10 @@ fn an_episodic_trial_reads_back_episode_by_episode() {
     let file = end(&mut sink, &trial, &report(&trial));
 
     let rec = read(&file);
-    assert_eq!(rec.application_id, "rlevo-episodic");
+    assert_eq!(rec.application_id, "rlevo-episodic:cartpole");
     assert_eq!(rec.recording_id, RUN_ID);
 
-    let train = path("/metrics/episode_return/train/ppo/cartpole/0");
+    let train = path("/metrics/episode_return/train/cartpole/ppo/0");
     assert_eq!(
         rec.series(&train, "episode"),
         [(0, 1.5), (1, -2.0), (2, 4.25)]
@@ -212,21 +212,21 @@ fn an_episodic_trial_reads_back_episode_by_episode() {
     );
     assert_eq!(rec.timelines(&train), names(&["episode", "step"]));
 
-    let eval = path("/metrics/episode_return/eval/ppo/cartpole/0");
+    let eval = path("/metrics/episode_return/eval/cartpole/ppo/0");
     assert_eq!(rec.series(&eval, "eval_episode"), [(0, 9.0), (1, 8.0)]);
     assert_eq!(rec.series(&eval, "step"), [(19, 9.0), (25, 8.0)]);
     assert_eq!(rec.timelines(&eval), names(&["eval_episode", "step"]));
 
-    let length = path("/metrics/episode_length/train/ppo/cartpole/0");
+    let length = path("/metrics/episode_length/train/cartpole/ppo/0");
     assert_eq!(
         rec.series(&length, "episode"),
         [(0, 5.0), (1, 7.0), (2, 3.0)]
     );
-    let length = path("/metrics/episode_length/eval/ppo/cartpole/0");
+    let length = path("/metrics/episode_length/eval/cartpole/ppo/0");
     assert_eq!(rec.series(&length, "step"), [(19, 4.0), (25, 6.0)]);
 
     // The counter is read in both phases; the loss only while training.
-    let steps = path("/metrics/rl/env_steps/ppo/cartpole/0");
+    let steps = path("/metrics/rl/env_steps/cartpole/ppo/0");
     assert_eq!(
         rec.series(&steps, "episode"),
         [(0, 5.0), (1, 12.0), (2, 15.0)]
@@ -236,7 +236,7 @@ fn an_episodic_trial_reads_back_episode_by_episode() {
         rec.series(&steps, "step"),
         [(5, 5.0), (12, 12.0), (15, 15.0), (19, 19.0), (25, 25.0)]
     );
-    let loss = path("/metrics/rl/loss/ppo/cartpole/0");
+    let loss = path("/metrics/rl/loss/cartpole/ppo/0");
     assert_eq!(
         rec.series(&loss, "step"),
         [(5, 15.0), (12, -20.0), (15, 42.5)]
@@ -272,7 +272,7 @@ fn a_trials_properties_read_back() {
     let file = end(&mut sink, &trial, &report);
 
     let rec = read(&file);
-    let props = path("/__properties/trial/ppo/cartpole/2");
+    let props = path("/__properties/trial/cartpole/ppo/2");
     let get = |name: &'static str| rec.text(&props, name);
     assert_eq!(get("env_id").as_deref(), Some("cartpole"));
     assert_eq!(get("env_idx").as_deref(), Some("1"));
@@ -321,15 +321,15 @@ fn a_generation_trial_reads_back_generation_by_generation() {
     let file = end(&mut sink, &trial, &report(&trial));
 
     let rec = read(&file);
-    assert_eq!(rec.application_id, "rlevo-generation");
+    assert_eq!(rec.application_id, "rlevo-generation:sphere");
     assert_eq!(rec.recording_id, RUN_ID);
-    let best = path("/metrics/ea/best_fitness/cmaes/sphere/0");
+    let best = path("/metrics/ea/best_fitness/sphere/cmaes/0");
     assert_eq!(
         rec.series(&best, "generation"),
         [(1, 10.0), (2, 5.0), (3, 2.5), (4, 1.25)]
     );
     assert_eq!(rec.timelines(&best), names(&["generation"]));
-    let coea = path("/metrics/coea/best_fitness_a/cmaes/sphere/0");
+    let coea = path("/metrics/coea/best_fitness_a/sphere/cmaes/0");
     assert_eq!(rec.series(&coea, "generation").len(), 4);
 }
 
@@ -348,10 +348,10 @@ fn an_errored_trial_has_a_status_entry() {
 
     let rec = read(&file);
     assert_eq!(
-        status(&rec, "/status/ppo/cartpole/0").as_deref(),
+        status(&rec, "/status/cartpole/ppo/0").as_deref(),
         Some("errored: reset failed: no such device")
     );
-    let props = path("/__properties/trial/ppo/cartpole/0");
+    let props = path("/__properties/trial/cartpole/ppo/0");
     assert_eq!(rec.text(&props, "errored").as_deref(), Some("true"));
 }
 
@@ -389,11 +389,11 @@ fn a_trial_that_errors_before_any_boundary_is_filed_with_its_run() {
     assert_eq!(sink.files(), [late_file.clone(), early_file.clone()]);
 
     let (early_rec, late_rec) = (read(&early_file), read(&late_file));
-    assert_eq!(late_rec.application_id, "rlevo-generation");
+    assert_eq!(late_rec.application_id, "rlevo-generation:sphere");
     assert_eq!(early_rec.application_id, late_rec.application_id);
     assert_eq!(early_rec.recording_id, late_rec.recording_id);
     assert_eq!(
-        status(&early_rec, "/status/ga/sphere/0").as_deref(),
+        status(&early_rec, "/status/sphere/ga/0").as_deref(),
         Some("errored: bad genome")
     );
 }
@@ -435,7 +435,7 @@ fn what_a_sink_knows_of_one_run_does_not_reach_the_next() {
     let rec = read(&file);
     assert_eq!(rec.recording_id, "00000000000000a2");
     assert_eq!(
-        rec.application_id, "rlevo-episodic",
+        rec.application_id, "rlevo-episodic:cartpole",
         "no trial of this run said its kind, so the earlier run's does not stand in"
     );
 }
@@ -470,8 +470,8 @@ fn free_text_names_are_escaped_in_paths_and_cleaned_in_file_names() {
             "metrics",
             "episode_return",
             "eval",
-            "my run",
             "Cart Pole/v1",
+            "my run",
             "3",
         ]
         .into_iter()
@@ -505,7 +505,7 @@ fn a_histogram_is_left_out_and_its_neighbours_are_kept() {
 
     let rec = read(&file);
     assert_eq!(
-        rec.series(&path("/metrics/rl/loss/ppo/cartpole/0"), "step"),
+        rec.series(&path("/metrics/rl/loss/cartpole/ppo/0"), "step"),
         [(3, 0.5)]
     );
     assert!(
@@ -550,7 +550,7 @@ fn interleaved_trials_keep_their_rows_apart() {
 
     let (rec_a, rec_b) = (read(&file_a), read(&file_b));
     assert_eq!(rec_a.recording_id, rec_b.recording_id);
-    let of = |idx: usize| path(&format!("/metrics/episode_return/eval/ppo/cartpole/{idx}"));
+    let of = |idx: usize| path(&format!("/metrics/episode_return/eval/cartpole/ppo/{idx}"));
     assert_eq!(
         rec_a.series(&of(0), "eval_episode"),
         [(0, 1.0), (1, 2.0), (2, 3.0)]
@@ -586,7 +586,7 @@ fn rows_logged_a_while_apart_share_a_chunk() {
     let file = end(&mut sink, &trial, &report(&trial));
 
     let rec = read_as_written(&file);
-    let loss = path("/metrics/rl/loss/ppo/cartpole/0");
+    let loss = path("/metrics/rl/loss/cartpole/ppo/0");
     assert_eq!(rec.series(&loss, "step").len(), 3);
     assert_eq!(rec.chunks(&loss), 1);
 }
@@ -604,7 +604,7 @@ fn viewer_instructions_name_the_version_and_bind_locally() {
     let file = end(&mut sink, &trial, &report(&trial));
     suite_end(&mut sink);
     let sdk = read(&file)
-        .text(&path("/__properties/trial/ppo/cartpole/0"), "rerun_version")
+        .text(&path("/__properties/trial/cartpole/ppo/0"), "rerun_version")
         .expect("the file names the rerun that wrote it");
 
     let how = sink.viewer_instructions().expect("a trial has ended");
@@ -653,10 +653,10 @@ fn environments_under_one_id_have_paths_of_their_own() {
         files.push(end(&mut sink, trial, &report(trial)));
     }
 
-    let loss = |env: &str| path(&format!("/metrics/rl/loss/ppo/{env}/0"));
+    let loss = |env: &str| path(&format!("/metrics/rl/loss/{env}/ppo/0"));
     let seed = |file: &Path, env: &str| {
         read(file).text(
-            &path(&format!("/__properties/trial/ppo/{env}/0")),
+            &path(&format!("/__properties/trial/{env}/ppo/0")),
             "env_idx",
         )
     };
@@ -694,9 +694,9 @@ fn a_trial_that_errors_after_a_sibling_has_played_is_written_at_once() {
     // No suite end, and the sibling is still running.
     assert_eq!(sink.files(), std::slice::from_ref(&file));
     let rec = read(&file);
-    assert_eq!(rec.application_id, "rlevo-episodic");
+    assert_eq!(rec.application_id, "rlevo-episodic:cartpole");
     assert_eq!(
-        status(&rec, "/status/ppo/cartpole/1").as_deref(),
+        status(&rec, "/status/cartpole/ppo/1").as_deref(),
         Some("errored: reset failed")
     );
 }

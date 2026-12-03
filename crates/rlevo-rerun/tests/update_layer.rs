@@ -185,7 +185,7 @@ fn each_trials_updates_are_filed_under_that_trial(sink: &mut RerunSink, dir: &Pa
     for trial in &report.trials {
         let idx = trial.key.trial_idx;
         let rec = read(&file(dir, &report, "attrib", idx));
-        let loss = path(&format!("/metrics/test/loss/attrib/cartpole/{idx}"));
+        let loss = path(&format!("/metrics/test/loss/cartpole/attrib/{idx}"));
 
         let on_step = rec.series(&loss, "step");
         let (tag, expected) = logged
@@ -213,7 +213,7 @@ fn each_trials_updates_are_filed_under_that_trial(sink: &mut RerunSink, dir: &Pa
         );
 
         // Present on updates 0, 2 and 4.
-        let sometimes = path(&format!("/metrics/test/sometimes/attrib/cartpole/{idx}"));
+        let sometimes = path(&format!("/metrics/test/sometimes/cartpole/attrib/{idx}"));
         let updates: Vec<i64> = rec
             .series(&sometimes, "update")
             .into_iter()
@@ -246,7 +246,7 @@ fn an_update_with_no_step_is_stamped_with_the_last_boundary(sink: &mut RerunSink
     assert_eq!(sink.unattributed_updates(), 0);
 
     let rec = read(&file(dir, &report, "nostep", 0));
-    let loss = path("/metrics/test/loss/nostep/cartpole/0");
+    let loss = path("/metrics/test/loss/cartpole/nostep/0");
     let steps: Vec<i64> = rec
         .series(&loss, "step")
         .into_iter()
@@ -294,7 +294,7 @@ fn another_runs_updates_are_not_filed(
     );
     let busy = read(&file(busy_dir, &report, "busy", 0));
     assert_eq!(
-        busy.series(&path("/metrics/test/loss/busy/cartpole/0"), "update")
+        busy.series(&path("/metrics/test/loss/cartpole/busy/0"), "update")
             .len(),
         6
     );
@@ -367,8 +367,8 @@ fn an_update_before_the_first_boundary_waits_for_the_trials_kind(sink: &mut Reru
     assert_eq!(sink.unattributed_updates(), 0);
 
     let rec = read(&file);
-    assert_eq!(rec.application_id, "rlevo-generation");
-    let loss = path("/metrics/test/loss/early/sphere/0");
+    assert_eq!(rec.application_id, "rlevo-generation:sphere");
+    let loss = path("/metrics/test/loss/sphere/early/0");
     assert_eq!(
         rec.series(&loss, "update"),
         [(0, 0.25), (1, 0.5), (2, 0.75)]
@@ -424,7 +424,7 @@ fn two_sinks_on_one_run_both_record_it(
         assert_eq!(sink.unattributed_updates(), 1, "{label}");
         sink.on_suite_end(&BenchmarkReport::new("both-suite".to_string(), 0));
         let rec = read(&trial_file(dir, RUN, label, 0, "cartpole", 0));
-        let loss = path(&format!("/metrics/test/loss/{label}/cartpole/0"));
+        let loss = path(&format!("/metrics/test/loss/cartpole/{label}/0"));
         assert_eq!(rec.series(&loss, "step"), [(6, 2.5)], "{label}");
     }
 }

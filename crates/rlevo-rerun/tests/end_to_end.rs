@@ -147,8 +147,8 @@ fn a_parallel_run_records_each_trial_in_its_own_file() {
         let idx = trial.key.trial_idx;
         let rec = read(&file(dir.path(), &report, idx));
         assert_eq!(rec.recording_id, run_id);
-        assert_eq!(rec.application_id, "rlevo-episodic");
-        let of = |name: &str| path(&format!("/metrics/{name}/alt/cartpole/{idx}"));
+        assert_eq!(rec.application_id, "rlevo-episodic:cartpole");
+        let of = |name: &str| path(&format!("/metrics/{name}/cartpole/alt/{idx}"));
         let own: Vec<&EpisodeSummary> = delivered
             .iter()
             .filter(|(key, _)| *key == trial.key)

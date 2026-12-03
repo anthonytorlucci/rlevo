@@ -111,7 +111,7 @@ fn a_grids_layout_is_logged_once_and_its_colours_are_labels() {
     let dir = tempfile::tempdir().expect("a directory");
     let env = DoorKeyEnv::with_config(DoorKeyConfig::new(5, 100, 0), false).expect("ok");
     let rec = record_episodes(dir.path(), "door_key", env, 1, 8, |_| GridAction::TurnLeft);
-    let root = "/env/ppo/door_key/0";
+    let root = "/env/door_key/ppo/0";
     let walls = path(&format!("{root}/tiles/wall"));
     let heading = path(&format!("{root}/agent/heading"));
     assert_eq!(
@@ -151,7 +151,7 @@ fn taxis_walls_are_read_back_where_they_block() {
     let rec = record_episodes(dir.path(), "taxi", env, 1, 1, |_| {
         DiscreteAction::from_index(0)
     });
-    let rows = strips(&rec, &path("/env/ppo/taxi/0/walls"));
+    let rows = strips(&rec, &path("/env/taxi/ppo/0/walls"));
     assert_eq!(rows.len(), 1, "the walls hold still");
     // The sink flips y once; the walls are vertical, so x is unchanged and
     // each strip's two ends swap sign in y.
@@ -176,7 +176,7 @@ fn acrobots_joint_values_are_one_series_view() {
     let rec = record_episodes(dir.path(), "acrobot", env, 1, 5, |_| {
         DiscreteAction::from_index(2)
     });
-    let joint = path("/metrics/env/joint/ppo/acrobot/0");
+    let joint = path("/metrics/env/joint/acrobot/ppo/0");
     let rows = rec.series(&joint, "frame");
     assert_eq!(rows.len(), 4 * 6, "four values on each of six frames");
 }
@@ -189,8 +189,8 @@ fn lunar_landers_ground_is_one_row() {
     let rec = record_episodes(dir.path(), "lander", env, 1, 60, |_| {
         LunarLanderDiscreteAction::DoNothing
     });
-    let ground = path("/env/ppo/lander/0/ground");
-    let hull = path("/env/ppo/lander/0/hull");
+    let ground = path("/env/lander/ppo/0/ground");
+    let hull = path("/env/lander/ppo/0/hull");
     assert_eq!(row_times(&rec, &ground, "frame").len(), 1);
     assert!(row_times(&rec, &hull, "frame").len() > 30, "the hull falls");
 }
@@ -208,7 +208,7 @@ fn bipedal_walkers_terrain_is_one_row_per_episode() {
     let rec = record_episodes(dir.path(), "walker", env, 2, 10, |_| {
         BipedalWalkerAction([0.0; 4])
     });
-    let ground = path("/env/ppo/walker/0/ground");
+    let ground = path("/env/walker/ppo/0/ground");
     assert_eq!(row_times(&rec, &ground, "frame").len(), 2);
 }
 
@@ -247,7 +247,7 @@ fn lunar_landers_shaping_rows_are_the_snapshots() {
     let rec = read(&run.join("ppo.0-lander.0.rrd"));
     let logged: Vec<f64> = rec
         .series(
-            &path("/metrics/env/reward_component/shaping/ppo/lander/0"),
+            &path("/metrics/env/reward_component/shaping/lander/ppo/0"),
             "frame",
         )
         .into_iter()

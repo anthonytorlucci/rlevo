@@ -37,12 +37,14 @@
 //! [The cross-seed band](#the-cross-seed-band)) and the run's blueprint
 //! (see [The run's blueprint](#the-runs-blueprint)).
 //!
-//! Values sit at `/metrics/<metric>/<run label>/<environment>/<trial>`, the
-//! metric first, so one view rooted at a metric overlays every trial.
-//! Episode return and length have their phase, `train` or `eval`, after the
-//! metric. The environment is its ID; in a suite that has one ID more than
-//! once, each of those is `<environment index>-<ID>`, so the two do not
-//! share a path.
+//! Values sit at `/metrics/<metric>/<environment>/<run label>/<trial>`,
+//! metric and environment first, so one view rooted at
+//! `/metrics/<metric>/<environment>` overlays every trial—and, when two runs
+//! with different labels are routed into one recording, overlays both runs
+//! automatically. Episode return and length have their phase, `train` or
+//! `eval`, after the metric. The environment is its ID; in a suite that has
+//! one ID more than once, each of those is `<environment index>-<ID>`, so
+//! the two do not share a path.
 //!
 //! Every series is drawn by the least and greatest value under each pixel,
 //! not their mean, which is the viewer's default. Over a long run the mean
@@ -62,7 +64,7 @@
 //! carries the step's reward and reward components, and the frames at the
 //! sampling's stride carry the drawn scene. The sink logs:
 //!
-//! - the scene's parts below `/env/<run label>/<environment>/<trial>/<part>`.
+//! - the scene's parts below `/env/<environment>/<run label>/<trial>/<part>`.
 //!   A `/` in a part's name makes a level; empty levels are dropped, and a
 //!   name with none is `_`. Points, line strips and boxes are drawn with
 //!   the scene's `+y` up turned to the viewer's `+y` down, and an image as
@@ -108,8 +110,9 @@
 //! Then come the time-series views, one per metric the run's trials
 //! logged other than a fan's members, update statistics and the `env/`
 //! series among them. A
-//! time-series view is rooted at its metric's path less the trial index, so
-//! that environment's trials overlay in it. Episode return and length come first,
+//! time-series view is rooted at `/metrics/<metric>[/<phase>]/<environment>`,
+//! omitting the run label and trial index, so every trial—and every run label
+//! combined into one recording—overlays in it. Episode return and length come first,
 //! each split into a training view and an evaluation view, and the other
 //! metrics follow in order of name. A suite of one environment is shown as
 //! its grid alone, with no tabs. The viewer opens on the `step` timeline, or
@@ -119,16 +122,23 @@
 //! then evaluates is a view of no training at all.
 //!
 //! The command that [`RerunSink::viewer_instructions`] gives for opening
-//! the run sends the trial files and the blueprint to the viewer on its
-//! standard input, and that is the way to open them together. Named as
-//! arguments, the files go through the viewer's local catalog, where the
-//! layout applies only if the blueprint happens to be registered before the
-//! first recording starts to stream.
+//! the run routes the trial files and the blueprint through `rerun rrd route`
+//! into the viewer on its standard input, and that is the way to open them
+//! together. Named as arguments, the files go through the viewer's local
+//! catalog, where the layout applies only if the blueprint happens to be
+//! registered before the first recording starts to stream.
 //!
 //! The blueprint is the application's default layout, and is not forced on
-//! the viewer as the active one. A layout the researcher has changed in the
-//! viewer is kept when the run is opened again, and the viewer's "Reset to
-//! default blueprint" brings this one back. The entry beside it, "Reset to
+//! the viewer as the active one. The recording's application ID is scoped by
+//! trial kind and the suite's environment set (for example,
+//! `rlevo-episodic:cartpole` or `rlevo-generation:sphere`; multi-environment
+//! suites join names with `:` up to 64 bytes and fall back to a count plus a
+//! short digest beyond that). Because of that scoping, layout edits made in
+//! the viewer persist across runs on the same task—including cross-algorithm
+//! comparisons—and never bleed into unrelated environments. When switching to
+//! an algorithm that logs different custom metrics on the same environment,
+//! use the viewer's "Reset to default blueprint" to refresh the cached layout
+//! to the newly loaded run's default. The entry beside it, "Reset to
 //! heuristic blueprint", gives the viewer's own layout instead.
 //!
 //! No blueprint is written for a run in which no trial reached an episode or
@@ -137,17 +147,44 @@
 //! nothing left to do keeps the earlier file; or for a run whose trials
 //! logged no metric. Without one, the viewer lays the run out itself.
 //!
-//! It has two limits:
+//! One remaining limit:
 //!
-//! - The viewer keeps one default blueprint per application ID, not per
-//!   recording, and every episodic run has the same application ID, as
-//!   every generation run has another. So of two sinks with different labels
-//!   on one run, or of two runs opened together, the blueprint loaded last is
-//!   the one in effect. Comparing two labels in one view is an edit the
-//!   researcher makes in the viewer.
 //! - Every environment gets a view for every metric any trial of the run
 //!   logged, so a metric that one environment never logged is an empty view
 //!   in that environment's tab.
+//!
+//! ## Comparing runs
+//!
+//! Two runs recorded on the same environment set with distinct `run_label`s
+//! share the same application ID, metric view origins, and deterministic grid
+//! and metric-view IDs, so they overlay in the viewer with no manual
+//! blueprint editing. Combine them into one recording ID with
+//! `rerun rrd route`, then append one run's blueprint in a second pass:
+//!
+//! ```sh
+//! rerun rrd route --recording-id compare runs/<run A>/*.rrd runs/<run B>/*.rrd -o compare.rrd
+//! rerun rrd route compare.rrd runs/<run A>/<label A>.rbl | rerun --bind 127.0.0.1 -
+//! ```
+//!
+//! The blueprint must be appended after `--recording-id`: when
+//! `--recording-id` is set on multiple inputs, `rerun rrd route` drops
+//! blueprint activation commands by design, whereas `rerun rrd route` with no
+//! `--recording-id` forwards every message verbatim—including the blueprint's
+//! `make_default: true, make_active: false` activation command—without
+//! decoding payloads.
+//!
+//! Three caveats apply:
+//!
+//! - **Distinct `run_label`s are required.** Two runs with the same label
+//!   share entity paths and collide in the combined recording.
+//! - **Algorithm-specific extra metrics.** Only metrics present in the chosen
+//!   `.rbl` (run A above) get pre-built views; extra metrics unique to run B
+//!   still appear in the recording and can be added in the viewer, or you can
+//!   attach run B's `.rbl` instead.
+//! - **Run B's frames and fans.** Frame views (`/env/<env>/<label>/<trial>`)
+//!   and fan views are scoped to the label of the chosen `.rbl`; run B's
+//!   frames and fans remain in the recording and can be added as views in the
+//!   viewer when needed.
 //!
 //! ## The cross-seed band
 //!
@@ -162,18 +199,19 @@
 //!
 //! cleaned as a trial file's name is. It is under the run's recording ID,
 //! so the viewer merges it into the run, and the open command's `*.rrd`
-//! takes it in. Each series has three lines, all grey and the mean the
-//! wider, which the legend names `mean of <n> seeds`:
+//! takes it in. Each series has three lines in a deterministic colour
+//! derived from `<run label>`, the mean the wider, named `<run label> mean
+//! (<n> seeds)`, `<run label> − sd` and `<run label> + sd` in the legend:
 //!
 //! ```text
-//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/mean
-//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/lo
-//! /metrics/<metric>[/<phase>]/<run label>/<environment>/band/hi
+//! /metrics/<metric>[/<phase>]/<environment>/<run label>/band/mean
+//! /metrics/<metric>[/<phase>]/<environment>/<run label>/band/lo
+//! /metrics/<metric>[/<phase>]/<environment>/<run label>/band/hi
 //! ```
 //!
-//! below the path every trial logs the metric under, so the band is drawn in
-//! the metric's view over the seeds, and kept apart from the trials, which
-//! are numbered. `lo` and `hi` are the mean less and plus one standard
+//! below the metric's view origin and grouped under the run label beside its
+//! trials, which are numbered, so overlaid runs keep their bands legible and
+//! distinct. `lo` and `hi` are the mean less and plus one standard
 //! deviation, the population one (divided by the number of seeds).
 //!
 //! - **An episodic trial's series** are on `step`, and seeds end their
@@ -201,8 +239,8 @@
 //!   several values at one time the last logged counts.
 //! - **Left out:** trials that errored, which would cut every span short,
 //!   the `env/` series of frames, which are a sample, by default of one
-//!   trial, and a fan's members (see [A fan](#a-fan)). The file's properties, under `/__properties/band/<run
-//!   label>/<environment>`, count both kinds of trial: `band_left_out` the
+//!   trial, and a fan's members (see [A fan](#a-fan)). The file's properties, under `/__properties/band/<environment>/<run
+//!   label>`, count both kinds of trial: `band_left_out` the
 //!   errored ones, and `band_seeds` the rest, the most any series averages.
 //! - **The band needs every trial's values.** An environment that has a
 //!   trial this process has no values of, one an earlier process ran before
@@ -219,7 +257,7 @@
 //! The band is the one statistic the sink computes. The files are ordinary
 //! rerun recordings, so any tool that reads them can compute others, such
 //! as an interquartile mean or a bootstrap interval: each seed's values are
-//! below `/metrics/<metric>[/<phase>]/<run label>/<environment>/<trial
+//! below `/metrics/<metric>[/<phase>]/<environment>/<run label>/<trial
 //! index>`, and the band's below `.../band/`, so a reader tells them apart
 //! by the numbered part.
 //!

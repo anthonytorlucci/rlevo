@@ -15,7 +15,8 @@ use crate::blueprint;
 use crate::fan::{self, FanView};
 use crate::registry::{self, RunState};
 use crate::trial::{
-    FrameView, TrialIdentity, TrialKind, TrialStream, env_name, file_safe, sequence,
+    FrameView, TrialIdentity, TrialKind, TrialStream, application_id, env_name, env_names,
+    file_safe, sequence,
 };
 
 /// Where a [`RerunSink`] writes and what it calls the run.
@@ -249,26 +250,31 @@ impl RerunSink {
     /// the run's directory, which for a resumed run holds the files of the
     /// earlier run too. `None` before any trial has ended.
     ///
-    /// When this run's blueprint was written, the open command sends the
-    /// trial files and the blueprint to the viewer on its standard input:
+    /// When this run's blueprint was written, the open command routes the
+    /// trial files and the blueprint through `rerun rrd route` into the viewer
+    /// on standard input:
     ///
     /// ```text
-    /// cat <run directory>/*.rrd <run directory>/<run label>.rbl | rerun --bind 127.0.0.1 -
+    /// rerun rrd route <run directory>/*.rrd <run directory>/<run label>.rbl | rerun --bind 127.0.0.1 -
     /// ```
     ///
     /// The pipe is what makes the layout apply. Given the same files as
     /// arguments, the viewer loads each through its local catalog, and the
     /// blueprint takes effect only if the catalog has registered it before
     /// the first recording starts to stream, which is a matter of timing.
-    /// One stream on standard input has no such order to lose.
+    /// One stream on standard input has no such order to lose. Without
+    /// `--recording-id`, `rerun rrd route` forwards every message without
+    /// decoding payloads and preserves the blueprint's default-not-active
+    /// activation command.
     ///
     /// When no blueprint was written (see the [crate docs](crate) for
     /// when), the command names the trial files as arguments and the viewer
     /// lays the run out itself. The blueprint is written at the suite's
     /// end, so instructions read before then do not name it. Each path is
     /// quoted for a POSIX shell when it needs to be; the `*.rrd` stays
-    /// outside the quotes, so the shell still expands it. The piped command
-    /// needs such a shell, for `cat` and the pipe.
+    /// outside the quotes, so the shell still expands it. On Windows
+    /// PowerShell, replace `<dir>/*.rrd` with `(Get-Item <dir>\*.rrd)` or
+    /// explicit file paths.
     ///
     /// A viewer is only sure to open recordings of versions next to its own,
     /// so the install commands name the version exactly. The viewer is told
@@ -282,11 +288,13 @@ impl RerunSink {
         let dir = self.run.as_ref()?.dir.display().to_string();
         let files = format!("{}/*.rrd", shell_quoted(&dir));
         let open = match &self.blueprint {
-            // One stream on standard input: as arguments, the viewer's
-            // catalog may register the blueprint after the first recording
-            // has started to stream, and then it applies no layout.
+            // One stream on standard input via `rerun rrd route`: as arguments,
+            // the viewer's catalog may register the blueprint after the first
+            // recording has started to stream, and then it applies no layout.
+            // Without `--recording-id`, `route` preserves the blueprint's
+            // `make_default: true, make_active: false` activation command.
             Some(blueprint) => format!(
-                "cat {files} {} | rerun --bind 127.0.0.1 -",
+                "rerun rrd route {files} {} | rerun --bind 127.0.0.1 -",
                 shell_quoted(&blueprint.display().to_string())
             ),
             None => format!("rerun --bind 127.0.0.1 {files}"),
@@ -375,6 +383,7 @@ impl RerunSink {
             return;
         };
         let label = &self.config.run_label;
+        let app_id = application_id(kind, &env_names(&self.env_ids));
         for (env_idx, env) in &series {
             let env_name = env_name(&self.env_ids, *env_idx).unwrap_or_else(|| {
                 report
@@ -428,6 +437,7 @@ impl RerunSink {
             }
             let file = BandFile {
                 kind,
+                app_id: &app_id,
                 run_id: &run.id,
                 label,
                 env_name: &env_name,
@@ -515,9 +525,8 @@ impl RerunSink {
         if self.written.is_empty() || self.env_ids.is_empty() || self.metric_names.is_empty() {
             return;
         }
-        let env_names: Vec<String> = (0..self.env_ids.len())
-            .filter_map(|index| env_name(&self.env_ids, index))
-            .collect();
+        let env_names = env_names(&self.env_ids);
+        let app_id = application_id(kind, &env_names);
         let label = &self.config.run_label;
         let path = run.dir.join(format!("{}.rbl", file_safe(label)));
         let fans = self.with_earlier_fans(report);
@@ -536,6 +545,7 @@ impl RerunSink {
         match blueprint::write(
             &path,
             kind,
+            &app_id,
             label,
             &env_names,
             &self.metric_names,
@@ -600,6 +610,7 @@ impl Reporter for RerunSink {
         let Some(run) = &self.run else {
             return;
         };
+        let suite_envs = env_names(&self.env_ids);
         let identity = TrialIdentity {
             run_id: run.id.clone(),
             suite: self.suite.clone(),
@@ -608,6 +619,7 @@ impl Reporter for RerunSink {
             // environment there: the trial's own ID stands, unchanged.
             env_name: env_name(&self.env_ids, trial.key.env_idx)
                 .unwrap_or_else(|| trial.env_id.clone()),
+            suite_envs,
             env_id: trial.env_id.clone(),
             env_idx: trial.key.env_idx,
             trial_idx: trial.key.trial_idx,
@@ -697,7 +709,7 @@ impl Reporter for RerunSink {
         }
     }
 
-    /// Logs the frame below the trial's frame root, `/env/<label>/<env>/<trial
+    /// Logs the frame below the trial's frame root, `/env/<env>/<label>/<trial
     /// index>`, and its reward, reward components and scalar parts as series
     /// under `/metrics/env/`. Frames come only from episodic trials.
     fn on_frame(&mut self, trial: &TrialInfo, frame: &Frame<'_>) {

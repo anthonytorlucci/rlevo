@@ -123,8 +123,8 @@ fn sweep<E: Environment + SceneSource>(
     let entities = recorded.entities();
     for (part, primitive) in scene.parts().filter(|(_, p)| !is_empty(p)) {
         let entity = match primitive {
-            Primitive::Scalar { .. } => format!("/metrics/env/{part}/ppo/{name}/0"),
-            _ => format!("/env/ppo/{name}/0/{part}"),
+            Primitive::Scalar { .. } => format!("/metrics/env/{part}/{name}/ppo/0"),
+            _ => format!("/env/{name}/ppo/0/{part}"),
         };
         assert!(
             entities.contains(&path(&entity).to_string()),

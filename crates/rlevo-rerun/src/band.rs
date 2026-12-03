@@ -30,7 +30,11 @@ use std::path::Path;
 
 use rerun::{EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
 
-use crate::trial::{Kept, Rows, SeriesKey, TrialKind, batching, metric_origin};
+use crate::frame;
+use crate::trial::{
+    FNV1A_OFFSET, Kept, Rows, SeriesKey, TrialKind, batching, fnv1a_64, metric_label_root,
+    rerun_app_id,
+};
 
 /// Each series, and each trial's rows of it, by trial index.
 type BySeries = BTreeMap<SeriesKey, BTreeMap<usize, Rows>>;
@@ -258,26 +262,29 @@ pub(crate) fn aligned<S: AsRef<[(i64, f64)]>>(seeds: &[S]) -> Vec<Point> {
         .collect()
 }
 
-/// The band's three series below a metric's origin, each its path's last
-/// part, its name in the legend and its line width. One colour for all
-/// three, the mean the wider. The mean's name is completed with the number
-/// of seeds the series averages.
-const LINES: [(&str, &str, f32); 3] = [
-    ("mean", "mean of", 2.5),
-    ("lo", "mean − sd", 1.0),
-    ("hi", "mean + sd", 1.0),
-];
+/// The band's three series below a label's root, each its path's last part
+/// and its line width. One colour for all three (derived from the run
+/// label), the mean the wider.
+const LINES: [(&str, f32); 3] = [("mean", 2.5), ("lo", 1.0), ("hi", 1.0)];
 
-/// Tableau 10's grey, `#7f7f7f`: the band's colour. rerun colours the
-/// seeds itself.
-fn grey() -> rerun::Color {
-    rerun::Color::from_rgb(0x7f, 0x7f, 0x7f)
+/// Deterministic band hue derived from `label`, so overlaid runs with
+/// different run labels remain distinguishable in the same chart.
+pub(crate) fn label_colour(label: &str) -> rerun::Color {
+    // SplitMix64 finalizer gives strong bit avalanche on short labels like
+    // `"ppo"` vs `"sac"` before taking modulo 10.
+    let mut z = fnv1a_64(FNV1A_OFFSET, &[label]);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let index = usize::try_from(z % 10).unwrap_or(0);
+    frame::colour(index)
 }
 
 /// One environment's band file, and what it says about the band.
 #[derive(Debug)]
 pub(crate) struct BandFile<'a> {
     pub(crate) kind: TrialKind,
+    pub(crate) app_id: &'a str,
     pub(crate) run_id: &'a str,
     pub(crate) label: &'a str,
     pub(crate) env_name: &'a str,
@@ -335,16 +342,17 @@ pub(crate) fn env_bands<'a>(
         .collect()
 }
 
-/// `/metrics/<metric>[/<phase>]/<label>/<env>/band/<line>`: inside the view
-/// rooted at the metric's origin, beside the trials' numeric indices.
+/// `/metrics/<metric>[/<phase>]/<env>/<label>/band/<line>`: inside the view
+/// rooted at the metric's origin (`/metrics/<metric>[/<phase>]/<env>`),
+/// grouped under the run label beside its trials' numeric indices.
 pub(crate) fn line_path(
-    label: &str,
     env_name: &str,
+    label: &str,
     metric: &str,
     phase: Option<&str>,
     line: &str,
 ) -> EntityPath {
-    metric_origin(label, env_name, metric, phase).join(&EntityPath::new(vec![
+    metric_label_root(env_name, label, metric, phase).join(&EntityPath::new(vec![
         EntityPathPart::new("band"),
         EntityPathPart::new(line),
     ]))
@@ -362,13 +370,14 @@ pub(crate) fn write(
     file: &BandFile<'_>,
     bands: &[Band<'_>],
 ) -> Result<u64, rerun::RecordingStreamError> {
-    let stream = RecordingStreamBuilder::new(file.kind.application_id())
+    let stream = RecordingStreamBuilder::new(rerun_app_id(file.app_id))
         .recording_id(file.run_id)
         .batcher_config(batching())
         .save(path)?;
     // The wall clock would make two runs of one seed differ.
     stream.set_log_time_enabled(false);
     let timeline = file.kind.band_timeline();
+    let colour = label_colour(file.label);
     let mut refused = 0_u64;
     let mut check = |ok: bool| {
         if !ok {
@@ -376,15 +385,15 @@ pub(crate) fn write(
         }
     };
     for band in bands {
-        for (line, name, width) in LINES {
-            let entity = line_path(file.label, file.env_name, band.metric, band.phase, line);
-            let name = if line == "mean" {
-                format!("{name} {} seeds", band.seeds)
-            } else {
-                name.to_string()
+        for (line, width) in LINES {
+            let entity = line_path(file.env_name, file.label, band.metric, band.phase, line);
+            let name = match line {
+                "mean" => format!("{} mean ({} seeds)", file.label, band.seeds),
+                "lo" => format!("{} − sd", file.label),
+                _ => format!("{} + sd", file.label),
             };
             let style = rerun::SeriesLines::new()
-                .with_colors([grey()])
+                .with_colors([colour])
                 .with_widths([width])
                 .with_names([name])
                 .with_aggregation_policy(rerun::components::AggregationPolicy::MinMax);
@@ -413,8 +422,8 @@ pub(crate) fn write(
     // Under a name of the band's own, as a trial's are under the trial's.
     let properties = EntityPath::properties().join(&EntityPath::new(vec![
         EntityPathPart::new("band"),
-        EntityPathPart::new(file.label),
         EntityPathPart::new(file.env_name),
+        EntityPathPart::new(file.label),
     ]));
     check(stream.log_static(properties, &values).is_ok());
     check(stream.flush_blocking().is_ok());
@@ -670,5 +679,18 @@ mod tests {
             assert_eq!(x.at, y.at);
             assert!((x.mean - y.mean).abs() < 1e-12 && (x.sd - y.sd).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn label_colour_is_deterministic_and_distinguishes_common_labels() {
+        assert_eq!(label_colour("ppo"), label_colour("ppo"));
+        let unique: BTreeSet<[u8; 4]> = ["ppo", "sac", "dqn", "cmaes", "ga"]
+            .into_iter()
+            .map(|l| label_colour(l).to_array())
+            .collect();
+        assert!(
+            unique.len() >= 3,
+            "common algorithm labels should spread across the palette: {unique:?}"
+        );
     }
 }

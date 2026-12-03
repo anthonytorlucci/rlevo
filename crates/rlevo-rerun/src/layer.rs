@@ -18,7 +18,7 @@ use crate::registry;
 ///
 /// It reads events at [`UPDATE_TARGET`] and no others. Of such an event,
 /// every numeric field is a metric, logged at
-/// `/metrics/<field name>/<run label>/<environment>/<trial>`; `step`, when
+/// `/metrics/<field name>/<environment>/<run label>/<trial>`; `step`, when
 /// present, is the trial's step count and not a metric; anything that is not
 /// a number is left out. No list of names is consulted, so a statistic an
 /// outside learner logs is recorded as the workspace's own are. Each value

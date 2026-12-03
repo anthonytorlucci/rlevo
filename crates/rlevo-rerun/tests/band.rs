@@ -150,7 +150,7 @@ fn an_episodic_band_is_the_mean_of_the_lines_at_a_grid_step() {
 
     let rec = read(&band_file(dir.path(), 0, "env"));
     let line =
-        |name: &str| rec.series(&path(&format!("/metrics/loss/ppo/env/band/{name}")), "step");
+        |name: &str| rec.series(&path(&format!("/metrics/loss/env/ppo/band/{name}")), "step");
     let mean = line("mean");
     assert_eq!(
         mean.iter().map(|r| r.0).collect::<Vec<_>>(),
@@ -162,7 +162,7 @@ fn an_episodic_band_is_the_mean_of_the_lines_at_a_grid_step() {
     assert!(close(at5(&line("lo")), 4.0 - sd));
     assert!(close(at5(&line("hi")), 4.0 + sd));
     assert_eq!(
-        rec.timelines(&path("/metrics/loss/ppo/env/band/mean")),
+        rec.timelines(&path("/metrics/loss/env/ppo/band/mean")),
         ["step".to_string()].into(),
         "on step alone"
     );
@@ -172,16 +172,16 @@ fn an_episodic_band_is_the_mean_of_the_lines_at_a_grid_step() {
     assert_eq!(rec.application_id, trial.application_id);
     assert_eq!(rec.recording_id, RUN_ID);
 
-    let props = path("/__properties/band/ppo/env");
+    let props = path("/__properties/band/env/ppo");
     assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("3"));
     assert_eq!(rec.text(&props, "band_left_out").as_deref(), Some("0"));
     assert_eq!(rec.text(&props, "env_id").as_deref(), Some("env"));
     assert_eq!(
-        legend(&rec, "/metrics/loss/ppo/env/band/mean"),
-        ["mean of 3 seeds"]
+        legend(&rec, "/metrics/loss/env/ppo/band/mean"),
+        ["ppo mean (3 seeds)"]
     );
-    assert_eq!(legend(&rec, "/metrics/loss/ppo/env/band/lo"), ["mean − sd"]);
-    assert_eq!(legend(&rec, "/metrics/loss/ppo/env/band/hi"), ["mean + sd"]);
+    assert_eq!(legend(&rec, "/metrics/loss/env/ppo/band/lo"), ["ppo − sd"]);
+    assert_eq!(legend(&rec, "/metrics/loss/env/ppo/band/hi"), ["ppo + sd"]);
     assert_eq!(rec.text(&props, "run_id").as_deref(), Some(RUN_ID));
 }
 
@@ -200,12 +200,12 @@ fn a_generation_band_is_the_mean_at_each_generation() {
     run.end();
 
     let rec = read(&band_file(dir.path(), 0, "sphere"));
-    let entity = path("/metrics/loss/ppo/sphere/band/mean");
+    let entity = path("/metrics/loss/sphere/ppo/band/mean");
     let mean = rec.series(&entity, "generation");
     assert_eq!(mean.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 3]);
     assert!(close(mean[0].1, 3.0) && close(mean[1].1, 5.0), "{mean:?}");
     assert_eq!(rec.timelines(&entity), ["generation".to_string()].into());
-    let hi = rec.series(&path("/metrics/loss/ppo/sphere/band/hi"), "generation");
+    let hi = rec.series(&path("/metrics/loss/sphere/ppo/band/hi"), "generation");
     assert!(close(hi[1].1, 5.0 + (8.0_f64 / 3.0).sqrt()), "{hi:?}");
 }
 
@@ -225,14 +225,14 @@ fn an_errored_trial_is_left_out() {
     run.end();
 
     let rec = read(&band_file(dir.path(), 0, "env"));
-    let mean = rec.series(&path("/metrics/loss/ppo/env/band/mean"), "step");
+    let mean = rec.series(&path("/metrics/loss/env/ppo/band/mean"), "step");
     assert_eq!(
         mean.last().map(|r| r.0),
         Some(100),
         "the errored trial's end is not the span's"
     );
     assert!(mean.iter().all(|r| close(r.1, 2.0)), "{mean:?}");
-    let props = path("/__properties/band/ppo/env");
+    let props = path("/__properties/band/env/ppo");
     assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("2"));
     assert_eq!(rec.text(&props, "band_left_out").as_deref(), Some("1"));
 }
@@ -315,7 +315,7 @@ fn frame_rows_have_no_band_and_the_band_is_in_the_views() {
     let rec = read(&band_file(dir.path(), 0, "env"));
     let entities = rec.entities();
     assert!(
-        entities.contains("/metrics/loss/ppo/env/band/mean"),
+        entities.contains("/metrics/loss/env/ppo/band/mean"),
         "{entities:?}"
     );
     assert!(
@@ -371,7 +371,7 @@ fn a_real_run_writes_a_band_within_its_seeds() {
     let file = dir.path().join(run_id).join("alt.0-cartpole.band.rrd");
     let band = read(&file);
     let mean = band.series(
-        &path("/metrics/episode_return/train/alt/cartpole/band/mean"),
+        &path("/metrics/episode_return/train/cartpole/alt/band/mean"),
         "step",
     );
     assert!(mean.len() > 10, "{mean:?}");
@@ -379,7 +379,7 @@ fn a_real_run_writes_a_band_within_its_seeds() {
         .flat_map(|idx| {
             read(&trial_file(dir.path(), run_id, "alt", 0, "cartpole", idx))
                 .series(
-                    &path(&format!("/metrics/episode_return/train/alt/cartpole/{idx}")),
+                    &path(&format!("/metrics/episode_return/train/cartpole/alt/{idx}")),
                     "step",
                 )
                 .into_iter()
@@ -393,14 +393,14 @@ fn a_real_run_writes_a_band_within_its_seeds() {
         "{mean:?} outside {least}..={most}"
     );
     let eval = band.series(
-        &path("/metrics/episode_return/eval/alt/cartpole/band/mean"),
+        &path("/metrics/episode_return/eval/cartpole/alt/band/mean"),
         "step",
     );
     assert!(
         eval.first().is_some_and(|r| r.0 >= 400),
         "evaluation starts after training: {eval:?}"
     );
-    let props = path("/__properties/band/alt/cartpole");
+    let props = path("/__properties/band/cartpole/alt");
     assert_eq!(band.text(&props, "band_seeds").as_deref(), Some("3"));
 }
 
@@ -425,7 +425,7 @@ fn the_order_trials_end_in_moves_no_bit() {
         }
         run.end();
         let rec = read(&band_file(dir.path(), 0, "env"));
-        let mean = rec.series(&path("/metrics/loss/ppo/env/band/hi"), "step");
+        let mean = rec.series(&path("/metrics/loss/env/ppo/band/hi"), "step");
         bands.push(
             mean.into_iter()
                 .map(|(at, v)| (at, v.to_bits()))
@@ -496,7 +496,7 @@ fn a_checkpointed_errored_trial_is_left_out() {
     run.trial((0, "env"), 2, &[(0, 3.0), (5, 3.0)], How::Episodes);
     run.end();
     let rec = read(&band_file(dir.path(), 0, "env"));
-    let props = path("/__properties/band/ppo/env");
+    let props = path("/__properties/band/env/ppo");
     assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("2"));
     assert_eq!(rec.text(&props, "band_left_out").as_deref(), Some("1"));
 }
@@ -516,7 +516,7 @@ fn a_kindless_errored_trial_is_counted_as_left_out() {
     run.trial((0, "env"), 2, &[(0, 3.0), (5, 3.0)], How::Episodes);
     run.end();
     let rec = read(&band_file(dir.path(), 0, "env"));
-    let props = path("/__properties/band/ppo/env");
+    let props = path("/__properties/band/env/ppo");
     assert_eq!(rec.text(&props, "band_left_out").as_deref(), Some("1"));
     assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("2"));
 }
@@ -540,11 +540,11 @@ fn a_seed_with_no_finite_value_is_not_averaged() {
     );
     run.end();
     let rec = read(&band_file(dir.path(), 0, "env"));
-    let mean = rec.series(&path("/metrics/loss/ppo/env/band/mean"), "step");
+    let mean = rec.series(&path("/metrics/loss/env/ppo/band/mean"), "step");
     assert!(mean.iter().all(|r| close(r.1, 2.0)), "{mean:?}");
     assert_eq!(
-        legend(&rec, "/metrics/loss/ppo/env/band/mean"),
-        ["mean of 2 seeds"]
+        legend(&rec, "/metrics/loss/env/ppo/band/mean"),
+        ["ppo mean (2 seeds)"]
     );
 }
 
@@ -565,7 +565,7 @@ fn environments_are_named_as_the_trials_name_them() {
     run.end();
     for (idx, name, id) in [(0, "0-a", "a"), (1, "1-a", "a"), (2, "extra", "extra")] {
         let rec = read(&band_file(dir.path(), idx, id));
-        let entity = format!("/metrics/loss/ppo/{name}/band/mean");
+        let entity = format!("/metrics/loss/{name}/ppo/band/mean");
         assert!(rec.entities().contains(&entity), "{:?}", rec.entities());
     }
 }
@@ -603,12 +603,12 @@ fn a_new_run_forgets_an_abandoned_ones_values() {
     run.trial((0, "env"), 1, &[(0, 3.0), (20, 3.0)], How::Episodes);
     run.end();
     let rec = read(&band_file(dir.path(), 0, "env"));
-    let mean = rec.series(&path("/metrics/loss/ppo/env/band/mean"), "step");
+    let mean = rec.series(&path("/metrics/loss/env/ppo/band/mean"), "step");
     assert!(
         !mean.is_empty() && mean.iter().all(|r| close(r.1, 2.0)),
         "{mean:?}"
     );
-    let props = path("/__properties/band/ppo/env");
+    let props = path("/__properties/band/env/ppo");
     assert_eq!(rec.text(&props, "band_seeds").as_deref(), Some("2"));
 }
 
@@ -632,4 +632,63 @@ fn a_stale_band_is_removed_when_no_band_is_left() {
     again.trial((0, "env"), 1, &[(0, 3.0)], How::Errors);
     again.end();
     assert!(!file.exists(), "a band of one seed is no band");
+}
+
+/// Every colour a band line entity holds, as packed RGBA.
+fn band_colours(rec: &common::Recorded, entity: &str) -> Vec<u32> {
+    let entity = path(entity);
+    let component = rerun::SeriesLines::descriptor_colors().component;
+    rec.store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_slices::<u32>(component)
+                .flat_map(<[_]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Two runs with different labels get label-prefixed legends and distinct
+/// deterministic band hues so overlaid bands stay legible.
+#[test]
+fn two_labels_get_prefixed_legends_and_distinct_band_colours() {
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let record = |label: &str| {
+        let sink = RerunSink::new(RerunConfig::new(dir.path(), label)).expect("a sink");
+        let mut run = Run::on(sink, &["env"], 2);
+        run.trial((0, "env"), 0, &[(0, 1.0), (5, 1.0)], How::Episodes);
+        run.trial((0, "env"), 1, &[(0, 3.0), (5, 3.0)], How::Episodes);
+        run.end();
+        read(
+            &dir.path()
+                .join(RUN_ID)
+                .join(format!("{label}.0-env.band.rrd")),
+        )
+    };
+
+    let ppo = record("ppo");
+    let sac = record("sac");
+    assert_eq!(
+        legend(&ppo, "/metrics/loss/env/ppo/band/mean"),
+        ["ppo mean (2 seeds)"]
+    );
+    assert_eq!(
+        legend(&sac, "/metrics/loss/env/sac/band/mean"),
+        ["sac mean (2 seeds)"]
+    );
+    assert_eq!(legend(&sac, "/metrics/loss/env/sac/band/lo"), ["sac − sd"]);
+    assert_eq!(legend(&sac, "/metrics/loss/env/sac/band/hi"), ["sac + sd"]);
+
+    let ppo_mean = band_colours(&ppo, "/metrics/loss/env/ppo/band/mean");
+    let ppo_lo = band_colours(&ppo, "/metrics/loss/env/ppo/band/lo");
+    let sac_mean = band_colours(&sac, "/metrics/loss/env/sac/band/mean");
+    assert_eq!(ppo_mean.len(), 1);
+    assert_eq!(ppo_mean, ppo_lo, "all three lines of one band share a hue");
+    assert_eq!(sac_mean.len(), 1);
+    assert_ne!(ppo_mean, sac_mean, "two labels get distinct band hues");
 }

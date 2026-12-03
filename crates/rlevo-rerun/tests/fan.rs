@@ -110,7 +110,7 @@ fn each_trial_gets_a_fan_and_a_member_no_view_or_band() {
         assert_eq!(views.len(), 1, "{layout:#?}");
         let expected: Vec<String> = MEMBERS
             .iter()
-            .map(|m| format!("+ /metrics/ea/fitness/{m}/ppo/sphere/{idx}"))
+            .map(|m| format!("+ /metrics/ea/fitness/{m}/sphere/ppo/{idx}"))
             .collect();
         assert_eq!(views[0].contents, expected);
         assert_eq!(views[0].origin, "/metrics/ea/fitness");
@@ -126,7 +126,7 @@ fn each_trial_gets_a_fan_and_a_member_no_view_or_band() {
 
     let band = read(&dir.path().join(RUN_ID).join("ppo.0-sphere.band.rrd"));
     let entities = band.entities();
-    assert!(entities.contains("/metrics/ea/best_fitness/ppo/sphere/band/mean"));
+    assert!(entities.contains("/metrics/ea/best_fitness/sphere/ppo/band/mean"));
     assert!(
         !entities
             .iter()
@@ -148,9 +148,9 @@ fn a_partial_family_lists_what_it_logged() {
     assert_eq!(
         views[0].contents,
         [
-            "+ /metrics/x/q25/ppo/env/0",
-            "+ /metrics/x/median/ppo/env/0",
-            "+ /metrics/x/q75/ppo/env/0",
+            "+ /metrics/x/q25/env/ppo/0",
+            "+ /metrics/x/median/env/ppo/0",
+            "+ /metrics/x/q75/env/ppo/0",
         ]
     );
 }
@@ -190,7 +190,7 @@ fn a_fans_members_are_styled_as_one() {
         ("q75", "q75", 1.5),
         ("whisker_hi", "whisker", 1.0),
     ] {
-        let entity = path(&format!("/metrics/ea/fitness/{m}/ppo/env/1"));
+        let entity = path(&format!("/metrics/ea/fitness/{m}/env/ppo/1"));
         let names = common::frame_strings(
             &rec,
             &entity,
@@ -205,7 +205,7 @@ fn a_fans_members_are_styled_as_one() {
     assert_eq!(seen.len(), 5);
     assert!(seen.iter().all(|c| *c == seen[0]), "one colour: {seen:?}");
     let other = read(&trial_file(dir.path(), RUN_ID, "ppo", 0, "env", 0));
-    let first = colours(&other, &path("/metrics/ea/fitness/median/ppo/env/0"));
+    let first = colours(&other, &path("/metrics/ea/fitness/median/env/ppo/0"));
     assert_ne!(first, [seen[0]], "another trial, another colour");
 }
 
@@ -298,7 +298,7 @@ fn a_real_generation_run_draws_its_fans() {
         .iter()
         .map(|m| {
             rec.series(
-                &path(&format!("/metrics/ea/fitness/{m}/ga/sphere/0")),
+                &path(&format!("/metrics/ea/fitness/{m}/sphere/ga/0")),
                 "generation",
             )
         })

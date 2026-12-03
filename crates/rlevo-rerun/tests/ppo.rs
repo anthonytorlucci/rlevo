@@ -116,12 +116,16 @@ fn ppo_updates_are_recorded_per_trial() {
     assert_eq!(policy_loss.len(), 1, "{layout:#?}");
     for trial in &report.trials {
         let entity = path(&format!(
-            "/metrics/rl/policy_loss/ppo/cartpole/{}",
+            "/metrics/rl/policy_loss/cartpole/ppo/{}",
             trial.key.trial_idx
         ));
         assert_eq!(
             policy_loss[0].origin,
-            entity.parent().expect("a parent").to_string()
+            entity
+                .parent()
+                .and_then(|label| label.parent())
+                .expect("a metric origin")
+                .to_string()
         );
     }
     assert_views_match_data(&layout, &dir.path().join(run_id));
@@ -132,7 +136,7 @@ fn ppo_updates_are_recorded_per_trial() {
         let idx = trial.key.trial_idx;
         let run_id = report.run_id.as_deref().expect("a run has an ID");
         let rec = read(&trial_file(dir.path(), run_id, "ppo", 0, "cartpole", idx));
-        let of = |name: &str| path(&format!("/metrics/rl/{name}/ppo/cartpole/{idx}"));
+        let of = |name: &str| path(&format!("/metrics/rl/{name}/cartpole/ppo/{idx}"));
 
         for name in per_update {
             let rows = rec.series(&of(name), "update");

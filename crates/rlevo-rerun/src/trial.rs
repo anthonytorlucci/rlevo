@@ -58,7 +58,7 @@ pub(crate) enum TrialKind {
 
 impl TrialKind {
     // No dots: rerun turns them into hyphens.
-    pub(crate) fn application_id(self) -> &'static str {
+    pub(crate) fn prefix(self) -> &'static str {
         match self {
             Self::Episodic => "rlevo-episodic",
             Self::Generation => "rlevo-generation",
@@ -75,6 +75,67 @@ impl TrialKind {
     }
 }
 
+/// FNV-1a 64-bit hash over `parts`, separated by `0xff` so two splittings of
+/// the same bytes do not collide.
+pub(crate) fn fnv1a_64(mut state: u64, parts: &[&str]) -> u64 {
+    for part in parts {
+        for byte in part.bytes().chain([0xff]) {
+            state = (state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    state
+}
+
+/// FNV-1a 64-bit offset basis.
+pub(crate) const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Maximum length of a generated application ID. Well below rerun's own
+/// 180-byte `EntryName` limit so the viewer never truncates or migrates it.
+const MAX_APP_ID_BYTES: usize = 64;
+
+/// Resolved environment names for a suite's `env_ids`, in suite order.
+pub(crate) fn env_names(env_ids: &[String]) -> Vec<String> {
+    (0..env_ids.len())
+        .filter_map(|index| env_name(env_ids, index))
+        .collect()
+}
+
+/// The application ID for a run of `kind` over `env_names`: scoped by trial
+/// kind and environment set so viewer layout edits persist across runs on
+/// the same task (including cross-algorithm comparisons) and never bleed
+/// across different environments.
+///
+/// Uses `:` as separator and [`file_safe`] segments (ASCII alphanumeric,
+/// `_`, `-`), which rerun accepts verbatim with no migration or warning.
+/// Long names fall back to a bounded prefix or count with an 8-hex FNV-1a
+/// digest of the full environment list.
+pub(crate) fn application_id(kind: TrialKind, env_names: &[String]) -> String {
+    let prefix = kind.prefix();
+    if env_names.is_empty() {
+        return prefix.to_string();
+    }
+    let safe: Vec<String> = env_names.iter().map(|name| file_safe(name)).collect();
+    let candidate = format!("{prefix}:{}", safe.join(":"));
+    if candidate.len() <= MAX_APP_ID_BYTES {
+        return candidate;
+    }
+    let refs: Vec<&str> = env_names.iter().map(String::as_str).collect();
+    let digest = (fnv1a_64(FNV1A_OFFSET, &refs) & 0xffff_ffff) as u32;
+    if safe.len() == 1 {
+        // Reserve `:{trunc}-{8hex}` within `MAX_APP_ID_BYTES`.
+        let budget = MAX_APP_ID_BYTES.saturating_sub(prefix.len() + 1 + 9);
+        let trunc = &safe[0][..safe[0].len().min(budget)];
+        format!("{prefix}:{trunc}-{digest:08x}")
+    } else {
+        format!("{prefix}:{}-envs-{digest:08x}", safe.len())
+    }
+}
+
+/// Converts a formatted application ID into rerun's [`rerun::ApplicationId`].
+pub(crate) fn rerun_app_id(app_id: &str) -> rerun::ApplicationId {
+    rerun::ApplicationId::new_or_unknown(app_id)
+}
+
 /// What names a trial inside a run, and the run it belongs to.
 #[derive(Debug, Clone)]
 pub(crate) struct TrialIdentity {
@@ -86,6 +147,9 @@ pub(crate) struct TrialIdentity {
     /// has that ID more than once, `<environment index>-<ID>`, so two
     /// environments under one ID do not log to one path.
     pub(crate) env_name: String,
+    /// The suite's resolved environment names, in order: scopes the run's
+    /// application ID.
+    pub(crate) suite_envs: Vec<String>,
     pub(crate) env_idx: usize,
     pub(crate) trial_idx: usize,
     pub(crate) seed: u64,
@@ -234,20 +298,15 @@ pub(crate) fn env_name(env_ids: &[String], index: usize) -> Option<String> {
     })
 }
 
-/// `/metrics/<metric>[/<phase>]/<label>/<env name>`: where every trial of
-/// one environment logs `metric`, less the trial index that ends each
-/// trial's own path ([`TrialStream::metric_path`]).
+/// `/metrics/<metric>[/<phase>]/<env name>`: where a time-series view for
+/// one environment's metric is rooted, so every run label and trial of that
+/// environment overlays in the same chart.
 ///
 /// A `/` in the metric name stays hierarchy, so `rl/` and `ea/` metrics
 /// group as subtrees; empty parts are dropped, and a name with no parts is
-/// `unnamed`. The label, the environment's name (see [`env_name`]) and the
-/// phase are free text, one part each, which rerun escapes.
-pub(crate) fn metric_origin(
-    label: &str,
-    env_name: &str,
-    metric: &str,
-    phase: Option<&str>,
-) -> EntityPath {
+/// `unnamed`. The environment's name (see [`env_name`]) and the phase are
+/// free text, one part each, which rerun escapes.
+pub(crate) fn metric_origin(env_name: &str, metric: &str, phase: Option<&str>) -> EntityPath {
     let mut parts = vec![EntityPathPart::new("metrics")];
     let named = parts.len();
     parts.extend(
@@ -260,19 +319,29 @@ pub(crate) fn metric_origin(
         parts.push(EntityPathPart::new("unnamed"));
     }
     parts.extend(phase.map(EntityPathPart::new));
-    parts.push(EntityPathPart::new(label));
     parts.push(EntityPathPart::new(env_name));
     EntityPath::new(parts)
 }
 
-/// `/env/<label>/<env name>/<trial idx>`: where one trial's frames are
-/// drawn, each part below it. The label and the environment's name are free
+/// `/metrics/<metric>[/<phase>]/<env name>/<label>`: where one run label's
+/// trials and cross-seed band for `metric` live below [`metric_origin`].
+pub(crate) fn metric_label_root(
+    env_name: &str,
+    label: &str,
+    metric: &str,
+    phase: Option<&str>,
+) -> EntityPath {
+    metric_origin(env_name, metric, phase).join(&EntityPath::new(vec![EntityPathPart::new(label)]))
+}
+
+/// `/env/<env name>/<label>/<trial idx>`: where one trial's frames are
+/// drawn, each part below it. The environment's name and the label are free
 /// text, one part each, which rerun escapes.
-pub(crate) fn frame_origin(label: &str, env_name: &str, trial_idx: usize) -> EntityPath {
+pub(crate) fn frame_origin(env_name: &str, label: &str, trial_idx: usize) -> EntityPath {
     EntityPath::new(vec![
         EntityPathPart::new("env"),
-        EntityPathPart::new(label),
         EntityPathPart::new(env_name),
+        EntityPathPart::new(label),
         EntityPathPart::new(trial_idx.to_string()),
     ])
 }
@@ -430,9 +499,10 @@ impl TrialStream {
     }
 
     fn open(&self, kind: TrialKind) -> Option<RecordingStream> {
+        let app_id = application_id(kind, &self.identity.suite_envs);
         // `save` replaces a file already there, which is what a resumed run's
         // pending trial wants.
-        let stream = RecordingStreamBuilder::new(kind.application_id())
+        let stream = RecordingStreamBuilder::new(rerun_app_id(&app_id))
             .recording_id(self.identity.run_id.as_str())
             .batcher_config(batching())
             .save(&self.path);
@@ -481,24 +551,24 @@ impl TrialStream {
         }
     }
 
-    /// The trial's own tail of a path: run label, environment, trial index.
+    /// The trial's own tail of a path: environment, run label, trial index.
     /// Free text is one part each, which rerun escapes; the index, not the
     /// seed, names the trial. The environment is its name in paths
     /// ([`TrialIdentity::env_name`]).
     fn tail(&self) -> [EntityPathPart; 3] {
         [
-            EntityPathPart::new(self.identity.label.as_str()),
             EntityPathPart::new(self.identity.env_name.as_str()),
+            EntityPathPart::new(self.identity.label.as_str()),
             EntityPathPart::new(self.identity.trial_idx.to_string()),
         ]
     }
 
-    /// `/metrics/<metric>[/<phase>]/<label>/<env>/<idx>`: the metric's
-    /// origin ([`metric_origin`]) joined with the trial index, so the two
-    /// cannot disagree.
+    /// `/metrics/<metric>[/<phase>]/<env>/<label>/<idx>`: the label's root
+    /// ([`metric_label_root`]) joined with the trial index, so the path and
+    /// the view's origin ([`metric_origin`]) cannot disagree.
     fn metric_path(&self, metric: &str, phase: Option<&str>) -> EntityPath {
         let id = &self.identity;
-        metric_origin(&id.label, &id.env_name, metric, phase).join(&EntityPath::new(vec![
+        metric_label_root(&id.env_name, &id.label, metric, phase).join(&EntityPath::new(vec![
             EntityPathPart::new(id.trial_idx.to_string()),
         ]))
     }
@@ -708,10 +778,10 @@ impl TrialStream {
         }
     }
 
-    /// The trial's frame root, `/env/<label>/<env name>/<trial idx>`.
+    /// The trial's frame root, `/env/<env name>/<label>/<trial idx>`.
     fn frame_root(&self) -> EntityPath {
         let id = &self.identity;
-        frame_origin(&id.label, &id.env_name, id.trial_idx)
+        frame_origin(&id.env_name, &id.label, id.trial_idx)
     }
 
     /// The view the trial's frames want in the blueprint, when it drew any.
@@ -761,7 +831,7 @@ impl TrialStream {
         self.check(stream.log(path, what));
     }
 
-    /// Logs a timeless text entry at `/status/<label>/<env>/<idx>`.
+    /// Logs a timeless text entry at `/status/<env>/<label>/<idx>`.
     pub(crate) fn log_status(&self, stream: &RecordingStream, text: &str) {
         self.check(stream.log_static(self.rooted(&["status"]), &rerun::TextDocument::new(text)));
     }
@@ -804,6 +874,7 @@ mod tests {
             label: label.to_string(),
             env_id: env_name.to_string(),
             env_name: env_name.to_string(),
+            suite_envs: vec![env_name.to_string()],
             env_idx: 0,
             trial_idx,
             seed: 7,
@@ -814,56 +885,126 @@ mod tests {
     #[test]
     fn a_nested_metric_is_one_part_per_segment() {
         assert_eq!(
-            metric_origin("ppo", "cartpole", "rl/policy_loss", None),
-            path(&["metrics", "rl", "policy_loss", "ppo", "cartpole"])
+            metric_origin("cartpole", "rl/policy_loss", None),
+            path(&["metrics", "rl", "policy_loss", "cartpole"])
         );
     }
 
     #[test]
-    fn a_phase_sits_between_the_metric_and_the_label() {
+    fn a_phase_sits_between_the_metric_and_the_environment() {
         assert_eq!(
-            metric_origin("ppo", "cartpole", "episode_return", Some("eval")),
-            path(&["metrics", "episode_return", "eval", "ppo", "cartpole"])
+            metric_origin("cartpole", "episode_return", Some("eval")),
+            path(&["metrics", "episode_return", "eval", "cartpole"])
         );
     }
 
     #[test]
     fn free_text_is_one_part_each() {
-        let origin = metric_origin("my run/a", "env 1/b", "loss", Some("train"));
+        let origin = metric_origin("env 1/b", "loss", Some("train"));
+        assert_eq!(origin, path(&["metrics", "loss", "train", "env 1/b"]));
+        assert_eq!(origin.len(), 4);
+
+        let labeled = metric_label_root("env 1/b", "my run/a", "loss", Some("train"));
         assert_eq!(
-            origin,
-            path(&["metrics", "loss", "train", "my run/a", "env 1/b"])
+            labeled,
+            path(&["metrics", "loss", "train", "env 1/b", "my run/a"])
         );
-        assert_eq!(origin.len(), 5);
+        assert_eq!(labeled.len(), 5);
     }
 
     #[test]
     fn a_name_with_no_parts_is_unnamed() {
-        let unnamed = path(&["metrics", "unnamed", "ppo", "cartpole"]);
-        assert_eq!(metric_origin("ppo", "cartpole", "", None), unnamed);
-        assert_eq!(metric_origin("ppo", "cartpole", "//", None), unnamed);
+        let unnamed = path(&["metrics", "unnamed", "cartpole"]);
+        assert_eq!(metric_origin("cartpole", "", None), unnamed);
+        assert_eq!(metric_origin("cartpole", "//", None), unnamed);
     }
 
     #[test]
-    fn a_trial_path_is_its_origin_and_its_index() {
+    fn a_trial_path_is_its_origin_its_label_and_its_index() {
         let stream = TrialStream::new(identity("my run", "env/1", 3), std::path::Path::new("."));
         for (metric, phase) in [
             ("rl/policy_loss", None),
             ("episode_length", Some("train")),
             ("", None),
         ] {
-            let mut expected: Vec<EntityPathPart> = metric_origin("my run", "env/1", metric, phase)
+            let mut expected: Vec<EntityPathPart> = metric_origin("env/1", metric, phase)
                 .iter()
                 .cloned()
                 .collect();
+            expected.push(EntityPathPart::new("my run"));
             expected.push(EntityPathPart::new("3"));
             assert_eq!(stream.metric_path(metric, phase), EntityPath::new(expected));
         }
-        // And the path is the one a trial has always logged to.
         assert_eq!(
             stream.metric_path("rl/policy_loss", None),
-            path(&["metrics", "rl", "policy_loss", "my run", "env/1", "3"])
+            path(&["metrics", "rl", "policy_loss", "env/1", "my run", "3"])
         );
+    }
+
+    #[test]
+    fn application_id_is_scoped_by_kind_and_envs_and_accepted_verbatim() {
+        let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        let empty = application_id(TrialKind::Episodic, &[]);
+        assert_eq!(empty, "rlevo-episodic");
+
+        let single = application_id(TrialKind::Episodic, &s(&["cartpole"]));
+        assert_eq!(single, "rlevo-episodic:cartpole");
+
+        let generation = application_id(TrialKind::Generation, &s(&["sphere"]));
+        assert_eq!(generation, "rlevo-generation:sphere");
+
+        let multi = application_id(TrialKind::Episodic, &s(&["cartpole", "pendulum"]));
+        assert_eq!(multi, "rlevo-episodic:cartpole:pendulum");
+
+        let free_text = application_id(TrialKind::Episodic, &s(&["Cart Pole/v1.0"]));
+        assert_eq!(free_text, "rlevo-episodic:Cart_Pole_v1_0");
+
+        let long_single = application_id(TrialKind::Episodic, &[String::from("a").repeat(80)]);
+        assert!(long_single.len() <= MAX_APP_ID_BYTES, "{long_single}");
+        assert!(
+            long_single.starts_with("rlevo-episodic:aaa"),
+            "{long_single}"
+        );
+
+        let long_multi = application_id(
+            TrialKind::Episodic,
+            &s(&[
+                "lunar_lander_continuous",
+                "bipedal_walker_hardcore",
+                "mountain_car_continuous",
+            ]),
+        );
+        assert!(long_multi.len() <= MAX_APP_ID_BYTES, "{long_multi}");
+        assert!(
+            long_multi.starts_with("rlevo-episodic:3-envs-"),
+            "{long_multi}"
+        );
+
+        let long_multi_reordered = application_id(
+            TrialKind::Episodic,
+            &s(&[
+                "bipedal_walker_hardcore",
+                "lunar_lander_continuous",
+                "mountain_car_continuous",
+            ]),
+        );
+        assert_ne!(long_multi, long_multi_reordered);
+
+        // Every produced ID is accepted by rerun with zero migration.
+        for id in [
+            empty,
+            single,
+            generation,
+            multi,
+            free_text,
+            long_single,
+            long_multi,
+            long_multi_reordered,
+        ] {
+            let parsed = rerun::ApplicationId::try_new(id.as_str()).expect("valid app id");
+            assert_eq!(parsed.as_str(), id, "rerun migrated {id:?}");
+        }
     }
 
     #[test]

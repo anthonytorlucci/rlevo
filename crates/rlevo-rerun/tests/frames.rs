@@ -160,7 +160,7 @@ fn clear_times(rec: &Recorded, entity: &EntityPath) -> Vec<i64> {
 }
 
 fn frame_part(name: &str) -> EntityPath {
-    path(&format!("/env/ppo/e/0/{name}"))
+    path(&format!("/env/e/ppo/0/{name}"))
 }
 
 fn p(x: f32, y: f32) -> Point2 {
@@ -169,7 +169,7 @@ fn p(x: f32, y: f32) -> Point2 {
 
 // ── The tests ───────────────────────────────────────────────────────────────
 
-/// Parts go below `/env/<label>/<env>/<trial>`, `/` making levels, and
+/// Parts go below `/env/<env>/<label>/<trial>`, `/` making levels, and
 /// points, strips and boxes are drawn with `y` negated once: a pole that
 /// stands above its hinge in the scene stands above it in the viewer.
 #[test]
@@ -392,7 +392,7 @@ fn rewards_and_components_are_series_and_frames_have_their_own_timeline() {
         });
     }
     let rec = record(dir.path(), &steps);
-    let reward = path("/metrics/env/reward/ppo/e/0");
+    let reward = path("/metrics/env/reward/e/ppo/0");
     assert_eq!(
         rec.series(&reward, "step"),
         [(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0)]
@@ -401,7 +401,7 @@ fn rewards_and_components_are_series_and_frames_have_their_own_timeline() {
         rec.series(&reward, "frame"),
         [(1, 1.0), (2, 2.0), (4, 3.0), (5, 4.0)]
     );
-    let shaping = path("/metrics/env/reward_component/shaping/ppo/e/0");
+    let shaping = path("/metrics/env/reward_component/shaping/e/ppo/0");
     assert_eq!(
         rec.series(&shaping, "frame"),
         [(1, -0.5), (2, -0.5), (4, -0.5), (5, -0.5)]
@@ -438,7 +438,7 @@ fn a_scalar_part_is_a_named_series() {
         })
         .collect();
     let rec = record(dir.path(), &steps);
-    let means = path("/metrics/env/arm_mean/ppo/e/0");
+    let means = path("/metrics/env/arm_mean/e/ppo/0");
     assert_eq!(
         rec.series(&means, "frame"),
         [
@@ -458,7 +458,7 @@ fn a_scalar_part_is_a_named_series() {
         ),
         ["arm 0", "arm 1"]
     );
-    let x = path("/metrics/env/x_position/ppo/e/0");
+    let x = path("/metrics/env/x_position/e/ppo/0");
     assert_eq!(rec.series(&x, "step"), [(0, 0.0), (1, 2.0), (2, 4.0)]);
 }
 
@@ -526,12 +526,12 @@ fn every_series_is_drawn_min_max() {
         .collect();
     let names: Vec<String> = series.iter().map(ToString::to_string).collect();
     for expected in [
-        "/metrics/env/reward/ppo/e/0",
-        "/metrics/env/reward_component/ctrl/ppo/e/0",
-        "/metrics/env/x_position/ppo/e/0",
-        "/metrics/episode_return/eval/ppo/e/0",
-        "/metrics/episode_length/eval/ppo/e/0",
-        "/metrics/rl/loss/ppo/e/0",
+        "/metrics/env/reward/e/ppo/0",
+        "/metrics/env/reward_component/ctrl/e/ppo/0",
+        "/metrics/env/x_position/e/ppo/0",
+        "/metrics/episode_return/eval/e/ppo/0",
+        "/metrics/episode_length/eval/e/ppo/0",
+        "/metrics/rl/loss/e/ppo/0",
     ] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -564,8 +564,8 @@ fn empty_name_levels_are_dropped() {
         .with_points("/tiles//lava/", [p(1.0, 0.0)]);
     let rec = record(dir.path(), &[Sent::drawn(0, scene)]);
     let entities = rec.entities();
-    assert!(entities.contains("/env/ppo/e/0/_"), "{entities:?}");
-    assert!(entities.contains("/env/ppo/e/0/tiles/lava"), "{entities:?}");
+    assert!(entities.contains("/env/e/ppo/0/_"), "{entities:?}");
+    assert!(entities.contains("/env/e/ppo/0/tiles/lava"), "{entities:?}");
 }
 
 /// The blueprint gives a trial that drew frames a 2-D view, first in its
@@ -585,7 +585,7 @@ fn the_blueprint_gives_a_drawn_trial_a_frame_view() {
     let spatial: Vec<_> = layout.views.iter().filter(|v| v.class == "2D").collect();
     assert_eq!(spatial.len(), 1, "{layout:#?}");
     let view = spatial[0];
-    assert_eq!(view.origin, "/env/ppo/e/0");
+    assert_eq!(view.origin, "/env/e/ppo/0");
     assert_eq!(view.contents, ["$origin/**"]);
     assert_eq!(view.title, "e, trial 0");
     let root = layout.root();
@@ -647,16 +647,16 @@ fn a_suite_with_a_scene_draws_its_first_trial() {
     // The bars hold still (a stationary bandit): one row. The means are a
     // series: two episodes of six frames each, at stride 2 the scene on
     // steps 0, 2 and 4 of each.
-    let arms = path("/env/ppo/bandit/0/arms");
+    let arms = path("/env/bandit/ppo/0/arms");
     assert_eq!(first.chunks(&arms), 1);
     assert_eq!(row_times(&first, &arms, "frame").len(), 1);
-    let means = path("/metrics/env/arm_mean/ppo/bandit/0");
+    let means = path("/metrics/env/arm_mean/bandit/ppo/0");
     assert_eq!(
         first.series(&means, "frame").len(),
         3 * 6,
         "three arms, six drawn frames"
     );
-    let reward = path("/metrics/env/reward/ppo/bandit/0");
+    let reward = path("/metrics/env/reward/bandit/ppo/0");
     assert_eq!(
         first.series(&reward, "frame").len(),
         10,
@@ -670,6 +670,6 @@ fn a_suite_with_a_scene_draws_its_first_trial() {
     ));
     let spatial: Vec<_> = layout.views.iter().filter(|v| v.class == "2D").collect();
     assert_eq!(spatial.len(), 1, "trial 0 only");
-    assert_eq!(spatial[0].origin, "/env/ppo/bandit/0");
+    assert_eq!(spatial[0].origin, "/env/bandit/ppo/0");
     common::assert_views_match_data(&layout, &run_dir);
 }
