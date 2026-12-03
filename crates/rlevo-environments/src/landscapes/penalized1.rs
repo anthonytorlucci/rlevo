@@ -39,7 +39,7 @@ fn penalty(x: f64) -> f64 {
 }
 
 /// Generalized Penalized Function No.01 evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Penalized1 {
     /// Number of input dimensions.
     dim: usize,

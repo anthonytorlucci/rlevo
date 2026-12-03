@@ -16,7 +16,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Deb's function No.01 evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Deb1 {
     /// Number of input dimensions.
     dim: usize,

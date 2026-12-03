@@ -9,7 +9,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Rastrigin function evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Rastrigin {
     /// Number of input dimensions.
     dim: usize,

@@ -17,7 +17,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Michalewicz function evaluator with configurable dimensionality and steepness.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Michalewicz {
     /// Number of input dimensions.
     dim: usize,

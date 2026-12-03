@@ -252,6 +252,11 @@ fn an_episodic_trial_reads_back_episode_by_episode() {
 
 /// Rows 1 and 2: the trial's identity, task and build, as properties under
 /// the trial's own name, and the rerun version that wrote the file.
+///
+/// Uses a synthetic [`Provenance`] distinct from [`Provenance::this_build`]
+/// so a sink that logs its own build instead of the report's fails, and
+/// includes a training episode in `report.episodes` beside two evaluation
+/// ones so `eval_episodes` is checked against the phase filter.
 #[test]
 fn a_trials_properties_read_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -262,13 +267,18 @@ fn a_trials_properties_read_back() {
     play_episodic(&mut sink, &trial);
     let mut report = report(&trial);
     report.task_hash = Some("fnv1a64-canon-v1:0123".to_string());
-    report.episodes = vec![EpisodeSummary::new(
-        Phase::Evaluation,
-        0,
-        1.0,
-        1,
-        EpisodeStatus::Terminated,
-    )];
+    let mut synthetic = Provenance::this_build();
+    synthetic.rlevo_version = "9.9.9-synthetic".to_string();
+    synthetic.git_commit = Some("deadbeef00000000000000000000000000000001".to_string());
+    synthetic.git_dirty = Some(false);
+    synthetic.rustc_version = Some("rustc 1.99.0-synthetic".to_string());
+    synthetic.platform = "synthetic-arch".to_string();
+    report.provenance = Some(synthetic);
+    report.episodes = vec![
+        EpisodeSummary::new(Phase::Training, 0, 0.5, 1, EpisodeStatus::Terminated),
+        EpisodeSummary::new(Phase::Evaluation, 0, 1.0, 1, EpisodeStatus::Terminated),
+        EpisodeSummary::new(Phase::Evaluation, 1, 2.0, 2, EpisodeStatus::Truncated),
+    ];
     let file = end(&mut sink, &trial, &report);
 
     let rec = read(&file);
@@ -282,12 +292,18 @@ fn a_trials_properties_read_back() {
     assert_eq!(get("run_id").as_deref(), Some(RUN_ID));
     assert_eq!(get("task_hash").as_deref(), Some("fnv1a64-canon-v1:0123"));
     assert_eq!(get("errored").as_deref(), Some("false"));
-    assert_eq!(get("eval_episodes").as_deref(), Some("1"));
+    assert_eq!(get("eval_episodes").as_deref(), Some("2"));
+    assert_eq!(get("rlevo_version").as_deref(), Some("9.9.9-synthetic"));
+    assert_eq!(get("platform").as_deref(), Some("synthetic-arch"));
     assert_eq!(
-        get("rlevo_version"),
-        Some(Provenance::this_build().rlevo_version)
+        get("git_commit").as_deref(),
+        Some("deadbeef00000000000000000000000000000001")
     );
-    assert_eq!(get("platform"), Some(Provenance::this_build().platform));
+    assert_eq!(get("git_dirty").as_deref(), Some("false"));
+    assert_eq!(
+        get("rustc_version").as_deref(),
+        Some("rustc 1.99.0-synthetic")
+    );
     let sdk = get("rerun_version").expect("the file names the rerun that wrote it");
     assert!(
         sdk.starts_with("0.") && sdk.split('.').count() == 3,
@@ -726,4 +742,67 @@ fn the_open_command_survives_a_space_and_an_empty_label() {
         "{how}"
     );
     assert!(how.starts_with("wrote 1 recordings to "), "{how}");
+}
+
+/// Row 18: a 50,000-episode series stays compact on disk, preserves a sparse
+/// spike, and carries `AggregationPolicy::MinMax` so the viewer does not
+/// average the spike away when zoomed out.
+#[test]
+fn a_fifty_thousand_episode_series_is_compact_and_min_max() {
+    const EPISODES: usize = 50_000;
+    const SPIKE_IDX: usize = 25_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = sink(dir.path(), "ppo");
+    let trial = trial(0, 0, "cartpole");
+    sink.on_suite_start(&suite(&["cartpole"]));
+    sink.on_trial_start(&trial);
+    for index in 0..EPISODES {
+        let step = (index as u64) + 1;
+        let ret = if index == SPIKE_IDX { 100.0 } else { 1.0 };
+        sink.on_episode(
+            &trial,
+            &EpisodeSummary::new(Phase::Training, index, ret, 1, EpisodeStatus::Terminated),
+        );
+        sink.on_metrics(&trial, Boundary::TrainingEpisode { index, step }, &[]);
+    }
+    let file = end(&mut sink, &trial, &report(&trial));
+    suite_end(&mut sink);
+
+    let size_bytes = std::fs::metadata(&file).expect("written file").len();
+    assert!(
+        size_bytes < 5 * 1024 * 1024,
+        "50,000 episodes should stay compact: {size_bytes} bytes"
+    );
+
+    let rec = read_as_written(&file);
+    let entity = path("/metrics/episode_return/train/cartpole/ppo/0");
+    let rows = rec.series(&entity, "step");
+    assert_eq!(rows.len(), EPISODES);
+    assert_eq!(
+        rows[SPIKE_IDX],
+        (i64::try_from(SPIKE_IDX).unwrap() + 1, 100.0)
+    );
+    assert!(
+        rec.chunks(&entity) < 64,
+        "batched into few chunks: {}",
+        rec.chunks(&entity)
+    );
+
+    let policy = rerun::SeriesLines::descriptor_aggregation_policy().component;
+    let policies: Vec<u8> = rec
+        .store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity && chunk.is_static())
+        .flat_map(|chunk| {
+            chunk
+                .iter_slices::<u8>(policy)
+                .flat_map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        policies,
+        [rerun::components::AggregationPolicy::MinMax as u8]
+    );
 }

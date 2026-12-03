@@ -33,7 +33,7 @@ use rlevo_core::fitness::Landscape;
 ///
 /// The canonical function is 2-D; `dim > 2` uses the adjacent-pair generalization
 /// whose provenance is discussed in the [module docs](self).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Eggholder {
     /// Number of input dimensions. Always `$\geq 2$` — enforced by [`Eggholder::new`].
     dim: usize,

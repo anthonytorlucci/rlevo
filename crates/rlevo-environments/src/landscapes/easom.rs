@@ -26,7 +26,7 @@ use std::f64::consts::PI;
 use rlevo_core::fitness::Landscape;
 
 /// Easom's function (strictly 2-D).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Easom;
 
 impl Easom {

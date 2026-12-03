@@ -39,7 +39,7 @@
 use rlevo_core::fitness::Landscape;
 
 /// Trefethen's function (strictly 2-D).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Trefethen;
 
 impl Trefethen {

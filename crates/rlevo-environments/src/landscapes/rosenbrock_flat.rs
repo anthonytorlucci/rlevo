@@ -58,7 +58,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Generalized Modified Rosenbrock No.01 evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct RosenbrockFlat {
     /// Number of input dimensions. Always `$\geq 2$` — enforced by [`RosenbrockFlat::new`].
     dim: usize,

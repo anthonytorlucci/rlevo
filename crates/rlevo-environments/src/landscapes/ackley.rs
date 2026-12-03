@@ -13,7 +13,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Ackley function evaluator with configurable dimensionality and constants.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Ackley {
     /// Number of input dimensions.
     dim: usize,

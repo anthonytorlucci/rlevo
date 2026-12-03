@@ -36,7 +36,7 @@ const D: f64 = 1.0;
 /// `const fn` constructor. Both are total only because [`new`](Self::new) rejects `dim < 2`: `s` is
 /// non-positive below `n = 2`, which would send `$\mu_2$` through the square root of a negative
 /// number.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct LunacekBiRastrigin {
     /// Number of input dimensions. Always `$\geq 2$` — enforced by [`LunacekBiRastrigin::new`].
     dim: usize,

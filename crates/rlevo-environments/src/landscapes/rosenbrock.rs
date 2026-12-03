@@ -20,7 +20,7 @@ use rlevo_core::fitness::Landscape;
 ///
 /// The `100` and `1` coefficients are fixed per the canonical definition, so the
 /// struct carries no tunable constants.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Rosenbrock {
     /// Number of input dimensions. Always `$\geq 2$` — enforced by [`Rosenbrock::new`].
     dim: usize,

@@ -279,7 +279,6 @@ path = "tests/rastrigin_run_suite.rs"
 [[test]]
 name = "recording_episode_count"
 path = "tests/recording_episode_count.rs"
-required-features = ["viz-report"]
 
 [[test]]
 name = "sac_integration"

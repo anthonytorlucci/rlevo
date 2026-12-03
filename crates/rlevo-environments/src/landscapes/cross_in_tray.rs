@@ -28,7 +28,7 @@ use rlevo_core::fitness::Landscape;
 // non-differentiable at zero crossings of sin(x1)*sin(x2) (the cross ridges)
 
 /// Cross-in-Tray function (strictly 2-D).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct CrossInTray;
 
 impl CrossInTray {

@@ -530,3 +530,95 @@ fn a_fan_named_as_its_environment_keeps_its_own_view() {
     classes.sort_unstable();
     assert_eq!(classes, ["2D", "TimeSeries"]);
 }
+
+/// Row 12: a real `CoEvolutionaryLoop` run through `Evaluator::run_trials`
+/// records `coea/*` metrics per trial on `generation`, matching the report.
+#[test]
+fn a_real_coevolution_run_records_coea_metrics() {
+    use burn::tensor::{Tensor, TensorData};
+    use rlevo_core::objective::ObjectiveSense;
+    use rlevo_evolution::coevolution::{
+        CoEAMetrics, CoEvolutionaryLoop, CompetitiveCoEA, CompetitiveCoEAParams, CoupledFitness,
+    };
+
+    struct RowRamp;
+    impl CoupledFitness for RowRamp {
+        fn evaluate_coupled(&self, populations: &[Tensor<2>]) -> Vec<Tensor<1>> {
+            populations
+                .iter()
+                .map(|p| {
+                    let n = p.dims()[0];
+                    #[allow(clippy::cast_precision_loss)]
+                    let v: Vec<f32> = (0..n).map(|i| i as f32).collect();
+                    Tensor::<1>::from_data(TensorData::new(v, [n]), &p.device())
+                })
+                .collect()
+        }
+
+        fn sense(&self) -> ObjectiveSense {
+            ObjectiveSense::Maximize
+        }
+    }
+
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let cfg = EvaluatorConfig {
+        num_trials_per_env: 2,
+        max_generations: 4,
+        num_threads: Some(2),
+        ..EvaluatorConfig::default()
+    };
+    let ga = || GaConfig {
+        pop_size: 4,
+        genome_dim: 2,
+        bounds: Bounds::new(0.0, 1.0),
+        mutation_sigma: NonNegativeRate::new(0.1),
+        selection: GaSelection::Tournament { size: 2 },
+        crossover: GaCrossover::BlxAlpha {
+            alpha: NonNegativeRate::new(0.5),
+        },
+        replacement: GaReplacement::Elitist { elitism_k: 1 },
+    };
+    let mut sink = RerunSink::new(RerunConfig::new(dir.path(), "coea")).expect("a sink");
+    let report = Evaluator::new(cfg).run_trials(
+        "coea-suite",
+        &["ramp".into()],
+        |_key, seed, _agent| {
+            let algo =
+                CompetitiveCoEA::new(GeneticAlgorithm::new(), GeneticAlgorithm::new(), RowRamp);
+            let params = CompetitiveCoEAParams {
+                params_a: ga(),
+                params_b: ga(),
+            };
+            GenerationTrial {
+                probe: CoEvolutionaryLoop::new(algo, params, seed, Device::flex(), 4)
+                    .expect("valid params"),
+            }
+        },
+        &mut sink,
+    );
+    let run_id = report.run_id.as_deref().expect("a run ID");
+    let layout = read_blueprint(&blueprint_file(dir.path(), run_id, "coea"));
+    assert_eq!(layout.application_id, "rlevo-generation:ramp");
+    assert_views_match_data(&layout, &dir.path().join(run_id));
+
+    for trial in &report.trials {
+        let idx = trial.key.trial_idx;
+        let rec = read(&trial_file(dir.path(), run_id, "coea", 0, "ramp", idx));
+        assert_eq!(rec.application_id, "rlevo-generation:ramp");
+        for metric in [
+            CoEAMetrics::BEST_FITNESS_A,
+            CoEAMetrics::BEST_FITNESS_B,
+            CoEAMetrics::BINDING_FITNESS,
+        ] {
+            let rows = rec.series(
+                &path(&format!("/metrics/{metric}/ramp/coea/{idx}")),
+                "generation",
+            );
+            assert_eq!(rows.len(), 4, "{metric} trial {idx}: {rows:?}");
+            assert!((rows[3].1 - trial.scalars[metric]).abs() < 1e-9);
+        }
+    }
+}

@@ -68,7 +68,7 @@ use rlevo_core::fitness::Landscape;
 /// configurations (see its `# Errors` section); the fields are private so a
 /// constructed value always has a well-defined, non-zero
 /// [`dim`](Self::dim).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct ConcatenatedTrap {
     /// Number of contiguous, non-overlapping trap blocks. Always non-zero.
     num_blocks: usize,

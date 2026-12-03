@@ -739,11 +739,16 @@ impl Reporter for RerunSink {
             let message = report.error_message.as_deref().unwrap_or("unknown error");
             format!("errored: {message}")
         });
+        let eval_episodes = report
+            .episodes
+            .iter()
+            .filter(|ep| ep.phase == rlevo_harness::report::Phase::Evaluation)
+            .count();
         let mut facts = vec![
             ("errored", report.errored.to_string()),
             // The report keeps evaluation episodes; training ones reach sinks
             // through `on_episode` alone.
-            ("eval_episodes", report.episodes.len().to_string()),
+            ("eval_episodes", eval_episodes.to_string()),
         ];
         if let Some(hash) = &report.task_hash {
             facts.push(("task_hash", hash.clone()));

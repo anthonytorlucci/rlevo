@@ -98,9 +98,9 @@ const FAST_CRATES: &[FastCrate] = &[
         name: "rlevo-test-support",
         features: &[],
     },
-    // `tests/cartpole_report_smoke.rs` and `tests/recording_episode_count.rs`
-    // are gated behind `required-features = ["viz-report"]`, which is not among
-    // `rlevo`'s defaults. A bare `cargo test -p rlevo` skips both binaries.
+    // `tests/cartpole_report_smoke.rs` is gated behind
+    // `required-features = ["viz-report"]`, which is not among `rlevo`'s
+    // defaults. A bare `cargo test -p rlevo` skips that binary.
     FastCrate {
         name: "rlevo",
         features: &["viz-report"],

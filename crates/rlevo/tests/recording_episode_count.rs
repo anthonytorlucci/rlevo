@@ -3,41 +3,34 @@
 //! Every algorithm's training loop once called `env.reset()` on *every*
 //! terminal step before checking whether the step budget was exhausted. When
 //! the final step of training is also a terminal step, that trailing reset
-//! opens a fresh episode the loop never finishes. Driven through a
-//! [`RecordingTap`], `reset` writes an `on_episode_start` (a new `.rec` file)
-//! that never receives its `on_episode_end`, so the on-disk episode count ends
-//! up one *higher* than the manifest's count — surfacing as an
-//! `EpisodeCountMismatch` warning when the run is re-opened (and a junk
-//! one-frame episode in the report).
+//! opens a fresh episode the loop never steps.
 //!
-//! There are two distinct phantom/dangling-episode paths and this test pins
-//! both, through the harness's `train`, the one loop that drives every agent,
-//! so a reintroduction fails here rather than only in an example run:
+//! There are two distinct boundary shapes and this test pins both through
+//! [`Evaluator::run_suite`] (which drives the harness's `train` loop and
+//! delivers completed episodes to [`Reporter::on_episode`]):
 //!
-//! 1. **Ends exactly on a terminal step** (rare). The old loop did a trailing
-//!    `reset` after the final `done`, opening a one-frame phantom episode that
-//!    was never stepped to completion. `train` resets only to start an
-//!    episode the remaining budget can step.
-//! 2. **Ends mid-episode** (the common case — a step budget rarely lands on a
-//!    terminal step). The in-flight episode's file is opened by
-//!    `on_episode_start` but never closed/counted by `on_episode_end`. Fixed in
-//!    `RecordWriter::on_run_end`, which finalises and counts the still-open
-//!    episode as a truncated-by-budget episode.
-//!
-//! In both cases the invariant is the same: after the run,
-//! `manifest.episode_count == <files on disk>` and no warning is emitted.
+//! 1. **Budget ends exactly on a terminal step** (`5 * EP_LEN` steps). The old
+//!    loop issued a trailing `reset()` after the final terminal step, opening
+//!    a phantom episode that was never stepped. The current loop resets only
+//!    when remaining budget can step a new episode, so `reset()` runs 5 times
+//!    and `on_episode` receives 5 completed training episodes.
+//! 2. **Budget ends mid-episode** (`5 * EP_LEN + EP_LEN / 2` steps). A sixth
+//!    episode is legitimately opened because budget remains, and stopped
+//!    mid-episode when the step budget hits zero: `reset()` runs 6 times,
+//!    every budgeted step is taken, and `on_episode` receives only the 5
+//!    completed training episodes (incomplete budget-cut fragments are not
+//!    emitted as finished episodes).
 
 use std::sync::Arc;
-
-use parking_lot::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use burn::tensor::Device;
 
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-
-use rlevo::harness::evaluator::train;
-use rlevo_core::environment::{Environment, EnvironmentError, Snapshot};
+use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
+use rlevo::harness::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
+use rlevo::harness::reporter::Reporter;
+use rlevo::harness::suite::{Suite, SuiteInfo, TrialInfo};
+use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
 use rlevo_core::reward::ScalarReward;
 
 use rlevo_environments::classic::cartpole::{CartPoleAction, CartPoleObservation};
@@ -46,37 +39,35 @@ use rlevo_reinforcement_learning::algorithms::dqn::dqn_agent::DqnAgent;
 use rlevo_reinforcement_learning::algorithms::dqn::dqn_config::DqnTrainingConfig;
 use rlevo_reinforcement_learning::algorithms::dqn::dqn_model::{MlpQNetwork, MlpQNetworkConfig};
 
-use rlevo_harness::record::schema::FamilyPayload;
-use rlevo_harness::record::{EnvFamily, RecordSink, RecordWriter, RecordingConfig, RecordingTap};
-use rlevo_harness::report::RecordedRun;
+use rlevo_test_support::flex::{flex_guard, seeded_device};
 
 // ---------------------------------------------------------------------------
-// Deterministic fixed-length environment.
+// Deterministic fixed-length environment with reset / step counters.
 //
 // Every episode terminates after exactly `EP_LEN` steps, regardless of the
 // action. This makes episode boundaries independent of the agent's behaviour,
-// so we can pick `TOTAL_STEPS` to land the final step exactly on a terminal
-// step. It reuses CartPole's observation / action / reward types purely to
-// inherit their `Observation` / `Action` / `HostRow` impls — no
-// CartPole physics is involved.
+// so we can pick `total_steps` to land the final step either on a terminal
+// step or mid-episode. It reuses CartPole's observation / action types purely
+// to inherit their `Observation` / `Action` / `HostRow` impls — no CartPole
+// physics is involved.
 // ---------------------------------------------------------------------------
 
 const EP_LEN: usize = 10;
 
-/// Fixed-length toy environment that terminates every `episode_len` steps,
-/// used to make episode counts predictable in recording tests.
-///
-/// Reuses `CartPole`'s observation, action, and reward types solely to inherit
-/// their `Observation`, `Action`, and `HostRow` impls. No `CartPole`
-/// physics is involved.
 #[derive(Debug)]
 struct FixedLenEnv {
     t: usize,
+    resets: Arc<AtomicUsize>,
+    steps: Arc<AtomicUsize>,
 }
 
 impl FixedLenEnv {
-    fn new() -> Self {
-        Self { t: 0 }
+    fn new(resets: Arc<AtomicUsize>, steps: Arc<AtomicUsize>) -> Self {
+        Self {
+            t: 0,
+            resets,
+            steps,
+        }
     }
 
     fn obs() -> CartPoleObservation {
@@ -94,6 +85,7 @@ impl Environment for FixedLenEnv {
     type ActionType = CartPoleAction;
 
     fn reset(&mut self) -> Result<Snapshot<CartPoleObservation>, EnvironmentError> {
+        self.resets.fetch_add(1, Ordering::Relaxed);
         self.t = 0;
         Ok(Snapshot::running(Self::obs(), ScalarReward::new(1.0)))
     }
@@ -102,6 +94,7 @@ impl Environment for FixedLenEnv {
         &mut self,
         _action: CartPoleAction,
     ) -> Result<Snapshot<CartPoleObservation>, EnvironmentError> {
+        self.steps.fetch_add(1, Ordering::Relaxed);
         self.t += 1;
         let reward = ScalarReward::new(1.0);
         if self.t >= EP_LEN {
@@ -112,10 +105,33 @@ impl Environment for FixedLenEnv {
     }
 }
 
+/// Reporter that collects every episode delivered to [`Reporter::on_episode`].
+#[derive(Debug, Default)]
+struct CountingReporter {
+    episodes: Vec<EpisodeSummary>,
+}
+
+impl Reporter for CountingReporter {
+    fn on_suite_start(&mut self, _suite: &SuiteInfo) {}
+
+    fn on_trial_start(&mut self, _trial: &TrialInfo) {}
+
+    fn on_episode(&mut self, _trial: &TrialInfo, ep: &EpisodeSummary) {
+        self.episodes.push(ep.clone());
+    }
+
+    fn wants_metrics(&self) -> bool {
+        false
+    }
+
+    fn on_trial_end(&mut self, _trial: &TrialInfo, _report: &TrialReport) {}
+
+    fn on_suite_end(&mut self, _report: &BenchmarkReport) {}
+}
+
 // ---------------------------------------------------------------------------
-// Minimal Q-network, the crate's default with one hidden layer. Learning is
-// irrelevant here — the config keeps the agent in its pre-learning window for
-// the whole run — so the network never trains and the target is never updated.
+// Minimal Q-network, kept in its pre-learning window for the whole run so the
+// test exercises only the harness's episode bookkeeping.
 // ---------------------------------------------------------------------------
 
 fn q_network(device: &Device) -> MlpQNetwork {
@@ -128,124 +144,118 @@ fn q_network(device: &Device) -> MlpQNetwork {
     .expect("valid Q-network config")
 }
 
-/// Drive a DQN agent with the harness's `train` against [`FixedLenEnv`] through a
-/// [`RecordingTap`] for `total_steps`, finalise the run, and re-open it.
-/// Returns the reloaded run so each test can assert on counts / warnings.
-fn run_recording(total_steps: usize) -> RecordedRun {
-    // Flex's process-global RNG is happier pinned to one rayon thread; this
-    // test does no learning, but the convention keeps it deterministic.
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build_global()
-        .ok();
+struct RunCounts {
+    resets: usize,
+    steps: usize,
+    delivered: Vec<EpisodeSummary>,
+}
 
-    let seed: u64 = 42;
+/// Drive a DQN agent with [`Evaluator::run_suite`] against [`FixedLenEnv`] for
+/// `total_steps` training steps and zero evaluation episodes, returning the
+/// observed `reset()` / `step()` counts and every episode delivered to
+/// [`Reporter::on_episode`].
+fn run_training_suite(total_steps: usize) -> RunCounts {
+    let _guard = flex_guard();
 
-    // --- recording sink ---------------------------------------------------
-    let temp = tempfile::tempdir().expect("tempdir");
-    let writer = RecordWriter::open(temp.path(), RecordingConfig::new(EnvFamily::Classic, seed))
-        .expect("open writer");
-    let run_dir = writer.run_dir().to_path_buf();
-    let manifest = writer.manifest_template().with_algorithm("dqn");
-    let sink: Arc<Mutex<dyn RecordSink>> = Arc::new(Mutex::new(writer));
+    let resets = Arc::new(AtomicUsize::new(0));
+    let steps = Arc::new(AtomicUsize::new(0));
 
-    // --- env + agent ------------------------------------------------------
-    // Headless `Ascii` payload: the count invariant is independent of frame
-    // contents, so we avoid wiring a family-specific payload source.
-    let mut env: RecordingTap<FixedLenEnv> =
-        RecordingTap::new_headless(FixedLenEnv::new(), sink.clone(), |_| FamilyPayload::Ascii);
+    let resets_env = Arc::clone(&resets);
+    let steps_env = Arc::clone(&steps);
+    let suite = Suite::new("episode-count").with_env("fixed-len", move |_seed| {
+        FixedLenEnv::new(Arc::clone(&resets_env), Arc::clone(&steps_env))
+    });
 
-    let device = Device::flex();
-    device.seed(seed);
-    let config = DqnTrainingConfig {
-        batch_size: 8,
-        // Keep the whole run in the pre-learning window: no gradient steps and
-        // therefore no target updates either — we are testing the loop's
-        // episode bookkeeping only.
-        //
-        // `learning_starts` is the whole mechanism. It used to be paired with
-        // `.target_update_frequency(total_steps + 1)`, which suppressed a hard
-        // sync that was *already* inert under the default `tau = 0.005`; there
-        // is no second knob to suppress now, and the target update sits behind
-        // the same `can_learn()` gate this line closes (ADR 0059).
-        learning_starts: total_steps + 1,
-        replay_buffer_capacity: 1_000,
+    let evaluator = Evaluator::new(EvaluatorConfig {
+        num_episodes: 0,
+        train_steps: total_steps,
+        num_trials_per_env: 1,
+        max_steps: usize::MAX,
+        base_seed: 42,
+        num_threads: Some(1),
         ..Default::default()
-    };
-    let model = q_network(&device);
-    let mut agent: DqnAgent<MlpQNetwork, CartPoleObservation, CartPoleAction, 2> =
-        DqnAgent::new(model, config, device).expect("valid config");
+    });
 
-    let mut rng = StdRng::seed_from_u64(seed);
-    train(&mut env, &mut agent, total_steps, usize::MAX, &mut rng).expect("training loop");
-    // The premise of the fixture, now asserted rather than assumed: the run
-    // stayed in the pre-learning window, so no gradient update was attempted
-    // and the target path never ran. Without this, a future change to
-    // `learning_starts` could silently start training in a test that only
-    // means to count recorded episodes.
-    assert_eq!(
-        agent.gradient_updates(),
-        0,
-        "this fixture must take no gradient step: `learning_starts` exceeds the \
-         step budget, so the target-update path is unreachable"
+    let mut reporter = CountingReporter::default();
+    let report = evaluator.run_suite(
+        &suite,
+        move |agent_seed| {
+            let device = seeded_device(agent_seed);
+            let config = DqnTrainingConfig {
+                batch_size: 8,
+                // Keep the whole run in the pre-learning window: no gradient
+                // updates or target syncs, just episode bookkeeping.
+                learning_starts: total_steps + 1,
+                replay_buffer_capacity: 1_000,
+                ..Default::default()
+            };
+            let model = q_network(&device);
+            let agent: DqnAgent<MlpQNetwork, CartPoleObservation, CartPoleAction, 2> =
+                DqnAgent::new(model, config, device).expect("valid config");
+            agent
+        },
+        &mut reporter,
     );
 
-    // --- finalise ---------------------------------------------------------
-    sink.lock().on_run_end(manifest);
+    assert_eq!(report.trials.len(), 1);
     assert!(
-        sink.lock().take_error().is_none(),
-        "recording write error during run"
-    );
-    drop(env);
-    drop(sink);
-
-    // The tempdir must outlive the re-open, so eagerly read everything the
-    // tests need before it drops at end of scope.
-    let run = RecordedRun::open(&run_dir).expect("re-open recorded run");
-    // `RecordedRun` holds the dir path but reads episode files lazily for
-    // frame scrubbing; the count/warning surface used by these tests is
-    // computed eagerly at `open`, so dropping `temp` after this is safe.
-    drop(temp);
-    run
-}
-
-/// Assert the count invariant: manifest count equals files on disk, equals the
-/// expected episode total, and no warning surfaced.
-fn assert_clean(run: &RecordedRun, expected_episodes: usize) {
-    let manifest_count = run.manifest().episode_count;
-    let found_count = u32::try_from(run.episodes().len()).expect("episode count fits u32");
-    let expected = u32::try_from(expected_episodes).expect("episode count fits u32");
-
-    assert_eq!(
-        manifest_count, found_count,
-        "manifest episode_count ({manifest_count}) must match files on disk ({found_count})"
-    );
-    assert_eq!(
-        found_count, expected,
-        "expected exactly {expected} episodes, got {found_count}"
+        !report.trials[0].errored,
+        "trial errored: {:?}",
+        report.trials[0].error_message
     );
     assert!(
-        run.warnings().is_empty(),
-        "expected no open warnings, got: {:?}",
-        run.warnings()
+        report.trials[0].episodes.is_empty(),
+        "num_episodes is 0 so no evaluation episodes should be recorded"
     );
+
+    RunCounts {
+        resets: resets.load(Ordering::Relaxed),
+        steps: steps.load(Ordering::Relaxed),
+        delivered: reporter.episodes,
+    }
 }
 
-/// Case 1: the budget lands exactly on a terminal step. The old trailing reset
-/// opened a one-frame phantom episode; the loop fix skips it. 50 steps = 5
-/// whole episodes, with step 50 being a terminal step.
-#[test]
-fn recording_loop_ending_on_done_has_no_phantom_episode() {
-    let run = run_recording(5 * EP_LEN);
-    assert_clean(&run, 5);
+fn assert_completed_training_episodes(delivered: &[EpisodeSummary], expected: usize) {
+    assert_eq!(
+        delivered.len(),
+        expected,
+        "expected {expected} completed training episodes via Reporter::on_episode, got {}",
+        delivered.len()
+    );
+    for (idx, ep) in delivered.iter().enumerate() {
+        assert_eq!(ep.phase, Phase::Training);
+        assert_eq!(ep.episode_idx, idx);
+        assert_eq!(ep.length, EP_LEN);
+        assert_eq!(ep.status, Some(EpisodeStatus::Terminated));
+    }
 }
 
-/// Case 2: the budget ends mid-episode (55 steps = 5 whole episodes + a 5-step
-/// fragment). The in-flight episode's file would be left uncounted; the
-/// `on_run_end` fix finalises it as a truncated-by-budget episode, so all 6
-/// files are counted.
+/// Case 1: the step budget lands exactly on a terminal step (50 steps = 5
+/// whole episodes). The training loop must not issue a trailing `reset()`
+/// after the final terminal step, so `resets == 5` and `on_episode` sees all
+/// 5 completed episodes.
 #[test]
-fn recording_loop_ending_mid_episode_counts_partial() {
-    let run = run_recording(5 * EP_LEN + EP_LEN / 2);
-    assert_clean(&run, 6);
+fn training_loop_ending_on_done_has_no_phantom_reset() {
+    let counts = run_training_suite(5 * EP_LEN);
+    assert_eq!(counts.steps, 5 * EP_LEN);
+    assert_eq!(
+        counts.resets, 5,
+        "trailing reset after final terminal step would open a phantom episode"
+    );
+    assert_completed_training_episodes(&counts.delivered, 5);
+}
+
+/// Case 2: the step budget ends mid-episode (55 steps = 5 whole episodes + a
+/// 5-step fragment). The sixth episode is legitimately started (`resets == 6`)
+/// and stepped until the budget runs out (`steps == 55`), while `on_episode`
+/// receives only the 5 episodes that reached completion.
+#[test]
+fn training_loop_ending_mid_episode_opens_sixth_without_emitting_partial() {
+    let counts = run_training_suite(5 * EP_LEN + EP_LEN / 2);
+    assert_eq!(counts.steps, 5 * EP_LEN + EP_LEN / 2);
+    assert_eq!(
+        counts.resets, 6,
+        "budget remaining after episode 5 should open episode 6"
+    );
+    assert_completed_training_episodes(&counts.delivered, 5);
 }
