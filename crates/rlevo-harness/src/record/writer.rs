@@ -608,9 +608,8 @@ impl RecordSink for RecordWriter {
     }
 }
 
-/// Decodes one `episode_<N>.rec` file. Used by tests and the in-process
-/// round-trip path; the random-access loader `report::replay::RecordedRun`
-/// (feature `report`) decodes every episode file through it.
+/// Decodes one `episode_<N>.rec` file for tests and in-process round-trip
+/// verification.
 ///
 /// # Errors
 ///

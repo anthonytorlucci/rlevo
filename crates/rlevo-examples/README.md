@@ -3,19 +3,19 @@
 ![Alt Text](https://raw.githubusercontent.com/anthonytorlucci/rlevo/main/rlevo-logo.png)
 
 Runnable, application-tier examples for the [`rlevo`](../rlevo/) library:
-post-run HTML reports with interactive environment playback, and the heavier
-evolution showcases.
+Rerun `.rrd` recordings with interactive environment playback and metric views,
+plus heavier evolution showcases.
 
 This is a **leaf crate** — nothing in the `rlevo` library depends on it. It
-exists so heavyweight examples that pull in the visualisation stack live in
-one place, isolated from the lean library crates (ADR 0012).
+exists so heavyweight examples that pull in `rlevo-rerun` or test-only support
+live in one place, isolated from the lean library crates (ADR 0012).
 
 ## What belongs here vs. in `rlevo/examples/`
 
-| Example uses…                                                                 | Lives in                  |
-| ----------------------------------------------------------------------------- | ------------------------- |
-| the harness's `record` or `report` features (recording, the HTML report) | **`rlevo-examples`** (here) |
-| the library crates and the harness at its default features, all reached through `rlevo` | [`rlevo/examples/`](../rlevo/examples/) |
+| Example uses…                                                                             | Lives in                                |
+| ----------------------------------------------------------------------------------------- | --------------------------------------- |
+| a sink crate (such as `rlevo-rerun`) or another crate not included in `rlevo`             | **`rlevo-examples`** (here)             |
+| the library crates and the harness at its default features, all reached through `rlevo`   | [`rlevo/examples/`](../rlevo/examples/) |
 
 The harness itself is part of the umbrella since ADR 0084, re-exported as
 `rlevo::harness`, so an example that only builds a `Suite` and runs an
@@ -24,16 +24,14 @@ The harness itself is part of the umbrella since ADR 0084, re-exported as
 ## Running examples
 
 `rlevo-examples` is excluded from the workspace `default-members`, so a bare
-`cargo build` skips it. Address it explicitly with `-p rlevo-examples`, and
-**run from the repository root** (the report emitter resolves the WASM client
-assets at the relative path `crates/rlevo-benchmarks-report-client/dist`):
+`cargo build` skips it. Address it explicitly with `-p rlevo-examples`:
 
 ```bash
 cargo run -p rlevo-examples --example <name> [--features <flags>] [--release]
 ```
 
 Each example's source file opens with a doc comment explaining what it builds
-and which report panels it lights up — read it alongside the entry below.
+and what it records — read it alongside the entry below.
 
 ## Example catalog
 
@@ -55,80 +53,60 @@ cargo run --release -p rlevo --example neuroevolution_vs_gradient
 Standalone demos of algorithm families not covered by the harness examples
 above, and a CPU-vs-GPU backend sweep.
 
-| Example                      | What it demonstrates                                                          | Run                                                                |
-| ----------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| `eda_showcase`                | Estimation-of-Distribution model variants (Gaussian/Bernoulli/compact-GA/dependency-chain/Bayesian network) in three demos, each on the problem that exercises its models: Rosenbrock, `OneMax` and a deceptive concatenated trap. | `cargo run -p rlevo-examples --example eda_showcase`                |
-| `competitive_predator_prey`   | Competitive coevolution (`CompetitiveCoEA`) between two adversarial populations. | `cargo run -p rlevo-examples --example competitive_predator_prey`   |
-| `cooperative_ccga_rastrigin`  | Cooperative coevolution (`CooperativeCoEA`) decomposing Rastrigin across two subpopulations. | `cargo run -p rlevo-examples --example cooperative_ccga_rastrigin`  |
-| `santa_fe_ant_deterministic`  | Weight-only neuroevolution of a recurrent (GRU and Elman) policy on the deterministic Santa Fe Trail. | `cargo run -p rlevo-examples --example santa_fe_ant_deterministic`  |
-| `santa_fe_ant_stochastic`     | The same recurrent-policy neuroevolution with stochastic action selection (a seeded softmax sample, fitness averaged over a fixed seed set); the Santa Fe Trail itself stays deterministic. | `cargo run -p rlevo-examples --example santa_fe_ant_stochastic`     |
-| `backend_sweep_neuroevolution` | The same generic GA neuroevolution run, timed on `Flex` (CPU) and `Wgpu` (GPU) across population sizes; needs a wgpu adapter. Use `--release`. | `cargo run -p rlevo-examples --example backend_sweep_neuroevolution --release` |
+| Example                        | What it demonstrates                                                                                                                                      | Run                                                                          |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `eda_showcase`                 | Estimation-of-Distribution model variants (Gaussian/Bernoulli/compact-GA/dependency-chain/Bayesian network) on Rosenbrock, `OneMax`, and a concatenated trap. | `cargo run -p rlevo-examples --example eda_showcase`                         |
+| `competitive_predator_prey`    | Competitive coevolution (`CompetitiveCoEA`) between two adversarial populations.                                                                          | `cargo run -p rlevo-examples --example competitive_predator_prey`            |
+| `cooperative_ccga_rastrigin`   | Cooperative coevolution (`CooperativeCoEA`) decomposing Rastrigin across two subpopulations.                                                              | `cargo run -p rlevo-examples --example cooperative_ccga_rastrigin`           |
+| `santa_fe_ant_deterministic`   | Weight-only neuroevolution of a recurrent (GRU and Elman) policy on the deterministic Santa Fe Trail.                                                     | `cargo run -p rlevo-examples --example santa_fe_ant_deterministic`           |
+| `santa_fe_ant_stochastic`      | The same recurrent-policy neuroevolution with stochastic action selection (seeded softmax sample, fitness averaged over a fixed seed set).                 | `cargo run -p rlevo-examples --example santa_fe_ant_stochastic`              |
+| `backend_sweep_neuroevolution` | The same generic GA neuroevolution run, timed on `Flex` (CPU) and `Wgpu` (GPU) across population sizes; needs a wgpu adapter. Use `--release`.            | `cargo run -p rlevo-examples --example backend_sweep_neuroevolution --release` |
 
-### Post-run reports — `--features viz-report`
+### Rerun recordings — `--features rerun`
 
-The post-run product (ADR 0013): training is recorded to disk, then emitted as
-a single self-contained `index.html` that mounts the Leptos/WASM report client.
-Each example targets a different environment family so you can see every
-playback adapter. See [the report workflow](#report-workflow) below for the
-one-time client build step.
+Examples that drive the evaluation harness through `RerunSink`, writing per-trial
+`.rrd` archives and a `.rbl` blueprint under `runs/<run_id>/` (or
+`$RLEVO_RUNS_DIR/<run_id>/` when set). Open the printed `rerun` command to inspect
+convergence curves, population fans, and 2-D environment scenes.
 
-| Example                                 | Family / adapter                                            | Extra features        |
-| --------------------------------------- | ---------------------------------------------------------- | --------------------- |
-| `report_ppo_cartpole_with_client`       | Classic control — RL convergence plots + Classic2D playback | —                     |
-| `report_sphere_landscape_with_client`   | Landscapes — search-space trail + candidate/best markers    | —                     |
-| `report_grids_with_client`              | Grids — Minigrid-style tile playback (`EmptyEnv`)           | —                     |
-| `report_toy_text_with_client`           | Toy-text — tabular tile playback (`FrozenLake`)             | —                     |
-| `report_inverted_pendulum_with_client`  | Locomotion — sagittal-plane stick-figure SVG                | `locomotion`          |
-| `report_lunar_lander_with_client`       | Box2D — rigid-body polygon SVG (`LunarLanderDiscrete`)      | `box2d`               |
-
-## Report workflow
-
-The `*_with_client` examples inline a pre-built WASM client into the emitted
-HTML — there is **no server and nothing streams**. The flow is two steps:
+| Example                   | Family / views                                                        | Extra features |
+| ------------------------- | --------------------------------------------------------------------- | -------------- |
+| `rerun_ppo_cartpole`      | Classic control — PPO update curves (`UpdateLayer`) + CartPole scenes | —              |
+| `rerun_sphere_landscape`  | Landscapes — multi-seed GA convergence + `ea/fitness/*` fans          | —              |
+| `rerun_grids`             | Grids — 2-D tile scenes (`EmptyEnv`)                                  | —              |
+| `rerun_toy_text`          | Toy-text — tabular grid scenes (`FrozenLake`)                         | —              |
+| `rerun_inverted_pendulum` | Locomotion — sagittal-plane cart-and-pole scenes (`InvertedPendulum`) | `locomotion`   |
+| `rerun_lunar_lander`      | Box2D — rigid-body lander scenes (`LunarLanderDiscrete`)              | `box2d`        |
 
 ```bash
-# 1) One-time per client code change: build the WASM bundle into `dist/`.
-#    Requires the wasm target + trunk:
-#      rustup target add wasm32-unknown-unknown
-#      cargo install trunk
-cd crates/rlevo-benchmarks-report-client
-trunk build --release
-cd ../..   # back to the repository root
+# Train PPO on CartPole and stream scenes + per-update metrics to Rerun
+cargo run -p rlevo-examples --example rerun_ppo_cartpole \
+    --features rerun --release
 
-# 2) Run a report example. It trains, records frames + metrics to a run
-#    directory, then inlines `dist/` into a single-file index.html.
-cargo run -p rlevo-examples --example report_ppo_cartpole_with_client \
-    --features viz-report --release
+# Family-specific examples enable their physics feature alongside `rerun`
+cargo run -p rlevo-examples --example rerun_inverted_pendulum \
+    --features locomotion,rerun --release
+cargo run -p rlevo-examples --example rerun_lunar_lander \
+    --features box2d,rerun --release
 ```
 
-The example prints the path of the emitted file (e.g.
-`…/<run-dir>/index.html`) along with the episode count and byte size; open
-that file in any browser. `--release` matters for the RL examples — PPO is
-unusably slow in debug builds.
-
-Family-specific examples need their environment feature alongside `viz-report`:
-
-```bash
-cargo run -p rlevo-examples --example report_inverted_pendulum_with_client \
-    --features locomotion,viz-report --release
-cargo run -p rlevo-examples --example report_lunar_lander_with_client \
-    --features box2d,viz-report --release
-```
+`--release` matters for the RL and EA examples — PPO is much slower in debug
+builds.
 
 ## Example layout
 
 ```
 examples/
-  classic/      PPO on CartPole                 (report_ppo_cartpole_with_client)
-  evolution/    landscape report + standalone algorithm demos + backend sweep
-                (report_sphere_landscape_with_client, eda_showcase,
+  classic/      PPO on CartPole                  (rerun_ppo_cartpole)
+  evolution/    landscape GA + standalone algorithm demos + backend sweep
+                (rerun_sphere_landscape, eda_showcase,
                  competitive_predator_prey, cooperative_ccga_rastrigin,
                  santa_fe_ant_deterministic, santa_fe_ant_stochastic,
                  backend_sweep_neuroevolution)
-  grids/        grid environments report         (report_grids_with_client)
-  toy_text/     toy-text environments report     (report_toy_text_with_client)
-  locomotion/   inverted pendulum report         (report_inverted_pendulum_with_client)
-  box2d/        lunar lander report              (report_lunar_lander_with_client)
+  grids/        grid environments recording      (rerun_grids)
+  toy_text/     toy-text environments recording  (rerun_toy_text)
+  locomotion/   inverted pendulum recording      (rerun_inverted_pendulum)
+  box2d/        lunar lander recording           (rerun_lunar_lander)
 ```
 
 `evolution/santa_fe_ant_support.rs` is shared scaffolding (policies, scorer,
@@ -137,14 +115,11 @@ runner) pulled in via `#[path = …] mod` by `santa_fe_ant_deterministic` and
 
 ## Features
 
-| Feature      | Enables                                                                                                              |
-| ------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `viz-report` | Post-run recording + static-HTML report (`rlevo-harness/report`, which pulls `record` transitively, plus `rlevo-environments/record` for the per-family `RecordedEnvFamily` impls). |
-| `locomotion` | Rapier3D locomotion environments (`rlevo-environments/locomotion`).                                                  |
-| `box2d`      | Rapier2D Box2D-style environments (`rlevo-environments/box2d`).                                                      |
-
-There is no separate `viz-record` flag — `viz-report` is the single post-run
-product and carries recording transitively (ADR 0013, Decision 5).
+| Feature      | Enables                                                            |
+| ------------ | ------------------------------------------------------------------ |
+| `rerun`      | Rerun recording sink (`rlevo-rerun`) for `.rrd` + `.rbl` output.   |
+| `locomotion` | Rapier3D locomotion environments (`rlevo-environments/locomotion`).|
+| `box2d`      | Rapier2D Box2D-style environments (`rlevo-environments/box2d`).    |
 
 ## License
 

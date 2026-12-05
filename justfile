@@ -17,7 +17,7 @@ list-examples:
     @echo "---"
     @echo "run examples using cargo run -p {WORKSPACE} --example {EXAMPLE_NAME}"
 
-# ── rlevo-examples (heavy: viz/record/report features) ───────────────────────
+# ── rlevo-examples (heavy: Rerun and physics features) ───────────────────────
 # Not in default-members; each recipe supplies the required feature flags.
 
 # competitive co-evolution predator–prey arms race on a separable quadratic.
@@ -33,15 +33,23 @@ coevo-cooperative:
 eda-showcase:
     cargo run --release -p rlevo-examples --example eda_showcase
 
+# PPO training on CartPole streamed to Rerun (.rrd + .rbl blueprint).
+rerun-ppo-cartpole:
+    cargo run -p rlevo-examples --features rerun --example rerun_ppo_cartpole --release
+
+# Evolutionary optimization on 2-D Sphere streamed to Rerun (.rrd + .rbl blueprint).
+rerun-sphere:
+    cargo run -p rlevo-examples --features rerun --example rerun_sphere_landscape --release
+
 # ── viz-examples CI targets ─────────────────────────────────────────────────
 
 build-vis-examples:
     cargo build -p rlevo-examples --examples \
-        --features viz-report,box2d,locomotion
+        --features rerun,box2d,locomotion
 
 clippy-vis-examples:
     cargo clippy -p rlevo-examples --examples \
-        --features viz-report,box2d,locomotion \
+        --features rerun,box2d,locomotion \
         -- -D warnings
 
 # ── Common checks ────────────────────────────────────────────────────────────

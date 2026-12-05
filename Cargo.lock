@@ -8641,7 +8641,6 @@ name = "rlevo-examples"
 version = "0.6.1"
 dependencies = [
  "burn",
- "parking_lot",
  "rand 0.10.3",
  "rand_distr",
  "rayon",
@@ -8650,8 +8649,8 @@ dependencies = [
  "rlevo-evolution",
  "rlevo-harness",
  "rlevo-reinforcement-learning",
+ "rlevo-rerun",
  "rlevo-test-support",
- "serde",
  "tracing-subscriber",
 ]
 
@@ -8660,7 +8659,6 @@ name = "rlevo-harness"
 version = "0.6.1"
 dependencies = [
  "approx",
- "base64 0.23.1",
  "bincode",
  "parking_lot",
  "rand 0.10.3",

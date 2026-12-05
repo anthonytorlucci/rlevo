@@ -4,12 +4,6 @@
 //! benchmark run. Each completed trial produces a [`TrialReport`], which is
 //! collected into a [`BenchmarkReport`] for the whole suite.
 //!
-//! When the `report` feature is enabled, two additional sub-modules are
-//! available:
-//!
-//! - `replay` — random-access loader for previously recorded runs
-//! - `html` — static-HTML emitter for post-run visualisation
-//!
 //! [`Metric`] is not directly serializable here; the JSON reporter flattens
 //! metrics into plain key/value maps at absorption time.
 //!
@@ -26,16 +20,6 @@
 //! The safe path carries the obvious name deliberately: [`Trial`](crate::evaluator::Trial)
 //! is a public trait, so the next implementor reaches for `absorb_metrics` and
 //! gets the checked behaviour by default.
-
-#[cfg(feature = "report")]
-pub mod html;
-#[cfg(feature = "report")]
-pub mod replay;
-
-#[cfg(feature = "report")]
-pub use html::{ClientAssets, EmitConfig, EmitError, EmitOutcome, emit_static_html};
-#[cfg(feature = "report")]
-pub use replay::{EpisodeIndex, OpenError, OpenWarning, RecordedRun};
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;

@@ -13,12 +13,11 @@ implementation details follow
 
 ## Quick start
 
-Discrete env (CartPole), recorded and written out as a static-HTML report
-with its loss and return curves (the example's module docs give the one-time
-report-client build):
+Discrete env (CartPole), trained and recorded to a Rerun `.rrd` archive with
+per-update loss/KL/entropy curves and 2-D evaluation playback:
 
 ```bash
-cargo run -p rlevo-examples --release --features viz-report --example report_ppo_cartpole_with_client
+cargo run -p rlevo-examples --release --features rerun --example rerun_ppo_cartpole
 ```
 
 Continuous env (Pendulum), against a random baseline, beside DDPG, TD3 and

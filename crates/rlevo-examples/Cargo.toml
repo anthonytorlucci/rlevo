@@ -2,7 +2,7 @@
 name = "rlevo-examples"
 version.workspace = true
 authors.workspace = true
-description = "Visualisation, recording, and reporting examples for rlevo"
+description = "Rerun recording and heavyweight algorithm examples for rlevo"
 edition.workspace = true
 license = "MIT OR Apache-2.0"
 repository.workspace = true
@@ -13,64 +13,59 @@ rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
 rlevo-environments = { path = "../rlevo-environments", version = "0.6.1", default-features = false }
 rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1", default-features = false }
 rlevo-reinforcement-learning = { path = "../rlevo-reinforcement-learning", version = "0.6.1" }
-rlevo-harness = { path = "../rlevo-harness", version = "0.6.1", default-features = false }
+rlevo-harness = { path = "../rlevo-harness", version = "0.6.1" }
+rlevo-rerun = { path = "../rlevo-rerun", version = "0.1.0", optional = true }
 # Every example here runs a backend, so this crate selects one (ADR 0080).
 burn = { workspace = true, features = ["default", "flex", "autodiff"] }
-parking_lot = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
-serde = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
 default = []
 box2d = ["rlevo-environments/box2d"]
 locomotion = ["rlevo-environments/locomotion"]
-# Post-run product (ADR-0013): recording + static-HTML report. `report` pulls
-# `record` transitively in rlevo-harness; `rlevo-environments/record` adds
-# the per-family `RecordedEnvFamily` impls. No separate `viz-record` — the
-# umbrella forwards products, not their parts (ADR-0013, Decision 5), and
-# this is the one product since the live TUI was deleted (ADR 0096).
-viz-report = ["rlevo-harness/report", "rlevo-environments/record"]
+# Rerun recording sink for interactive `.rrd` playback and metric views.
+rerun = ["dep:rlevo-rerun"]
 
 [lints]
 workspace = true
 
 # Examples — RL (PPO on CartPole)
 [[example]]
-name = "report_ppo_cartpole_with_client"
-path = "examples/classic/report_ppo_cartpole_with_client.rs"
-required-features = ["viz-report"]
+name = "rerun_ppo_cartpole"
+path = "examples/classic/rerun_ppo_cartpole.rs"
+required-features = ["rerun"]
 
 # Examples — evolution / landscapes
 [[example]]
-name = "report_sphere_landscape_with_client"
-path = "examples/evolution/report_sphere_landscape_with_client.rs"
-required-features = ["viz-report"]
+name = "rerun_sphere_landscape"
+path = "examples/evolution/rerun_sphere_landscape.rs"
+required-features = ["rerun"]
 
 # Examples — grids
 [[example]]
-name = "report_grids_with_client"
-path = "examples/grids/report_grids_with_client.rs"
-required-features = ["viz-report"]
+name = "rerun_grids"
+path = "examples/grids/rerun_grids.rs"
+required-features = ["rerun"]
 
 # Examples — toy_text
 [[example]]
-name = "report_toy_text_with_client"
-path = "examples/toy_text/report_toy_text_with_client.rs"
-required-features = ["viz-report"]
+name = "rerun_toy_text"
+path = "examples/toy_text/rerun_toy_text.rs"
+required-features = ["rerun"]
 
 # Examples — locomotion
 [[example]]
-name = "report_inverted_pendulum_with_client"
-path = "examples/locomotion/report_inverted_pendulum_with_client.rs"
-required-features = ["locomotion", "viz-report"]
+name = "rerun_inverted_pendulum"
+path = "examples/locomotion/rerun_inverted_pendulum.rs"
+required-features = ["locomotion", "rerun"]
 
 # Examples — box2d
 [[example]]
-name = "report_lunar_lander_with_client"
-path = "examples/box2d/report_lunar_lander_with_client.rs"
-required-features = ["box2d", "viz-report"]
+name = "rerun_lunar_lander"
+path = "examples/box2d/rerun_lunar_lander.rs"
+required-features = ["box2d", "rerun"]
 
 # Examples — evolution (EDA probability models)
 [[example]]
