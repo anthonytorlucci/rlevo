@@ -52,7 +52,8 @@ pub struct Walk {
     pub prefix: &'static str,
     /// Direct `[dependencies]` an author is expected to add on this walk.
     /// `"rlevo"` is always required; recording walks also allow `"rlevo-rerun"`
-    /// (S110, S129). Any other direct dependency is a finding.
+    /// because the telemetry sink is a separate published adapter crate rather
+    /// than a feature of the umbrella. Any other direct dependency is a finding.
     pub allowed_deps: &'static [&'static str],
     /// The steps, in order. A step's number is its position here.
     pub steps: &'static [Step],
@@ -63,8 +64,9 @@ pub struct Walk {
 
 /// Non-recording walks expect `rlevo` alone.
 const UMBRELLA_ONLY: &[&str] = &["rlevo"];
-/// Recording walks expect `rlevo` and the `rlevo-rerun` sink crate (S110, S129).
-const RECORDING_DEPS: &[&str] = &["rlevo", "rlevo-rerun"];
+/// Walks that stream telemetry to Rerun expect `rlevo` and the separate
+/// `rlevo-rerun` sink crate.
+const RERUN_DEPS: &[&str] = &["rlevo", "rlevo-rerun"];
 
 /// The two steps every walk opens with, which `xtask` checks itself.
 const SCAFFOLD: Step = Step {
@@ -76,11 +78,11 @@ const ADD_DEPS: Step = Step {
     fatal: false,
 };
 
-/// BYOE-1: an environment author's walk, from an empty directory to a harness
-/// run of their own environment.
+/// BYOE-1: an environment author's walk, from an empty directory to a recorded,
+/// drawn and read-back run of their own environment.
 pub const BYOE1: Walk = Walk {
     prefix: "BYOE-STEP",
-    allowed_deps: RECORDING_DEPS,
+    allowed_deps: RERUN_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -98,6 +100,18 @@ pub const BYOE1: Walk = Walk {
         },
         Step {
             label: "run-suite",
+            fatal: true,
+        },
+        Step {
+            label: "export-json",
+            fatal: true,
+        },
+        Step {
+            label: "stream-rerun",
+            fatal: true,
+        },
+        Step {
+            label: "viewer",
             fatal: true,
         },
     ],
@@ -125,14 +139,29 @@ pub const BYOE1: Walk = Walk {
             reports: &["run-suite"],
             verifies: &[],
         },
+        Level {
+            feature: Some("json"),
+            step: "export-json",
+            built: None,
+            reports: &[],
+            verifies: &["export-json"],
+        },
+        Level {
+            feature: Some("rerun"),
+            step: "stream-rerun",
+            built: None,
+            reports: &[],
+            verifies: &["stream-rerun", "viewer"],
+        },
     ],
 };
 
-/// BYOE-2: a landscape author's walk, from an empty directory to a harness
-/// run of a shipped optimiser on their own cost surface.
+/// BYOE-2: a landscape author's walk, from an empty directory to a streamed
+/// generation and population-fan run of a shipped optimiser on their own cost
+/// surface.
 pub const BYOE2: Walk = Walk {
     prefix: "BYOE-STEP",
-    allowed_deps: RECORDING_DEPS,
+    allowed_deps: RERUN_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -150,6 +179,10 @@ pub const BYOE2: Walk = Walk {
         },
         Step {
             label: "run-trials",
+            fatal: true,
+        },
+        Step {
+            label: "stream-rerun",
             fatal: true,
         },
     ],
@@ -184,6 +217,13 @@ pub const BYOE2: Walk = Walk {
             reports: &["run-trials"],
             verifies: &[],
         },
+        Level {
+            feature: Some("rerun"),
+            step: "stream-rerun",
+            built: None,
+            reports: &[],
+            verifies: &["stream-rerun"],
+        },
     ],
 };
 
@@ -191,7 +231,7 @@ pub const BYOE2: Walk = Walk {
 /// run of their own `Strategy`, compared with a strategy that never moves.
 pub const BYOA1B: Walk = Walk {
     prefix: "BYOA-STEP",
-    allowed_deps: RECORDING_DEPS,
+    allowed_deps: RERUN_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -249,7 +289,7 @@ pub const BYOA1B: Walk = Walk {
 /// before the training run (step 4), which needs it.
 pub const BYOA1A: Walk = Walk {
     prefix: "BYOA-STEP",
-    allowed_deps: RECORDING_DEPS,
+    allowed_deps: RERUN_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -383,8 +423,9 @@ pub struct Level {
     pub built: Option<&'static str>,
     /// Steps the probe binary reports once this level is built.
     pub reports: &'static [&'static str],
-    /// Steps `tests/verify.rs` (compiled with `[dev-dependencies]`, e.g.
-    /// `rerun` and `serde_json` per S129) reports once this level is built.
+    /// Steps `tests/verify.rs` (compiled with `[dev-dependencies]` such as
+    /// `rerun` and `serde_json` so consumer `[dependencies]` stay pure)
+    /// reports once this level is built.
     pub verifies: &'static [&'static str],
 }
 
@@ -1329,13 +1370,13 @@ mod tests {
     }
 
     #[test]
-    fn test_recording_walk_allows_rlevo_and_rlevo_rerun() {
+    fn test_rerun_walk_allows_rlevo_and_rlevo_rerun() {
         assert_eq!(
-            hand_added(&resolved(&["rlevo", "rlevo-rerun"]), RECORDING_DEPS),
+            hand_added(&resolved(&["rlevo", "rlevo-rerun"]), RERUN_DEPS),
             Outcome::Pass("rlevo and rlevo-rerun are sufficient".to_string())
         );
         assert_eq!(
-            hand_added(&resolved(&["rlevo"]), RECORDING_DEPS),
+            hand_added(&resolved(&["rlevo"]), RERUN_DEPS),
             Outcome::Pass("rlevo alone is sufficient".to_string())
         );
         assert_eq!(
@@ -1348,7 +1389,7 @@ mod tests {
         assert_eq!(
             hand_added(
                 &resolved(&["rlevo", "rlevo-rerun", "serde_json"]),
-                RECORDING_DEPS
+                RERUN_DEPS
             ),
             Outcome::Fail(
                 "rlevo and rlevo-rerun are insufficient; 1 additional crate(s) required by hand: serde_json"

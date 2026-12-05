@@ -13,6 +13,7 @@
 use rlevo::core::base::{Action, Observation};
 use rlevo::core::environment::{Environment, EnvironmentError, Snapshot};
 use rlevo::core::episode::EpisodeGuard;
+use rlevo::core::render::{Point2, Rect, Scene, SceneSource};
 use rlevo::core::reward::ScalarReward;
 
 /// The name this environment is registered under.
@@ -140,5 +141,33 @@ impl Environment for Thermostat {
         };
         self.guard.record(snapshot.status);
         Ok(snapshot)
+    }
+}
+
+impl SceneSource for Thermostat {
+    fn scene(&self) -> Scene {
+        let indoor_top = self.state.indoor_c.clamp(0.0, 30.0);
+        let outdoor_top = self.outdoor_c.clamp(0.0, 30.0);
+        Scene::new()
+            .with_bounds(Rect::new(Point2::new(0.0, 0.0), Point2::new(3.0, 30.0)))
+            .with_line_strips(
+                "room/target",
+                [[Point2::new(0.0, TARGET_C), Point2::new(3.0, TARGET_C)]],
+            )
+            .with_boxes(
+                "room/indoor",
+                [Rect::new(
+                    Point2::new(0.3, 0.0),
+                    Point2::new(1.3, indoor_top),
+                )],
+            )
+            .with_boxes(
+                "room/outdoor",
+                [Rect::new(
+                    Point2::new(1.7, 0.0),
+                    Point2::new(2.7, outdoor_top),
+                )],
+            )
+            .with_scalar("indoor_c", f64::from(self.state.indoor_c))
     }
 }

@@ -1,6 +1,7 @@
 //! The harness run: the tank farm behind `TimeLimit`, registered as itself,
 //! driven through `Evaluator::run_suite` against the proportional policy.
 
+use rlevo::core::render::{Point2, Rect, Scene};
 use rlevo::envs::wrappers::TimeLimit;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo::harness::metrics::RETURN_MEAN;
@@ -13,6 +14,31 @@ use crate::tank_farm::{ENV_ID, TankFarm};
 
 const EPISODES: usize = 3;
 const TRIALS: usize = 2;
+
+/// Draw the two tanks and their fluid levels through `Suite::with_scene`,
+/// testing the closure-based drawing seam on a wrapped `TimeLimit<TankFarm>`
+/// without implementing `SceneSource` on `TankFarm`.
+pub fn scene(env: &TimeLimit<TankFarm>) -> Scene {
+    let [h1, h2] = env.inner().state().levels;
+    Scene::new()
+        .with_bounds(Rect::new(Point2::new(0.0, 0.0), Point2::new(3.0, 1.2)))
+        .with_boxes(
+            "tank1/outline",
+            [Rect::new(Point2::new(0.25, 0.0), Point2::new(1.25, 1.0))],
+        )
+        .with_boxes(
+            "tank1/fluid",
+            [Rect::new(Point2::new(0.25, 0.0), Point2::new(1.25, h1))],
+        )
+        .with_boxes(
+            "tank2/outline",
+            [Rect::new(Point2::new(1.75, 0.0), Point2::new(2.75, 1.0))],
+        )
+        .with_boxes(
+            "tank2/fluid",
+            [Rect::new(Point2::new(1.75, 0.0), Point2::new(2.75, h2))],
+        )
+}
 
 /// Run the suite and check the report it returns.
 ///

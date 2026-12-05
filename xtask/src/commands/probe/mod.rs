@@ -170,13 +170,9 @@ struct ContractFile {
     file: &'static str,
 }
 
-/// What a green BYOE-1 walk does not yet show.
-const BYOE1_NOTE: &str = "BYOE-1 does not end at the harness run: recording the run and \
-                          rendering a report are not walked yet";
-
 /// What a green BYOE-2 walk does not yet show.
-const BYOE2_NOTE: &str = "BYOE-2 does not end at the harness run: recording the population \
-                          and drawing the landscape are not walked yet";
+const BYOE2_NOTE: &str = "BYOE-2 step 7 streams the generation run and population fan to Rerun; \
+                          drawing the 2-D landscape as a 3-D heightfield Scene is not walked yet";
 
 /// What a green BYOA-1a walk does not yet show.
 const BYOA1A_NOTE: &str = "BYOA-1a does not end at the baseline: recording the run, the \
@@ -206,7 +202,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOE1,
             contract: Some("src/thermostat.rs"),
         },
-        note: Some(BYOE1_NOTE),
+        note: None,
     },
     // The same walk over what the thermostat does not cover: a rank-2
     // observation, a bounded continuous action, and an
@@ -218,7 +214,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOE1,
             contract: Some("src/tank_farm.rs"),
         },
-        note: Some(BYOE1_NOTE),
+        note: None,
     },
     // A landscape author: a cost surface of their own, run through a shipped
     // strategy. Like an environment, the landscape needs the contract crate
@@ -808,7 +804,13 @@ mod tests {
         steps[1].1 = fail();
         steps[3].1 = fail();
         let (lines, verdict) = walk_report(&walk::BYOE1, &outcomes(&steps));
-        assert_eq!(verdict, Verdict::FailsAt { step: 4, of: 6 });
+        assert_eq!(
+            verdict,
+            Verdict::FailsAt {
+                step: 4,
+                of: walk::BYOE1.steps.len()
+            }
+        );
         assert_eq!(lines.len(), 4);
         assert!(!verdict.is_green());
     }
@@ -818,7 +820,13 @@ mod tests {
         let mut steps = all_pass();
         steps.truncate(4);
         let (lines, verdict) = walk_report(&walk::BYOE1, &outcomes(&steps));
-        assert_eq!(verdict, Verdict::FailsAt { step: 5, of: 6 });
+        assert_eq!(
+            verdict,
+            Verdict::FailsAt {
+                step: 5,
+                of: walk::BYOE1.steps.len()
+            }
+        );
         assert_eq!(
             lines.last().map(String::as_str),
             Some("BYOE-STEP 5 FAIL implement-agent :: the walk did not reach this step")
