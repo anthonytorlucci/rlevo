@@ -24,16 +24,11 @@ use serde::{Deserialize, Serialize};
 /// Current on-disk schema version. The writer stamps this into every
 /// [`EpisodeRecordHeader`]; the loader rejects any file that does not
 /// carry exactly this value.
-// Mirror: rlevo-benchmarks-report-client/src/wire.rs must declare the
-// same value.  The const assertions in that crate's
-// tests/wire_format_compat.rs enforce this at compile time when its
-// tests are built.
 pub const FORMAT_VERSION: u16 = 7;
 
 /// Oldest on-disk version this loader accepts. Equal to
 /// [`FORMAT_VERSION`] — no backward compatibility is maintained
 /// before the first production release.
-// Mirror: rlevo-benchmarks-report-client/src/wire.rs must declare the same value.
 pub const MIN_SUPPORTED_VERSION: u16 = 7;
 
 /// Locked bincode configuration shared by writer and loader. Kept as a
@@ -342,7 +337,6 @@ impl From<Classic2DSnapshot> for Classic2DPayload {
 /// [`EpisodeRecordHeader`] means the episode came from a non-harness
 /// producer (a training loop or landscape driver that drives the sink
 /// directly).
-// Mirror: rlevo-benchmarks-report-client/src/wire.rs must declare the same shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialRef {
     /// Zero-based index of the environment within the suite.
@@ -358,7 +352,6 @@ pub struct TrialRef {
 /// [`EpisodeKind::Evaluation`]; the metric samples captured into that file
 /// inherit the tag by file membership, so no per-sample discriminator is
 /// needed. `Training` is the default for existing producers.
-// Mirror: rlevo-benchmarks-report-client/src/wire.rs must declare the same shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum EpisodeKind {
@@ -370,7 +363,6 @@ pub enum EpisodeKind {
 }
 
 /// Why a [`CheckpointRef`] was written. Added in `FORMAT_VERSION = 6`.
-// Mirror: rlevo-benchmarks-report-client/src/wire.rs must declare the same shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CheckpointKind {
@@ -384,7 +376,6 @@ pub enum CheckpointKind {
 
 /// Serialisation format of a saved learner checkpoint, mirroring the Burn
 /// file recorder that wrote it. Added in `FORMAT_VERSION = 6`.
-// Mirror: rlevo-benchmarks-report-client/src/wire.rs must declare the same shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CheckpointFormat {
@@ -410,7 +401,6 @@ pub enum CheckpointFormat {
 /// Carried only in [`super::manifest::RunManifest::checkpoints`]; pure
 /// evolutionary-optimisation runs leave that list empty. Added in
 /// `FORMAT_VERSION = 6`.
-// Mirror: rlevo-benchmarks-report-client/src/wire.rs must declare the same shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointRef {
     /// Global training step at which the checkpoint was written.

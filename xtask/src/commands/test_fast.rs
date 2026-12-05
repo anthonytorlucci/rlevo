@@ -55,13 +55,6 @@ const FAST_CRATES: &[FastCrate] = &[
         name: "rlevo-harness",
         features: &["record"],
     },
-    // `tests/wire_format_compat.rs` (native `EpisodeRecord` vs. the client's
-    // wire-format mirror) needs no feature here: the client's dev-dependency
-    // on `rlevo-harness` turns `record` on.
-    FastCrate {
-        name: "rlevo-benchmarks-report-client",
-        features: &[],
-    },
     FastCrate {
         name: "rlevo-environments",
         features: &[],

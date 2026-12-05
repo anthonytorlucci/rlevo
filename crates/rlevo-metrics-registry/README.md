@@ -14,23 +14,10 @@ optional unit.
 
 ## Why this crate exists
 
-Two consumers need the *same* metric vocabulary:
-
-- **`rlevo-harness`** — the on-disk recording layer classifies `tracing`
-  field names against the table to decide what to persist.
-- **`rlevo-benchmarks-report-client`** — the WASM report client groups panels
-  (RL vs EO), decides per-metric smoothing, and renders human-readable titles.
-
-The report client compiles to `wasm32` and **cannot** depend on
-`rlevo-harness`, which transitively pulls in `burn` → `rand` → `getrandom`.
-Before ADR-0015 the metric list was a flat `&[&str]` hand-copied into the client
-with no compile-time guard, and metric *semantics* (RL-vs-EO grouping,
-per-update vs per-generation cadence, titles) were re-derived in three
-disconnected hardcoded places.
-
-This crate replaces all of that with one typed [`MetricDescriptor`] table. It is
-`#![no_std]` with no dependencies, so it builds everywhere and lets both
-consumers share a single definition instead of mirroring it.
+`rlevo-harness` uses this crate's typed [`MetricDescriptor`] table to classify
+`tracing` field names for the on-disk recording layer without pulling in
+heavier dependencies. It is `#![no_std]` with no dependencies, so any consumer
+can share the single metric vocabulary.
 
 ## Public surface
 

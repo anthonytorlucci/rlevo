@@ -33,29 +33,6 @@ coevo-cooperative:
 eda-showcase:
     cargo run --release -p rlevo-examples --example eda_showcase
 
-# `trunk build` stamps the wire FORMAT_VERSION into dist/wire-version.txt
-# (Trunk.toml post_build hook); the report emitter refuses a dist/ that lags
-# the source. Every `report-*` recipe depends on this so the bundle is never
-# stale — re-running is cheap (~0.2s) when nothing changed. Needs `trunk`
-# (cargo install trunk) + the wasm32-unknown-unknown target.
-#
-# NOTE: the target must be installed for the *pinned* toolchain (the channel in
-# rust-toolchain.toml), not just the default. A rustup update can leave the pinned
-# toolchain without wasm32, surfacing as `error[E0463]: can't find crate for core`.
-# The `rustup target add` below is idempotent and self-heals that case.
-#
-# Rebuild the Leptos/WASM report client (auto-run before every report-* recipe).
-client-build:
-    rustup target add wasm32-unknown-unknown
-    cd crates/rlevo-benchmarks-report-client && trunk build --release
-
-report-ppo-cartpole: client-build
-    cargo run -p rlevo-examples --features viz-report --example report_ppo_cartpole_with_client --release
-
-report-sphere: client-build
-    cargo run -p rlevo-examples --features viz-report --example report_sphere_landscape_with_client --release
-
-
 # ── viz-examples CI targets ─────────────────────────────────────────────────
 
 build-vis-examples:

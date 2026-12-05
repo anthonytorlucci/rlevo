@@ -7,8 +7,7 @@
 //! The type set is intentionally small and terminal-shaped, so that
 //! `rlevo-core` ships zero terminal-side dependencies. `rlevo-harness`'s
 //! `RecordingTap` (behind the `record` feature) stores a [`StyledFrame`] in
-//! each `FrameRecord`, and `rlevo-benchmarks-report-client` renders it as
-//! `<pre>` text for frames without a structured family payload.
+//! each `FrameRecord` for frames without a structured family payload.
 //!
 //! No truecolor: stick to the 16-colour ANSI palette plus indexed 256-colour.
 //! See [`super::palette`] for the project-wide semantic constants every

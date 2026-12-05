@@ -60,8 +60,7 @@ const VIZ_PACKAGES: &[&str] = &[
 
 /// The terminal-UI stack. Stricter than [`VIZ_PACKAGES`]: no workspace
 /// manifest names one at all, so the live TUI deleted by ADR 0096 cannot
-/// return behind a feature flag. The other viz packages keep their members
-/// (the report client names `leptos` and `wasm-bindgen`).
+/// return behind a feature flag.
 const TERMINAL_UI_PACKAGES: &[&str] = &["ratatui", "crossterm"];
 
 /// The crate whose sources must not name the environment contract.

@@ -175,32 +175,7 @@ runs/<run_id>/index.html
 | `emit_static_html(&run, &out, &cfg)` | Writes the single-file report atomically (tmp + fsync + rename). Returns episode count, bytes written, and a `size_warning` flag. |
 | `export-report` (binary) | CLI front-end: `cargo run -p rlevo-harness --features report --bin export-report -- <run-dir> <out.html>`. |
 
-Without client assets the emitter writes the **data payloads** under a static placeholder body (manifest header and episode table); playback and charts come from the report client below, which reads those payloads. The data contract — the four `<script>` block ids above — is keyed to the record `FORMAT_VERSION` (currently `7`, per ADR 0023); the loader rejects inlined payloads stamped with any other version.
-
-### Optional Leptos/WASM client
-
-The [`rlevo-benchmarks-report-client`](../rlevo-benchmarks-report-client/) sibling crate compiles to a Leptos/WASM client that decodes the inlined payloads and renders the manifest, load warnings and episode table, convergence and population charts, and per-episode playback (a scrubber with play/pause and speed, through a per-family adapter). Building it requires the `wasm32-unknown-unknown` rustup target and the `trunk` CLI; see the sibling crate's README for the build flow.
-
-When the client artefacts are available, pass them through `EmitConfig`:
-
-```rust
-use rlevo_harness::report::{ClientAssets, EmitConfig, RecordedRun, emit_static_html};
-
-let run = RecordedRun::open("runs/<run_id>")?;
-let assets = ClientAssets::from_trunk_dist(
-    std::path::Path::new("crates/rlevo-benchmarks-report-client/dist")
-)?;
-emit_static_html(
-    &run,
-    std::path::Path::new("runs/<run_id>/index.html"),
-    &EmitConfig {
-        client_assets: Some(assets),
-        ..EmitConfig::default()
-    },
-)?;
-```
-
-The emitter replaces the placeholder body with a `<div id="rlevo-app">` mount point and inlines the WASM blob + JS shim + bundled CSS. When `client_assets` is `None`, the placeholder body ships unchanged.
+Without client assets the emitter writes the **data payloads** under a static placeholder body (manifest header and episode table). The data contract — the four `<script>` block ids above — is keyed to the record `FORMAT_VERSION` (currently `7`, per ADR 0023); the loader rejects inlined payloads stamped with any other version.
 
 ### `checkpoint` — Resume Support
 

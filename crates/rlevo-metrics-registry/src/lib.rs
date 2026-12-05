@@ -1,28 +1,21 @@
 //! Single source of truth for the canonical training-metric registry.
 //!
-//! The on-disk recording layer in `rlevo-harness` and the WASM report client
-//! (`rlevo-benchmarks-report-client`) classify metric field names against the
-//! same table. Before ADR-0015 this list was a flat `&[&str]` that was
-//! hand-copied into the report client with no compile-time or test-time guard,
-//! and the client re-derived metric *semantics* (RL-vs-EO grouping, per-update
-//! vs per-generation cadence, display titles) in three disconnected hardcoded
-//! places. This crate replaces all of that with one typed
-//! [`MetricDescriptor`] table.
+//! The on-disk recording layer in `rlevo-harness` classifies metric field
+//! names against [`CANONICAL_METRICS`], a typed [`MetricDescriptor`] table
+//! declaring each metric's paradigm, sampling cadence, display title, and
+//! optional unit.
 //!
 //! # Why a leaf crate
 //!
-//! The report client compiles to `wasm32` and cannot depend on
-//! `rlevo-harness` (which transitively pulls in `burn` → `rand` →
-//! `getrandom`). This crate is `#![no_std]` with no dependencies, so it builds
-//! everywhere and lets both consumers share one definition instead of mirroring
-//! it. See ADR-0015.
+//! This crate is `#![no_std]` with no dependencies, so any consumer can read
+//! the descriptor table without pulling in `rlevo-harness` or Burn. See
+//! ADR-0015.
 //!
 //! # Extending the registry
 //!
 //! Add one [`MetricDescriptor`] row to [`CANONICAL_METRICS`] and emit a
 //! matching `tracing::info!` field from the algorithm. The single edit makes
-//! the field visible in the on-disk recording stream and the report's RL/EO
-//! panel grouping — no client-side change required.
+//! the field visible in the on-disk recording stream.
 
 #![no_std]
 

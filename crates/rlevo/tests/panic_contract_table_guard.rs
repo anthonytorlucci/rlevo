@@ -222,12 +222,7 @@ const MINIMUM_SPECS: usize = 30;
 /// contract is a promise to *users of the library*, so a row that resolves only
 /// here is a real defect — the contract is unreachable from anything a user
 /// depends on. It is a **failure**, not a skip. Zero rows hit this today.
-const NON_PRODUCTION_CRATES: &[&str] = &[
-    "rlevo-harness",
-    "rlevo-benchmarks-report-client",
-    "rlevo-examples",
-    "rlevo-test-support",
-];
+const NON_PRODUCTION_CRATES: &[&str] = &["rlevo-harness", "rlevo-examples", "rlevo-test-support"];
 
 /// A Site cell that names **no resolvable item**, with the reason.
 ///

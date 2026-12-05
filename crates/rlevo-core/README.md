@@ -113,7 +113,7 @@ Every random draw an agent makes comes from the `rng` the driver passes, so a se
 
 ### `render` — Rendering Abstractions
 
-The rendering surface feeds the post-run visualisation product (ADRs 0013, 0096): a static-HTML report that replays env state from structured payloads. `rlevo-core` ships zero terminal-side dependencies — the rendering of frames and payloads into HTML lives downstream in `rlevo-benchmarks-report-client`.
+The rendering surface defines pure-data scene and frame abstractions with zero visualisation dependencies — drawing and viewer integration live downstream (for example in `rlevo-rerun`).
 
 **`ascii` — optional text rendering**
 
