@@ -174,15 +174,6 @@ struct ContractFile {
 const BYOE2_NOTE: &str = "BYOE-2 step 7 streams the generation run and population fan to Rerun; \
                           drawing the 2-D landscape as a 3-D heightfield Scene is not walked yet";
 
-/// What a green BYOA-1a walk does not yet show.
-const BYOA1A_NOTE: &str = "BYOA-1a does not end at the baseline: recording the run, the \
-                           learner's own metrics in the record, and showing that two \
-                           submissions faced one task are not walked yet";
-
-/// What a green BYOA-1b walk does not yet show.
-const BYOA1B_NOTE: &str = "BYOA-1b does not end at the determinism check: recording the run \
-                           and showing that two submissions faced one task are not walked yet";
-
 /// What a green template walk does not yet show.
 const TEMPLATE_NOTE: &str = "the seam is rendered by xtask, not by cargo-generate itself, and its \
                              table is printed, not checked: the release checklist runs cargo \
@@ -237,7 +228,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOA1A,
             contract: None,
         },
-        note: Some(BYOA1A_NOTE),
+        note: None,
     },
     // An optimiser author: a strategy of their own, and a control that never
     // moves, on a shipped landscape.
@@ -248,7 +239,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOA1B,
             contract: None,
         },
-        note: Some(BYOA1B_NOTE),
+        note: None,
     },
     // A learner: the README's Quick Start, pasted into a new crate. The
     // README's and the crate docs' `rlevo` lines must name this release.

@@ -19,21 +19,21 @@ use crate::null::Null;
 const BEST_EVER: &str = StrategyMetrics::BEST_FITNESS_EVER;
 
 /// The shipped landscape's dimension.
-const DIM: usize = 4;
+pub(crate) const DIM: usize = 4;
 /// The largest change the hill-climber makes to one coordinate.
 const STEP: f32 = 0.5;
-const TRIALS: usize = 2;
-const BUDGET: usize = 60;
-const BASE_SEED: u64 = 2026;
+pub(crate) const TRIALS: usize = 2;
+pub(crate) const BUDGET: usize = 60;
+pub(crate) const BASE_SEED: u64 = 2026;
 
 /// One run's reports, by trial index.
 type Trials = BTreeMap<usize, TrialReport>;
 
-fn sphere() -> Sphere {
+pub(crate) fn sphere() -> Sphere {
     Sphere::new(DIM).expect("a positive dimension")
 }
 
-fn params() -> HillClimberParams {
+pub(crate) fn params() -> HillClimberParams {
     let (low, high) = sphere().bounds();
     #[allow(clippy::cast_possible_truncation)]
     HillClimberParams {

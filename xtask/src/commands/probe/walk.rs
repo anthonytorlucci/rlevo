@@ -227,8 +227,9 @@ pub const BYOE2: Walk = Walk {
     ],
 };
 
-/// BYOA-1b: an optimiser author's walk, from an empty directory to a harness
-/// run of their own `Strategy`, compared with a strategy that never moves.
+/// BYOA-1b: an optimiser author's walk, from an empty directory to a streamed
+/// Rerun run and task-fingerprint proof of their own `Strategy`, compared with
+/// a strategy that never moves.
 pub const BYOA1B: Walk = Walk {
     prefix: "BYOA-STEP",
     allowed_deps: RERUN_DEPS,
@@ -255,6 +256,14 @@ pub const BYOA1B: Walk = Walk {
             label: "determinism",
             fatal: true,
         },
+        Step {
+            label: "stream-rerun",
+            fatal: true,
+        },
+        Step {
+            label: "same-task-proof",
+            fatal: true,
+        },
     ],
     levels: &[
         Level {
@@ -278,12 +287,26 @@ pub const BYOA1B: Walk = Walk {
             reports: &["run-trials", "ordering", "determinism"],
             verifies: &[],
         },
+        Level {
+            feature: Some("rerun"),
+            step: "stream-rerun",
+            built: None,
+            reports: &[],
+            verifies: &["stream-rerun"],
+        },
+        Level {
+            feature: Some("fingerprint"),
+            step: "same-task-proof",
+            built: None,
+            reports: &[],
+            verifies: &["same-task-proof"],
+        },
     ],
 };
 
 /// BYOA-1a: an algorithm author's walk, from an empty directory to a learner
-/// of their own, trained and measured on a shipped environment against a
-/// random baseline.
+/// of their own, trained, measured, streamed to Rerun, and task-fingerprinted
+/// on a shipped environment against a random baseline.
 ///
 /// Its levels are not in step order: the environment (step 5) is built
 /// before the training run (step 4), which needs it.
@@ -307,6 +330,18 @@ pub const BYOA1A: Walk = Walk {
         },
         Step {
             label: "baseline",
+            fatal: true,
+        },
+        Step {
+            label: "stream-rerun",
+            fatal: true,
+        },
+        Step {
+            label: "custom-metrics",
+            fatal: true,
+        },
+        Step {
+            label: "same-task-proof",
             fatal: true,
         },
     ],
@@ -338,6 +373,27 @@ pub const BYOA1A: Walk = Walk {
             built: None,
             reports: &["baseline"],
             verifies: &[],
+        },
+        Level {
+            feature: Some("rerun"),
+            step: "stream-rerun",
+            built: None,
+            reports: &[],
+            verifies: &["stream-rerun"],
+        },
+        Level {
+            feature: Some("metrics"),
+            step: "custom-metrics",
+            built: None,
+            reports: &[],
+            verifies: &["custom-metrics"],
+        },
+        Level {
+            feature: Some("fingerprint"),
+            step: "same-task-proof",
+            built: None,
+            reports: &[],
+            verifies: &["same-task-proof"],
         },
     ],
 };

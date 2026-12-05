@@ -15,6 +15,12 @@ const TRIALS: usize = 2;
 /// Output JSON written by step 7 for `tests/verify.rs`.
 pub const JSON_PATH: &str = "json-out/report.json";
 
+/// Runs the thermostat suite with `JsonReporter` alone and writes the
+/// `BenchmarkReport` JSON to [`JSON_PATH`].
+///
+/// # Errors
+///
+/// Returns an error if [`JsonReporter::write_error`] reports a write failure.
 pub fn run() -> Result<(), String> {
     let config = EvaluatorConfig {
         num_episodes: EPISODES,
