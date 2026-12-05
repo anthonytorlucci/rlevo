@@ -8661,7 +8661,6 @@ dependencies = [
  "rand 0.10.3",
  "rayon",
  "rlevo-core",
- "rlevo-metrics-registry",
  "serde",
  "serde_json",
  "tempfile",
@@ -8680,10 +8679,6 @@ dependencies = [
  "rlevo-environments",
  "rlevo-evolution",
 ]
-
-[[package]]
-name = "rlevo-metrics-registry"
-version = "0.6.1"
 
 [[package]]
 name = "rlevo-reinforcement-learning"

@@ -72,10 +72,6 @@ const FAST_CRATES: &[FastCrate] = &[
         features: &[],
     },
     FastCrate {
-        name: "rlevo-metrics-registry",
-        features: &[],
-    },
-    FastCrate {
         name: "rlevo-reinforcement-learning",
         features: &[],
     },

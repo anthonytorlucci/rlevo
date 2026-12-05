@@ -168,6 +168,54 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`rlevo-metrics-registry` is removed from the workspace, and
+  `rlevo_harness::metrics_registry` is deleted, with no successor.**
+  `rlevo-metrics-registry` stays published at `0.6.1` on crates.io, unyanked,
+  with no further releases. Metric names are declared beside the code that
+  emits them (`rlevo_core::fitness::UPDATE_TARGET`, `StrategyMetrics`,
+  `CoEAMetrics`), and `rlevo-rerun`'s `UpdateLayer` records every numeric
+  field of an update event without a central name table.
+- **Harness results are renamed to `*Summary` and event consumers to `*Sink`
+  (ADR 0104).** With no deprecation aliases:
+  - `rlevo_harness::report` → `rlevo_harness::summary` (`BenchmarkReport` →
+    `SuiteSummary`, `TrialReport` → `TrialSummary`; `EpisodeSummary`, `Phase`,
+    and `Provenance` keep their names under `summary`).
+  - `rlevo_harness::reporter` → `rlevo_harness::sink` (`Reporter` → `RunSink`,
+    `LoggingReporter` → `LoggingSink`, `JsonReporter` → `JsonSink` with
+    `JsonSink::summary(&self)` replacing `report(&self)`, `MultiReporter` →
+    `MultiSink`; `Boundary` and `Frame` keep their names under `sink`).
+  - Serialized JSON field names are unchanged, so 0.6.x checkpoints and JSON
+    documents remain readable.
+- **The legacy recording layer, static-HTML report stack, WASM report client,
+  payload traits, `AsciiRenderable`, and `PopulationObserver` are deleted,
+  with no aliases (ADR 0103).** Replace with `rlevo_core::render::{Scene,
+  SceneSource}` and the separate `rlevo-rerun` sink crate:
+  - **Features removed:** `rlevo/viz-report`, `rlevo-harness/report`,
+    `rlevo-harness/record`, and `rlevo-environments/record`.
+  - **Report stack & client removed:** `rlevo-benchmarks-report-client`, the
+    `export-report` binary, and `rlevo_harness::report::{html, replay}`
+    (`ClientAssets`, `EmitConfig`, `EmitError`, `EmitOutcome`,
+    `emit_static_html`, `EpisodeIndex`, `OpenError`, `OpenWarning`,
+    `RecordedRun`). The six `report_*_with_client` examples in
+    `rlevo-examples` are ported to `rerun_*` behind `--features rerun`.
+  - **On-disk `.rec` recording removed:** `rlevo_harness::record`
+    (`RecordingTap`, `RecordingReporter`, `PopulationReporter`,
+    `RecordingLayer`, `RecordSink`, `RecordWriter`, `EpisodeRecord`,
+    `FamilyPayload`, `RunManifest`, `RunId::new_now`, `CheckpointRef`,
+    `read_episode_record`) and `rlevo_environments::bench`
+    (`RecordedEnvFamily` and its 35 implementations). Existing `.rec`
+    (format 7) and `run.toml` files are no longer readable; there is no
+    `.rec`-to-`.rrd` converter.
+  - **Legacy render surface removed:** the five `*PayloadSource` traits and
+    their snapshot types (`Classic2D`, `Grid`, `Tabular`, `Box2d`,
+    `Locomotion2D`), `rlevo_core::render::{styled, palette, ascii}`,
+    `render_styled`, `AsciiRenderable`, and the `rlevo_environments::render`
+    re-export shim. `Point2` stays in `rlevo_core::render::scene`.
+  - **Evolution observer removed:** `rlevo_evolution::observer`
+    (`PopulationObserver`, `PopulationSnapshot`, `SharedPopulationObserver`)
+    and `EvolutionaryLoop::with_observer` (population spread reaches sinks via
+    `StrategyMetrics` and `GenerationProbe::emit_metrics`).
+
 - **`EpisodicTrial` is `#[non_exhaustive]`.** Build one with
   `EpisodicTrial::new(env, agent, agent_seed)`, and give it a scene with
   `with_scene`; its three fields stay public. **A `Suite` can no longer be

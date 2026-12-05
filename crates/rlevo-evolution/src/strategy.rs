@@ -971,12 +971,8 @@ where
         // user space — a `Minimize` landscape's `best_fitness` is its natural
         // cost (Sphere → 0).
         let metrics = metrics_canon.in_sense(sense);
-        // Structured per-generation event. Picked up by the
-        // canonical-metric registry (`rlevo-metrics-registry`'s
-        // `CANONICAL_METRICS`) so the recording layer stores the fitness
-        // curve without coupling this crate to the harness. Field names
-        // match the registry verbatim; renaming any of them requires a
-        // paired update on the registry side.
+        // Structured per-generation progress event for tracing subscribers.
+        // Formal metrics reach sinks through `GenerationProbe::emit_metrics`.
         tracing::info!(
             generation = metrics.generation,
             population_size = metrics.population_size,

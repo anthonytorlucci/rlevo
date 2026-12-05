@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn test_cone_of_a_crate_with_no_dependencies_is_empty() {
         assert_eq!(
-            cone_from_tree("rlevo-metrics-registry v0.5.0 (/stage)\n"),
+            cone_from_tree("leaf v0.1.0 (/stage)\n"),
             Vec::<String>::new()
         );
     }

@@ -12,8 +12,6 @@
 //! - [`suite`] — grouping and factory type for environments under test.
 //! - [`metrics`] — core statistics (return, length, throughput), EA metrics, and
 //!   RL metric name constants.
-//! - [`metrics_registry`] — shared registry for metric name constants used
-//!   across evaluator and sinks.
 //! - [`sink`] — event-sink trait ([`sink::RunSink`]) plus `logging` and `json` sinks.
 //! - [`summary`] — in-memory summary types written by the evaluator.
 //! - [`checkpoint`] — atomic partial-summary persistence for crash recovery.
@@ -22,7 +20,6 @@
 pub mod checkpoint;
 pub mod evaluator;
 pub mod metrics;
-pub mod metrics_registry;
 pub mod sink;
 #[doc(hidden)]
 pub mod storage;

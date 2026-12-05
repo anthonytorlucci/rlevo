@@ -13,9 +13,6 @@ build = "build.rs"
 
 [dependencies]
 rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
-# Shared single-source-of-truth metric registry (ADR-0015). Tiny no_std
-# leaf crate.
-rlevo-metrics-registry = { path = "../rlevo-metrics-registry", version = "0.6.1" }
 rayon = "1"
 rand = { workspace = true }
 tracing = { workspace = true }

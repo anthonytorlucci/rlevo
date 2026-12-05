@@ -8,7 +8,6 @@ members = [
     "crates/rlevo-examples",
     "crates/rlevo-harness",
     "crates/rlevo-hybrid",
-    "crates/rlevo-metrics-registry",
     "crates/rlevo-reinforcement-learning",
     "crates/rlevo-rerun",
     "crates/rlevo-test-support",

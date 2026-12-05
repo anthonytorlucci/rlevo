@@ -107,10 +107,6 @@ The module's constants name what the harness measures itself: `return/{mean,medi
 
 A name an agent or a strategy reports is declared beside the code that emits it. An `EvolutionaryLoop`'s names are associated constants on `rlevo_evolution::strategy::StrategyMetrics`, next to the accessor of each value (`StrategyMetrics::BEST_FITNESS_EVER` is `ea/best_fitness_ever`), and a `CoEvolutionaryLoop`'s are on `CoEAMetrics`.
 
-### `metrics_registry` — Canonical Metric Names
-
-Always-on re-export of the `rlevo-metrics-registry` leaf crate (ADR 0015). Supplies the single source of truth for canonical metric field names — `CANONICAL_METRICS`, `is_canonical_metric`, `MetricDescriptor`/`MetricKind`, `Cadence`, `descriptor`, `is_per_generation`, `title_for` — so the recorder (`RecordingLayer`) and the report client agree on which `tracing` fields are promoted to metrics.
-
 ### `summary` — Result Types
 
 | Item | Description |
