@@ -5,7 +5,7 @@ use rlevo::core::render::{Point2, Rect, Scene};
 use rlevo::envs::wrappers::TimeLimit;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo::harness::metrics::RETURN_MEAN;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
 
 use crate::TIME_LIMIT;
@@ -59,17 +59,17 @@ pub fn run() -> Result<String, String> {
     let suite = Suite::new("byoe-1").with_env(ENV_ID, |seed| {
         TimeLimit::new(TankFarm::with_seed(seed), TIME_LIMIT)
     });
-    let mut reporter = LoggingReporter::default();
-    let report = Evaluator::new(config).run_suite(&suite, |_seed| Proportional, &mut reporter);
+    let mut sink = LoggingSink::default();
+    let summary = Evaluator::new(config).run_suite(&suite, |_seed| Proportional, &mut sink);
 
-    if report.trials.len() != TRIALS {
+    if summary.trials.len() != TRIALS {
         return Err(format!(
-            "expected {TRIALS} trials, the report holds {}",
-            report.trials.len()
+            "expected {TRIALS} trials, the summary holds {}",
+            summary.trials.len()
         ));
     }
     let mut returns = Vec::with_capacity(TRIALS);
-    for trial in &report.trials {
+    for trial in &summary.trials {
         if trial.errored {
             return Err(format!(
                 "a trial on `{}` errored: {}",

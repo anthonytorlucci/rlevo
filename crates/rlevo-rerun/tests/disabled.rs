@@ -8,9 +8,9 @@
 use std::process::Command;
 
 use rlevo_core::environment::EpisodeStatus;
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 /// Set in the child, which does the checking.
@@ -61,7 +61,7 @@ fn a_disabled_rerun_records_nothing_and_reports_nothing() {
         Boundary::EvaluationEpisode { index: 0, step: 3 },
         &[],
     );
-    sink.on_trial_end(&trial, &TrialReport::new(key, "cartpole".to_string(), 1));
+    sink.on_trial_end(&trial, &TrialSummary::new(key, "cartpole".to_string(), 1));
 
     // A trial that ends before its first episode has not tried to open a
     // file; none must be written for it at the suite's end either.
@@ -73,10 +73,10 @@ fn a_disabled_rerun_records_nothing_and_reports_nothing() {
     sink.on_trial_start(&unstarted);
     sink.on_trial_end(
         &unstarted,
-        &TrialReport::new(key, "cartpole".to_string(), 2),
+        &TrialSummary::new(key, "cartpole".to_string(), 2),
     );
 
-    sink.on_suite_end(&BenchmarkReport::new("suite".to_string(), 0));
+    sink.on_suite_end(&SuiteSummary::new("suite".to_string(), 0));
 
     assert_eq!(sink.files(), Vec::<std::path::PathBuf>::new());
     assert_eq!(sink.viewer_instructions(), None);

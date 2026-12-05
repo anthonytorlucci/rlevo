@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, TrialReport};
-use rlevo_harness::reporter::{Boundary, Frame, Reporter};
+use rlevo_harness::sink::{Boundary, Frame, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, SuiteSummary, TrialSummary};
 
 use crate::band::{self, BandFile, EnvSeries};
 use crate::blueprint;
@@ -28,7 +28,7 @@ use crate::trial::{
 pub struct RerunConfig {
     /// The directory recordings are written under, created if absent. Each
     /// run gets a directory of its own inside it, named for the run's ID
-    /// ([`BenchmarkReport::run_id`]), so one sink may record run after run,
+    /// ([`SuiteSummary::run_id`]), so one sink may record run after run,
     /// and a run resumed from a checkpoint finds the files it began.
     pub output_dir: PathBuf,
     /// A short name for what is being run, usually the algorithm (`"ppo"`).
@@ -137,17 +137,17 @@ struct Ended {
     facts: Vec<(&'static str, String)>,
 }
 
-/// A [`Reporter`] that records a run as rerun `.rrd` files, one per trial.
+/// A [`RunSink`] that records a run as rerun `.rrd` files, one per trial.
 ///
 /// See the [crate docs](crate) for what a run writes. Build one, hand it to
 /// `Evaluator::run_suite` or `run_trials` (alone, or in a
-/// [`MultiReporter`](rlevo_harness::reporter::MultiReporter) beside a
-/// `JsonReporter`), and read [`viewer_instructions`](Self::viewer_instructions)
+/// [`MultiSink`](rlevo_harness::sink::MultiSink) beside a
+/// `JsonSink`), and read [`viewer_instructions`](Self::viewer_instructions)
 /// afterwards.
 ///
 /// A run's files are in `<output_dir>/<run ID>/`, and the run ID is in the
-/// harness's report ([`BenchmarkReport::run_id`]): that is what joins a
-/// report's JSON to its recordings. At the suite's end the sink writes the
+/// harness's summary ([`SuiteSummary::run_id`]): that is what joins a
+/// summary's JSON to its recordings. At the suite's end the sink writes the
 /// run's blueprint beside them, `<run label>.rbl`, the layout the viewer
 /// opens the run's metrics in, when there is something to lay out. One sink
 /// may record run after run. A run is no longer being recorded when the next
@@ -377,7 +377,7 @@ impl RerunSink {
     /// Only environments this process ran a trial of are here, so a band
     /// file of one from an earlier process averaged trials that have since
     /// changed: it is replaced, or removed when no band is written.
-    fn write_bands(&mut self, report: &BenchmarkReport) {
+    fn write_bands(&mut self, report: &SuiteSummary) {
         let series = std::mem::take(&mut self.series);
         let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
             return;
@@ -473,7 +473,7 @@ impl RerunSink {
     /// fans would be in no view. Such a trial is given the families, and the
     /// members, this process's trials of its environment logged, or of any
     /// environment when none of its trials ran here.
-    fn with_earlier_fans(&self, report: &BenchmarkReport) -> Vec<FanView> {
+    fn with_earlier_fans(&self, report: &SuiteSummary) -> Vec<FanView> {
         let mut fans = self.fan_views.clone();
         for trial in &report.trials {
             let key = (trial.key.env_idx, trial.key.trial_idx);
@@ -518,7 +518,7 @@ impl RerunSink {
     /// that names no environment, or trials that logged no metric. A
     /// blueprint of empty grids would stand in for the viewer's own layout
     /// and show less than it.
-    fn write_blueprint(&mut self, report: &BenchmarkReport) {
+    fn write_blueprint(&mut self, report: &SuiteSummary) {
         let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
             return;
         };
@@ -563,7 +563,7 @@ impl RerunSink {
     }
 }
 
-impl Reporter for RerunSink {
+impl RunSink for RerunSink {
     fn on_suite_start(&mut self, suite: &SuiteInfo) {
         self.suite.clone_from(&suite.name);
         // A sink may be handed to one run after another; what it knows of a
@@ -728,7 +728,7 @@ impl Reporter for RerunSink {
         self.run.is_some()
     }
 
-    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport) {
+    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialSummary) {
         let Some(run) = &self.run else {
             return;
         };
@@ -742,7 +742,7 @@ impl Reporter for RerunSink {
         let eval_episodes = report
             .episodes
             .iter()
-            .filter(|ep| ep.phase == rlevo_harness::report::Phase::Evaluation)
+            .filter(|ep| ep.phase == rlevo_harness::summary::Phase::Evaluation)
             .count();
         let mut facts = vec![
             ("errored", report.errored.to_string()),
@@ -787,7 +787,7 @@ impl Reporter for RerunSink {
         }
     }
 
-    fn on_suite_end(&mut self, report: &BenchmarkReport) {
+    fn on_suite_end(&mut self, report: &SuiteSummary) {
         // Every trial of a run is of one kind. If none reached an episode or
         // a generation, the run says nothing either, and its files are filed
         // as episodic: arbitrary, but together.

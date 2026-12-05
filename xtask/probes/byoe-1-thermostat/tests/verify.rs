@@ -163,7 +163,7 @@ fn check_provenance(where_: &str, prov: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Step 7 (`export-json`): verify the JSON written by `JsonReporter` alone.
+/// Step 7 (`export-json`): verify the JSON written by `JsonSink` alone.
 fn verify_json() -> Result<String, String> {
     let doc = read_json("json-out/report.json")?;
     let report_prov = doc

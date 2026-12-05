@@ -7,7 +7,7 @@
 //!
 //! There are two distinct boundary shapes and this test pins both through
 //! [`Evaluator::run_suite`] (which drives the harness's `train` loop and
-//! delivers completed episodes to [`Reporter::on_episode`]):
+//! delivers completed episodes to [`RunSink::on_episode`]):
 //!
 //! 1. **Budget ends exactly on a terminal step** (`5 * EP_LEN` steps). The old
 //!    loop issued a trailing `reset()` after the final terminal step, opening
@@ -27,9 +27,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use burn::tensor::Device;
 
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo::harness::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-use rlevo::harness::reporter::Reporter;
+use rlevo::harness::sink::RunSink;
 use rlevo::harness::suite::{Suite, SuiteInfo, TrialInfo};
+use rlevo::harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
 use rlevo_core::reward::ScalarReward;
 
@@ -105,13 +105,13 @@ impl Environment for FixedLenEnv {
     }
 }
 
-/// Reporter that collects every episode delivered to [`Reporter::on_episode`].
+/// Sink that collects every episode delivered to [`RunSink::on_episode`].
 #[derive(Debug, Default)]
-struct CountingReporter {
+struct CountingSink {
     episodes: Vec<EpisodeSummary>,
 }
 
-impl Reporter for CountingReporter {
+impl RunSink for CountingSink {
     fn on_suite_start(&mut self, _suite: &SuiteInfo) {}
 
     fn on_trial_start(&mut self, _trial: &TrialInfo) {}
@@ -124,9 +124,9 @@ impl Reporter for CountingReporter {
         false
     }
 
-    fn on_trial_end(&mut self, _trial: &TrialInfo, _report: &TrialReport) {}
+    fn on_trial_end(&mut self, _trial: &TrialInfo, _summary: &TrialSummary) {}
 
-    fn on_suite_end(&mut self, _report: &BenchmarkReport) {}
+    fn on_suite_end(&mut self, _summary: &SuiteSummary) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -153,7 +153,7 @@ struct RunCounts {
 /// Drive a DQN agent with [`Evaluator::run_suite`] against [`FixedLenEnv`] for
 /// `total_steps` training steps and zero evaluation episodes, returning the
 /// observed `reset()` / `step()` counts and every episode delivered to
-/// [`Reporter::on_episode`].
+/// [`RunSink::on_episode`].
 fn run_training_suite(total_steps: usize) -> RunCounts {
     let _guard = flex_guard();
 
@@ -176,8 +176,8 @@ fn run_training_suite(total_steps: usize) -> RunCounts {
         ..Default::default()
     });
 
-    let mut reporter = CountingReporter::default();
-    let report = evaluator.run_suite(
+    let mut sink = CountingSink::default();
+    let summary = evaluator.run_suite(
         &suite,
         move |agent_seed| {
             let device = seeded_device(agent_seed);
@@ -194,24 +194,24 @@ fn run_training_suite(total_steps: usize) -> RunCounts {
                 DqnAgent::new(model, config, device).expect("valid config");
             agent
         },
-        &mut reporter,
+        &mut sink,
     );
 
-    assert_eq!(report.trials.len(), 1);
+    assert_eq!(summary.trials.len(), 1);
     assert!(
-        !report.trials[0].errored,
+        !summary.trials[0].errored,
         "trial errored: {:?}",
-        report.trials[0].error_message
+        summary.trials[0].error_message
     );
     assert!(
-        report.trials[0].episodes.is_empty(),
+        summary.trials[0].episodes.is_empty(),
         "num_episodes is 0 so no evaluation episodes should be recorded"
     );
 
     RunCounts {
         resets: resets.load(Ordering::Relaxed),
         steps: steps.load(Ordering::Relaxed),
-        delivered: reporter.episodes,
+        delivered: sink.episodes,
     }
 }
 
@@ -219,7 +219,7 @@ fn assert_completed_training_episodes(delivered: &[EpisodeSummary], expected: us
     assert_eq!(
         delivered.len(),
         expected,
-        "expected {expected} completed training episodes via Reporter::on_episode, got {}",
+        "expected {expected} completed training episodes via RunSink::on_episode, got {}",
         delivered.len()
     );
     for (idx, ep) in delivered.iter().enumerate() {

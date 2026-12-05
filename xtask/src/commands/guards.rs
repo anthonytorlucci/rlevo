@@ -70,7 +70,7 @@ const HARNESS: &str = "rlevo-harness";
 const UMBRELLA: &str = "rlevo";
 const ENVIRONMENTS: &str = "rlevo-environments";
 
-/// The rerun adapter: a sink for the harness's reports, so it depends on the
+/// The rerun adapter: a sink for the harness's runs, so it depends on the
 /// harness, and the one published crate that links [`RERUN`].
 const RERUN_ADAPTER: &str = "rlevo-rerun";
 /// The package the adapter exists to link. Its own tree holds packages in

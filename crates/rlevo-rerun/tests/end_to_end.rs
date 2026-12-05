@@ -10,15 +10,15 @@ use rlevo_environments::classic::cartpole::{
     CartPole, CartPoleAction, CartPoleConfig, CartPoleObservation,
 };
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{Suite, SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{path, read, trial_file};
 
 /// The file of trial `idx` of `report`'s run, written into `dir`.
-fn file(dir: &std::path::Path, report: &BenchmarkReport, idx: usize) -> std::path::PathBuf {
+fn file(dir: &std::path::Path, report: &SuiteSummary, idx: usize) -> std::path::PathBuf {
     let run_id = report.run_id.as_deref().expect("a run has an ID");
     trial_file(dir, run_id, "alt", 0, "cartpole", idx)
 }
@@ -76,7 +76,7 @@ struct Tee<'a> {
     delivered: Vec<(TrialKey, EpisodeSummary)>,
 }
 
-impl Reporter for Tee<'_> {
+impl RunSink for Tee<'_> {
     fn on_suite_start(&mut self, suite: &SuiteInfo) {
         self.sink.on_suite_start(suite);
     }
@@ -93,16 +93,16 @@ impl Reporter for Tee<'_> {
     fn wants_metrics(&self) -> bool {
         self.sink.wants_metrics()
     }
-    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport) {
+    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialSummary) {
         self.sink.on_trial_end(trial, report);
     }
-    fn on_suite_end(&mut self, report: &BenchmarkReport) {
+    fn on_suite_end(&mut self, report: &SuiteSummary) {
         self.sink.on_suite_end(report);
     }
 }
 
-/// A run's report, its sink, and the episodes the harness delivered.
-type Run = (BenchmarkReport, RerunSink, Vec<(TrialKey, EpisodeSummary)>);
+/// A run's summary, its sink, and the episodes the harness delivered.
+type Run = (SuiteSummary, RerunSink, Vec<(TrialKey, EpisodeSummary)>);
 
 fn run(cfg: EvaluatorConfig, dir: &std::path::Path) -> Run {
     let mut sink = RerunSink::new(RerunConfig::new(dir, "alt")).expect("the directory exists");

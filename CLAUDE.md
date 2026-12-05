@@ -24,14 +24,13 @@ patterns.
 See [`docs/rules.md`](docs/rules.md) for the full constraint list. Read it before
 making implementation decisions. The single most important rule: **production
 crates must not depend on any visualization crate** (`ratatui`, `leptos`, chart
-crates, ...); `rlevo-harness` is the sole exception, and only behind its
-`report` / `record` feature gates. The umbrella `rlevo` carries
-`rlevo-harness` at its default features, which link no visualization
-crate, and re-exports it as `rlevo::harness` (ADR 0084). No other
-production crate depends on it, except `rlevo-environments` under its
-off-by-default `record` feature and the rerun adapter `rlevo-rerun`, the one
-crate that links `rerun` and a member no default build includes. The
-benchmark/viz layer consumes production types, never constrains them.
+crates, ...). `rlevo-harness` carries no visualization dependencies either;
+the umbrella `rlevo` carries `rlevo-harness` at its default features and
+re-exports it as `rlevo::harness` (ADR 0084). No other production crate
+depends on `rlevo-harness`, except sink adapter crates such as the rerun
+adapter `rlevo-rerun`, the one crate that links `rerun` and a member no
+default build includes. The benchmark/viz layer consumes production types,
+never constrains them.
 
 The second: **library crates select no Burn backend** (ADR 0080). The
 workspace `burn` entry is `default-features = false, features = ["std"]`;
@@ -123,8 +122,8 @@ is refused.
 The layering rules no compiler checks are checked by **`cargo xtask guards`**,
 on every pull request (`crate-tests.yml`, `layering guards`): `rlevo-evolution`
 names no path into the environment contract (ADR 0002); no published crate
-depends on `rlevo-harness` but the umbrella, `rlevo-rerun`, and
-`rlevo-environments` only under `record`; the umbrella's default features turn
+depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`)
+(`only-umbrella-and-sinks-depend-on-harness`); the umbrella's default features turn
 on no viz, recording or `rerun` feature; no published crate reaches a viz
 package at its default features, in its build or its tests, but `rlevo-rerun`,
 which may reach `rerun` and a viz package only through it; no workspace
@@ -194,7 +193,7 @@ verbatim quotes, or a plain `→` used as flow/rename shorthand.
 - `crates/rlevo-core/src/environment.rs`: the `Environment` trait, the `Snapshot<O>` struct every `reset` and `step` returns (read through its fields), `EpisodeStatus`, `EnvironmentError`; the emission model and construction are documented there as patterns, not traits (ADR 0090)
 - `crates/rlevo-core/src/base.rs`: `Observation`, `Action`, `HostRow` (the row a tensor is built from)
 - `crates/rlevo-core/src/reward.rs`: `ScalarReward`, the one reward type, and its finiteness obligation
-- `crates/rlevo-core/src/render/scene.rs`: `Scene`, a frame as named parts of geometry (+y up, no styling), and `SceneSource`, the opt-in trait an environment implements to be drawn, through `&self`; `Suite::with_scene` takes it, or any `Fn(&E) -> Scene`, and the harness hands sampled frames to `Reporter::on_frame`
+- `crates/rlevo-core/src/render/scene.rs`: `Scene`, a frame as named parts of geometry (+y up, no styling), and `SceneSource`, the opt-in trait an environment implements to be drawn, through `&self`; `Suite::with_scene` takes it, or any `Fn(&E) -> Scene`, and the harness hands sampled frames to `RunSink::on_frame`
 - `crates/rlevo-core/src/agent.rs`: `Agent`, the one agent seam: `act`, and four hooks that default to doing nothing (`on_transition`, `on_episode_end`, `set_training`, `emit_metrics`), so a frozen policy is one method long; and `Transition`, the step a learner is shown and the replay stores (ADR 0095)
 - `crates/rlevo-harness/src/evaluator.rs`: `EpisodicTrial` and `train`, the one loop that drives an `Agent`. Its private `play_episode` holds the status rule for both phases: a transition carries the snapshot's status unchanged, and an episode cut at `max_steps` ends `Truncated` for the agent while its last transition stays `Running`
 - `crates/rlevo-reinforcement-learning/src/replay/`: the off-policy agents' replay buffers — moved out of core in ADR 0003, reshaped as a strategy seam in ADR 0050, crate-private but for the `PrioritizedReplaySettings` opt-in since ADR 0095

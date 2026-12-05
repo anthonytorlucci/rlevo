@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rlevo::core::fitness::Metric;
 use rlevo::harness::evaluator::Evaluator;
 use rlevo::harness::metrics::{RETURN_MEAN, STEPS_PER_SEC, WALL_CLOCK_SECONDS};
-use rlevo::harness::report::{BenchmarkReport, TrialReport};
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
+use rlevo::harness::summary::{SuiteSummary, TrialSummary};
 use rlevo::prelude::{
     Agent, DiscreteAction, Environment, EnvironmentError, EpisodeStatus, Rng, RngExt, Snapshot,
     Transition,
@@ -129,7 +129,7 @@ fn baseline() -> Result<String, String> {
     let random = return_mean(&Evaluator::new(config()).run_suite(
         &suite,
         |_seed| Uniform,
-        &mut LoggingReporter::new(),
+        &mut LoggingSink::new(),
     ))?;
     if learned <= random {
         return Err(format!(
@@ -148,11 +148,11 @@ fn baseline() -> Result<String, String> {
 }
 
 /// The run's one trial, which must not have errored.
-fn only_trial(report: &BenchmarkReport) -> Result<&TrialReport, String> {
-    let [trial] = report.trials.as_slice() else {
+fn only_trial(summary: &SuiteSummary) -> Result<&TrialSummary, String> {
+    let [trial] = summary.trials.as_slice() else {
         return Err(format!(
-            "expected 1 trial, the report holds {}",
-            report.trials.len()
+            "expected 1 trial, the summary holds {}",
+            summary.trials.len()
         ));
     };
     if trial.errored {
@@ -164,8 +164,8 @@ fn only_trial(report: &BenchmarkReport) -> Result<&TrialReport, String> {
     Ok(trial)
 }
 
-fn return_mean(report: &BenchmarkReport) -> Result<f64, String> {
-    only_trial(report)?
+fn return_mean(summary: &SuiteSummary) -> Result<f64, String> {
+    only_trial(summary)?
         .scalars
         .get(RETURN_MEAN)
         .copied()
@@ -188,15 +188,15 @@ fn statuses() -> Result<Endings, String> {
         log: Arc::clone(&env_log),
     });
     let agent_log = Arc::clone(&log);
-    let report = Evaluator::new(config()).run_suite(
+    let summary = Evaluator::new(config()).run_suite(
         &suite,
         move |_seed| Watched {
             inner: learner(),
             log: Arc::clone(&agent_log),
         },
-        &mut LoggingReporter::new(),
+        &mut LoggingSink::new(),
     );
-    only_trial(&report)?;
+    only_trial(&summary)?;
     let events = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
     read_statuses(&events, config().max_steps)
 }
@@ -336,10 +336,10 @@ fn read_statuses(events: &[Event], max_steps: usize) -> Result<Endings, String> 
 
 /// Two runs of the learner, value by value: every scalar but the two the
 /// wall clock sets, every counter, and every evaluation episode.
-fn repeats(first: &TrialReport, second: &TrialReport) -> Result<usize, String> {
+fn repeats(first: &TrialSummary, second: &TrialSummary) -> Result<usize, String> {
     let untimed =
         |key: &&String| key.as_str() != WALL_CLOCK_SECONDS && key.as_str() != STEPS_PER_SEC;
-    let keys = |trial: &TrialReport| {
+    let keys = |trial: &TrialSummary| {
         trial
             .scalars
             .keys()

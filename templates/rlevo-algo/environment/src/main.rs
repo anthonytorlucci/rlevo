@@ -11,9 +11,9 @@ use rlevo::burn::tensor::Device;
 use rlevo::envs::wrappers::TimeLimit;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo::harness::metrics::{EPISODE_LENGTH_MEAN, RETURN_MEAN};
-use rlevo::harness::report::BenchmarkReport;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
+use rlevo::harness::summary::SuiteSummary;
 use rlevo::prelude::{Agent, DiscreteAction, Observation, Rng, RngExt};
 use rlevo::rl::algorithms::dqn::dqn_agent::DqnAgent;
 use rlevo::rl::algorithms::dqn::dqn_config::DqnTrainingConfig;
@@ -81,10 +81,10 @@ fn dqn(seed: u64) -> DqnAgent<MlpQNetwork, Cell, Move, 2> {
 
 /// One row of the table: the agent's mean evaluation return and episode
 /// length, averaged over its trials.
-fn row(name: &str, report: &BenchmarkReport) -> Result<String, String> {
+fn row(name: &str, summary: &SuiteSummary) -> Result<String, String> {
     let mut returns = 0.0;
     let mut lengths = 0.0;
-    for trial in &report.trials {
+    for trial in &summary.trials {
         if trial.errored {
             let why = trial.error_message.as_deref().unwrap_or("no message");
             return Err(format!("{name}: a trial errored: {why}"));
@@ -93,25 +93,25 @@ fn row(name: &str, report: &BenchmarkReport) -> Result<String, String> {
         lengths += trial.scalars[EPISODE_LENGTH_MEAN];
     }
     #[allow(clippy::cast_precision_loss)]
-    let trials = report.trials.len() as f64;
+    let trials = summary.trials.len() as f64;
     Ok(format!(
         "| {name} | {:.2} | {:.1} | {} |",
         returns / trials,
         lengths / trials,
-        report.trials.len()
+        summary.trials.len()
     ))
 }
 
 fn main() -> Result<(), String> {
     let suite = Suite::new("my-env").with_env(ENV_ID, my_env);
     let evaluator = Evaluator::new(config());
-    let mut reporter = LoggingReporter::new();
+    let mut sink = LoggingSink::new();
 
     println!("| agent | return/mean | episode_length/mean | trials |");
     println!("|---|---:|---:|---:|");
-    let random = evaluator.run_suite(&suite, |_seed| Random, &mut reporter);
+    let random = evaluator.run_suite(&suite, |_seed| Random, &mut sink);
     println!("{}", row("random", &random)?);
-    let shipped = evaluator.run_suite(&suite, dqn, &mut reporter);
+    let shipped = evaluator.run_suite(&suite, dqn, &mut sink);
     println!("{}", row("DqnAgent", &shipped)?);
     Ok(())
 }

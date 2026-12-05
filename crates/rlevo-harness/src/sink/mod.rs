@@ -1,6 +1,6 @@
-//! Streaming reporter sinks for benchmark suite events.
+//! Streaming event sinks for suite runs.
 //!
-//! The central abstraction is the [`Reporter`] trait. Implementations receive
+//! The central abstraction is the [`RunSink`] trait. Implementations receive
 //! lifecycle callbacks as a suite progresses and are free to emit, display, or
 //! buffer events however they choose. Metric *computation* is not their
 //! responsibility — that belongs to `metrics`.
@@ -8,10 +8,10 @@
 //! Built-in implementations live in the sub-modules:
 //!
 //! - `logging` — a simple tracing-backed sink (always available)
-//! - `json` — serialises reports to JSON files (requires the `json` feature)
+//! - `json` — serialises summaries to JSON files (requires the `json` feature)
 //!
 //! When a run must drive several sinks simultaneously, wrap them in a
-//! [`MultiReporter`].
+//! [`MultiSink`].
 
 pub mod logging;
 
@@ -23,13 +23,13 @@ use std::collections::BTreeMap;
 use rlevo_core::render::Scene;
 
 use crate::metrics::Metric;
-use crate::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
 use crate::suite::{SuiteInfo, TrialInfo};
+use crate::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 
 /// Where in a trial a set of metrics was read.
 ///
 /// The harness reads the agent's or probe's `emit_metrics` at each of these
-/// and hands the values to [`Reporter::on_metrics`]. A read describes the
+/// and hands the values to [`RunSink::on_metrics`]. A read describes the
 /// trial so far and changes nothing (ADR 0097), so a sink may keep every read
 /// as a time series or only the latest.
 ///
@@ -65,7 +65,7 @@ pub enum Boundary {
     },
 }
 
-/// One step of a sampled episode, as [`Reporter::on_frame`] receives it.
+/// One step of a sampled episode, as [`RunSink::on_frame`] receives it.
 ///
 /// An episodic trial whose suite asks for frames
 /// ([`Suite::with_scene`](crate::suite::Suite::with_scene)) delivers one
@@ -131,7 +131,7 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Event sink called by the `Evaluator` throughout a benchmark run.
+/// Event sink called by the `Evaluator` throughout a suite run.
 ///
 /// Implementors are notified at each lifecycle boundary — suite start/end,
 /// trial start/end, each episode, and each point where the trial's metrics
@@ -139,8 +139,8 @@ impl<'a> Frame<'a> {
 /// Implementors must be [`Send`] so they can be driven from the evaluator's
 /// execution context.
 ///
-/// For running multiple sinks in parallel, see [`MultiReporter`].
-pub trait Reporter: Send {
+/// For running multiple sinks in parallel, see [`MultiSink`].
+pub trait RunSink: Send {
     /// Called once before any trials begin, with metadata about the suite.
     fn on_suite_start(&mut self, suite: &SuiteInfo);
 
@@ -199,56 +199,56 @@ pub trait Reporter: Send {
         false
     }
 
-    /// Called when a trial finishes, with its full accumulated report.
-    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport);
+    /// Called when a trial finishes, with its full accumulated summary.
+    fn on_trial_end(&mut self, trial: &TrialInfo, summary: &TrialSummary);
 
-    /// Called once after all trials complete, with the aggregate suite report.
-    fn on_suite_end(&mut self, report: &BenchmarkReport);
+    /// Called once after all trials complete, with the aggregate suite summary.
+    fn on_suite_end(&mut self, summary: &SuiteSummary);
 }
 
-/// Fans a single stream of reporter events out to multiple sinks in
+/// Fans a single stream of sink events out to multiple sinks in
 /// insertion order. Used when an execution must drive both a progress
-/// reporter (e.g. `LoggingReporter`) and an external sink (e.g. `RerunSink`)
+/// sink (e.g. `LoggingSink`) and an external sink (e.g. `RerunSink`)
 /// from the same suite run.
-pub struct MultiReporter {
-    reporters: Vec<Box<dyn Reporter>>,
+pub struct MultiSink {
+    sinks: Vec<Box<dyn RunSink>>,
 }
 
-impl std::fmt::Debug for MultiReporter {
+impl std::fmt::Debug for MultiSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MultiReporter")
-            .field("len", &self.reporters.len())
+        f.debug_struct("MultiSink")
+            .field("len", &self.sinks.len())
             .finish()
     }
 }
 
-impl MultiReporter {
-    /// Creates a `MultiReporter` that forwards events to `reporters` in order.
+impl MultiSink {
+    /// Creates a `MultiSink` that forwards events to `sinks` in order.
     #[must_use]
-    pub fn new(reporters: Vec<Box<dyn Reporter>>) -> Self {
-        Self { reporters }
+    pub fn new(sinks: Vec<Box<dyn RunSink>>) -> Self {
+        Self { sinks }
     }
 }
 
-impl Reporter for MultiReporter {
+impl RunSink for MultiSink {
     fn on_suite_start(&mut self, suite: &SuiteInfo) {
-        for r in &mut self.reporters {
+        for r in &mut self.sinks {
             r.on_suite_start(suite);
         }
     }
     fn on_trial_start(&mut self, trial: &TrialInfo) {
-        for r in &mut self.reporters {
+        for r in &mut self.sinks {
             r.on_trial_start(trial);
         }
     }
     fn on_episode(&mut self, trial: &TrialInfo, ep: &EpisodeSummary) {
-        for r in &mut self.reporters {
+        for r in &mut self.sinks {
             r.on_episode(trial, ep);
         }
     }
-    /// Forwards to the sinks that [want metrics](Reporter::wants_metrics).
+    /// Forwards to the sinks that [want metrics](RunSink::wants_metrics).
     fn on_metrics(&mut self, trial: &TrialInfo, at: Boundary, metrics: &[Metric]) {
-        for r in &mut self.reporters {
+        for r in &mut self.sinks {
             if r.wants_metrics() {
                 r.on_metrics(trial, at, metrics);
             }
@@ -256,11 +256,11 @@ impl Reporter for MultiReporter {
     }
     /// `true` when any sink wants them.
     fn wants_metrics(&self) -> bool {
-        self.reporters.iter().any(|r| r.wants_metrics())
+        self.sinks.iter().any(|r| r.wants_metrics())
     }
-    /// Forwards to the sinks that [want frames](Reporter::wants_frames).
+    /// Forwards to the sinks that [want frames](RunSink::wants_frames).
     fn on_frame(&mut self, trial: &TrialInfo, frame: &Frame<'_>) {
-        for r in &mut self.reporters {
+        for r in &mut self.sinks {
             if r.wants_frames() {
                 r.on_frame(trial, frame);
             }
@@ -268,16 +268,16 @@ impl Reporter for MultiReporter {
     }
     /// `true` when any sink wants them.
     fn wants_frames(&self) -> bool {
-        self.reporters.iter().any(|r| r.wants_frames())
+        self.sinks.iter().any(|r| r.wants_frames())
     }
-    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport) {
-        for r in &mut self.reporters {
-            r.on_trial_end(trial, report);
+    fn on_trial_end(&mut self, trial: &TrialInfo, summary: &TrialSummary) {
+        for r in &mut self.sinks {
+            r.on_trial_end(trial, summary);
         }
     }
-    fn on_suite_end(&mut self, report: &BenchmarkReport) {
-        for r in &mut self.reporters {
-            r.on_suite_end(report);
+    fn on_suite_end(&mut self, summary: &SuiteSummary) {
+        for r in &mut self.sinks {
+            r.on_suite_end(summary);
         }
     }
 }
@@ -286,9 +286,9 @@ impl Reporter for MultiReporter {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::{MultiReporter, Reporter};
-    use crate::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
+    use super::{MultiSink, RunSink};
     use crate::suite::{SuiteInfo, TrialInfo, TrialKey};
+    use crate::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
     use rlevo_core::environment::EpisodeStatus;
 
     #[derive(Debug, Clone)]
@@ -300,12 +300,12 @@ mod tests {
         SuiteEnd(String),
     }
 
-    struct TaggingReporter {
+    struct TaggingSink {
         name: String,
         log: Arc<Mutex<Vec<Tag>>>,
     }
 
-    impl Reporter for TaggingReporter {
+    impl RunSink for TaggingSink {
         fn on_suite_start(&mut self, suite: &SuiteInfo) {
             self.log
                 .lock()
@@ -324,24 +324,24 @@ mod tests {
                 .unwrap()
                 .push(Tag::EpisodeEnd(self.name.clone()));
         }
-        fn on_trial_end(&mut self, trial: &TrialInfo, _report: &TrialReport) {
+        fn on_trial_end(&mut self, trial: &TrialInfo, _summary: &TrialSummary) {
             self.log
                 .lock()
                 .unwrap()
                 .push(Tag::TrialEnd(format!("{}:{}", self.name, trial.env_id)));
         }
-        fn on_suite_end(&mut self, report: &BenchmarkReport) {
+        fn on_suite_end(&mut self, summary: &SuiteSummary) {
             self.log.lock().unwrap().push(Tag::SuiteEnd(format!(
                 "{}:{}",
-                self.name, report.suite_name
+                self.name, summary.suite_name
             )));
         }
     }
 
-    /// `MultiReporter` wants metrics when any sink does, and hands them only to
+    /// `MultiSink` wants metrics when any sink does, and hands them only to
     /// the sinks that want them.
     #[test]
-    fn multi_reporter_forwards_metrics_to_the_sinks_that_want_them() {
+    fn multi_sink_forwards_metrics_to_the_sinks_that_want_them() {
         use super::Boundary;
         use crate::metrics::Metric;
 
@@ -349,7 +349,7 @@ mod tests {
             wants: bool,
             calls: Arc<Mutex<usize>>,
         }
-        impl Reporter for Counts {
+        impl RunSink for Counts {
             fn on_suite_start(&mut self, _: &SuiteInfo) {}
             fn on_trial_start(&mut self, _: &TrialInfo) {}
             fn on_episode(&mut self, _: &TrialInfo, _: &EpisodeSummary) {}
@@ -359,8 +359,8 @@ mod tests {
             fn wants_metrics(&self) -> bool {
                 self.wants
             }
-            fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialReport) {}
-            fn on_suite_end(&mut self, _: &BenchmarkReport) {}
+            fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialSummary) {}
+            fn on_suite_end(&mut self, _: &SuiteSummary) {}
         }
 
         let calls = |wants| {
@@ -369,7 +369,7 @@ mod tests {
                 Box::new(Counts {
                     wants,
                     calls: Arc::clone(&n),
-                }) as Box<dyn Reporter>,
+                }) as Box<dyn RunSink>,
                 n,
             )
         };
@@ -383,12 +383,12 @@ mod tests {
         );
 
         let (no, no_calls) = calls(false);
-        let mut quiet = MultiReporter::new(vec![no]);
+        let mut quiet = MultiSink::new(vec![no]);
         assert!(!quiet.wants_metrics());
 
         let (yes, yes_calls) = calls(true);
         let (no, no_calls_2) = calls(false);
-        let mut mixed = MultiReporter::new(vec![yes, no]);
+        let mut mixed = MultiSink::new(vec![yes, no]);
         assert!(mixed.wants_metrics());
         mixed.on_metrics(&trial, Boundary::Generation { generation: 1 }, &[]);
         quiet.on_metrics(&trial, Boundary::Generation { generation: 1 }, &[]);
@@ -399,17 +399,17 @@ mod tests {
     }
 
     #[test]
-    fn multi_reporter_fans_out_in_insertion_order() {
+    fn multi_sink_fans_out_in_insertion_order() {
         let log: Arc<Mutex<Vec<Tag>>> = Arc::new(Mutex::new(Vec::new()));
-        let r1 = Box::new(TaggingReporter {
+        let r1 = Box::new(TaggingSink {
             name: "a".into(),
             log: Arc::clone(&log),
         });
-        let r2 = Box::new(TaggingReporter {
+        let r2 = Box::new(TaggingSink {
             name: "b".into(),
             log: Arc::clone(&log),
         });
-        let mut multi = MultiReporter::new(vec![r1, r2]);
+        let mut multi = MultiSink::new(vec![r1, r2]);
 
         let suite = SuiteInfo {
             name: "S".into(),
@@ -427,14 +427,14 @@ mod tests {
             trial_seed: 0,
         };
         let ep = EpisodeSummary::new(Phase::Evaluation, 7, 1.0, 2, EpisodeStatus::Terminated);
-        let report = BenchmarkReport::new("S".into(), 0);
-        let trep = TrialReport::new(trial.key, "E".into(), 0);
+        let summary = SuiteSummary::new("S".into(), 0);
+        let tsum = TrialSummary::new(trial.key, "E".into(), 0);
 
         multi.on_suite_start(&suite);
         multi.on_trial_start(&trial);
         multi.on_episode(&trial, &ep);
-        multi.on_trial_end(&trial, &trep);
-        multi.on_suite_end(&report);
+        multi.on_trial_end(&trial, &tsum);
+        multi.on_suite_end(&summary);
 
         let entries = log.lock().unwrap().clone();
         let names: Vec<String> = entries

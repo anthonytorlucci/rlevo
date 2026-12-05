@@ -3,8 +3,8 @@
 //! Drives an `EvolutionaryLoop` through `Evaluator::run_trials` as a
 //! `GenerationTrial` — no `BenchEnv`, no `Agent`, no episode axis —
 //! and asserts it gets the same machinery the episodic path does: rayon
-//! fan-out, per-trial seeding, checkpoint-shaped `TrialReport`s, and the
-//! reporter lifecycle.
+//! fan-out, per-trial seeding, checkpoint-shaped `TrialSummary`s, and the
+//! sink lifecycle.
 
 use burn::tensor::{Device, Tensor};
 use rlevo_core::bounds::Bounds;
@@ -17,7 +17,7 @@ use rlevo_evolution::fitness::BatchFitnessFn;
 use rlevo_evolution::strategy::{EvolutionaryLoop, StrategyMetrics};
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo_harness::metrics::{GENERATIONS, WALL_CLOCK_SECONDS};
-use rlevo_harness::reporter::logging::LoggingReporter;
+use rlevo_harness::sink::logging::LoggingSink;
 
 const GENS: usize = 12;
 
@@ -84,19 +84,19 @@ fn cfg() -> EvaluatorConfig {
 #[allow(clippy::cast_precision_loss)]
 fn generation_trial_runs_through_the_shared_machinery() {
     let cfg = cfg();
-    let mut reporter = LoggingReporter::new();
-    let report = Evaluator::new(cfg.clone()).run_trials(
+    let mut sink = LoggingSink::new();
+    let summary = Evaluator::new(cfg.clone()).run_trials(
         "sphere-ga",
         &["sphere-d4".into()],
         |_key, env_seed, _agent_seed| GenerationTrial {
             probe: evo_loop(env_seed),
         },
-        &mut reporter,
+        &mut sink,
     );
 
-    assert_eq!(report.trials.len(), 2, "num_trials_per_env trials ran");
+    assert_eq!(summary.trials.len(), 2, "num_trials_per_env trials ran");
 
-    for t in &report.trials {
+    for t in &summary.trials {
         assert!(!t.errored, "trial errored: {:?}", t.error_message);
 
         // The point of the seam: no episode axis is fabricated.
@@ -134,17 +134,17 @@ fn generation_trial_runs_through_the_shared_machinery() {
 #[test]
 fn distinct_trial_seeds_give_distinct_runs() {
     let cfg = cfg();
-    let mut reporter = LoggingReporter::new();
-    let report = Evaluator::new(cfg).run_trials(
+    let mut sink = LoggingSink::new();
+    let summary = Evaluator::new(cfg).run_trials(
         "sphere-ga",
         &["sphere-d4".into()],
         |_key, env_seed, _agent_seed| GenerationTrial {
             probe: evo_loop(env_seed),
         },
-        &mut reporter,
+        &mut sink,
     );
 
-    let bests: Vec<f64> = report
+    let bests: Vec<f64> = summary
         .trials
         .iter()
         .map(|t| t.scalars[StrategyMetrics::BEST_FITNESS_EVER])
@@ -176,16 +176,16 @@ fn parallel_trials_match_serial_trials() {
             num_threads,
             ..cfg()
         };
-        let mut reporter = LoggingReporter::new();
-        let report = Evaluator::new(cfg).run_trials(
+        let mut sink = LoggingSink::new();
+        let summary = Evaluator::new(cfg).run_trials(
             "sphere-ga",
             &["sphere-d4".into()],
             |_key, env_seed, _agent_seed| GenerationTrial {
                 probe: evo_loop(env_seed),
             },
-            &mut reporter,
+            &mut sink,
         );
-        let mut rows: Vec<(usize, Vec<(String, u64)>)> = report
+        let mut rows: Vec<(usize, Vec<(String, u64)>)> = summary
             .trials
             .iter()
             .map(|t| {

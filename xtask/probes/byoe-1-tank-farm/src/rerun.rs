@@ -1,11 +1,11 @@
 //! Step 8 (`stream-rerun`) and Step 9 (`viewer`): run the tank-farm suite
-//! through `MultiReporter` with `JsonReporter` and `RerunSink`, drawing the
+//! through `MultiSink` with `JsonSink` and `RerunSink`, drawing the
 //! tanks through `Suite::with_scene(crate::harness::scene)`.
 
 use rlevo::envs::wrappers::TimeLimit;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo::harness::reporter::MultiReporter;
-use rlevo::harness::reporter::json::JsonReporter;
+use rlevo::harness::sink::MultiSink;
+use rlevo::harness::sink::json::JsonSink;
 use rlevo::harness::suite::Suite;
 use rlevo_rerun::{RerunConfig, RerunSink};
 
@@ -18,12 +18,12 @@ const TRIALS: usize = 2;
 
 /// Output directory holding the JSON report, `.rrd` files, and `.rbl` blueprint.
 pub const OUT_DIR: &str = "rerun-out";
-/// Path to the written `BenchmarkReport` JSON document.
+/// Path to the written `SuiteSummary` JSON document.
 pub const JSON_PATH: &str = "rerun-out/report.json";
 /// Run label attached to the `RerunSink` recording.
 pub const LABEL: &str = "proportional";
 
-/// Runs the tank-farm suite with `JsonReporter`, `RerunSink`, and
+/// Runs the tank-farm suite with `JsonSink`, `RerunSink`, and
 /// `Suite::with_scene`, writing artefacts into [`OUT_DIR`] for
 /// `tests/verify.rs` to verify.
 ///
@@ -46,10 +46,10 @@ pub fn run() -> Result<(), String> {
             TimeLimit::new(TankFarm::with_seed(seed), TIME_LIMIT)
         })
         .with_scene(crate::harness::scene);
-    let json = JsonReporter::new(JSON_PATH);
-    let sink = RerunSink::new(RerunConfig::new(OUT_DIR, LABEL))
+    let json = JsonSink::new(JSON_PATH);
+    let rerun = RerunSink::new(RerunConfig::new(OUT_DIR, LABEL))
         .map_err(|e| format!("RerunSink::new failed: {e}"))?;
-    let mut reporter = MultiReporter::new(vec![Box::new(json), Box::new(sink)]);
-    let _report = Evaluator::new(config).run_suite(&suite, |_seed| Proportional, &mut reporter);
+    let mut sink = MultiSink::new(vec![Box::new(json), Box::new(rerun)]);
+    let _summary = Evaluator::new(config).run_suite(&suite, |_seed| Proportional, &mut sink);
     Ok(())
 }

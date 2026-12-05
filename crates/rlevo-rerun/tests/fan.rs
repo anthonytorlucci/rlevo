@@ -17,9 +17,9 @@ use rlevo_evolution::fitness::FromLandscape;
 use rlevo_evolution::strategy::{EvolutionaryLoop, StrategyMetrics};
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{
@@ -47,7 +47,7 @@ fn run(dir: &Path, env: &str, trials: usize, names: &[&str], generations: bool) 
         None,
         RUN_ID.to_string(),
     ));
-    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    let mut report = SuiteSummary::new("fan".to_string(), 0);
     for idx in 0..trials {
         let key = TrialKey {
             env_idx: 0,
@@ -78,7 +78,7 @@ fn run(dir: &Path, env: &str, trials: usize, names: &[&str], generations: bool) 
                 .collect();
             sink.on_metrics(&info, boundary, &metrics);
         }
-        let trial = TrialReport::new(key, env.to_string(), idx as u64);
+        let trial = TrialSummary::new(key, env.to_string(), idx as u64);
         sink.on_trial_end(&info, &trial);
         report.trials.push(trial);
     }
@@ -336,7 +336,7 @@ fn sink_on(dir: &Path, env: &str, trials: usize) -> RerunSink {
 
 /// Runs trial `idx` of `env` on `sink`, logging `names` at two generations,
 /// and returns its report.
-fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String]) -> TrialReport {
+fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String]) -> TrialSummary {
     let key = TrialKey {
         env_idx: 0,
         trial_idx: idx,
@@ -347,7 +347,7 @@ fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String
         let metrics: Vec<Metric> = names.iter().map(|n| scalar(n, 1.0)).collect();
         sink.on_metrics(&info, Boundary::Generation { generation }, &metrics);
     }
-    let report = TrialReport::new(key, env.to_string(), idx as u64);
+    let report = TrialSummary::new(key, env.to_string(), idx as u64);
     sink.on_trial_end(&info, &report);
     report
 }
@@ -386,7 +386,7 @@ fn a_resumed_run_keeps_the_earlier_trials_fans() {
     drop(first);
     let mut resumed = sink_on(dir.path(), "sphere", 2);
     let later = generation_trial(&mut resumed, "sphere", 1, &names);
-    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    let mut report = SuiteSummary::new("fan".to_string(), 0);
     report.trials.extend([earlier, later]);
     resumed.on_suite_end(&report);
 
@@ -411,7 +411,7 @@ fn fans_are_in_family_then_trial_order() {
     let mut names = fan_names("ea/fitness");
     names.extend(fan_names("ea/novelty"));
     let mut sink = sink_on(dir.path(), "env", 3);
-    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    let mut report = SuiteSummary::new("fan".to_string(), 0);
     for idx in [2, 0, 1] {
         report
             .trials
@@ -454,8 +454,8 @@ fn a_scene_scalar_called_median_is_not_a_fan() {
     let scene = rlevo_core::render::Scene::new().with_scalar("median", 2.0);
     let none = std::collections::BTreeMap::new();
     for step in 0..3 {
-        let frame = rlevo_harness::reporter::Frame::new(
-            rlevo_harness::report::Phase::Evaluation,
+        let frame = rlevo_harness::sink::Frame::new(
+            rlevo_harness::summary::Phase::Evaluation,
             0,
             0,
             step,
@@ -465,9 +465,9 @@ fn a_scene_scalar_called_median_is_not_a_fan() {
         );
         sink.on_frame(&info, &frame);
     }
-    let report = TrialReport::new(key, "env".to_string(), 0);
+    let report = TrialSummary::new(key, "env".to_string(), 0);
     sink.on_trial_end(&info, &report);
-    let mut run = BenchmarkReport::new("fan".to_string(), 0);
+    let mut run = SuiteSummary::new("fan".to_string(), 0);
     run.trials.push(report);
     sink.on_suite_end(&run);
     let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
@@ -494,8 +494,8 @@ fn a_fan_named_as_its_environment_keeps_its_own_view() {
         .with_points("cart", [rlevo_core::render::Point2::new(0.0, 0.0)]);
     let none = std::collections::BTreeMap::new();
     for step in 0..2_usize {
-        let frame = rlevo_harness::reporter::Frame::new(
-            rlevo_harness::report::Phase::Training,
+        let frame = rlevo_harness::sink::Frame::new(
+            rlevo_harness::summary::Phase::Training,
             0,
             step,
             step as u64,
@@ -517,9 +517,9 @@ fn a_fan_named_as_its_environment_keeps_its_own_view() {
             &metrics,
         );
     }
-    let report = TrialReport::new(key, "cartpole".to_string(), 0);
+    let report = TrialSummary::new(key, "cartpole".to_string(), 0);
     sink.on_trial_end(&info, &report);
-    let mut run = BenchmarkReport::new("fan".to_string(), 0);
+    let mut run = SuiteSummary::new("fan".to_string(), 0);
     run.trials.push(report);
     sink.on_suite_end(&run);
     let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));

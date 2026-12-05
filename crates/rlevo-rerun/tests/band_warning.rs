@@ -5,9 +5,9 @@
 use std::sync::{Arc, Mutex};
 
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
@@ -68,7 +68,7 @@ fn a_band_not_written_on_resume_is_warned_of() {
         None,
         "00000000000000b6".to_string(),
     ));
-    let mut report = BenchmarkReport::new("band".to_string(), 0);
+    let mut report = SuiteSummary::new("band".to_string(), 0);
     for (env_idx, env, idx) in [
         (0, "part", 0),
         (0, "part", 1),
@@ -80,7 +80,7 @@ fn a_band_not_written_on_resume_is_warned_of() {
             env_idx,
             trial_idx: idx,
         };
-        let trial = TrialReport::new(key, env.to_string(), idx as u64);
+        let trial = TrialSummary::new(key, env.to_string(), idx as u64);
         if (env_idx, idx) != (0, 0) {
             let info = TrialInfo::new(key, env.to_string(), idx as u64);
             sink.on_trial_start(&info);

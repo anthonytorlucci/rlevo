@@ -1,20 +1,20 @@
-//! Post-run benchmark reports and per-trial result records.
+//! Post-run suite summaries and per-trial result records.
 //!
 //! This module defines the data structures written by the `Evaluator` during a
-//! benchmark run. Each completed trial produces a [`TrialReport`], which is
-//! collected into a [`BenchmarkReport`] for the whole suite.
+//! suite run. Each completed trial produces a [`TrialSummary`], which is
+//! collected into a [`SuiteSummary`] for the whole suite.
 //!
-//! [`Metric`] is not directly serializable here; the JSON reporter flattens
+//! [`Metric`] is not directly serializable here; the JSON sink flattens
 //! metrics into plain key/value maps at absorption time.
 //!
 //! Absorption is split **by provenance**, not by trust:
 //!
-//! - [`TrialReport::absorb_harness_metrics`] is the privileged path, for
+//! - [`TrialSummary::absorb_harness_metrics`] is the privileged path, for
 //!   measurements the trial itself made. It inserts verbatim.
-//! - [`TrialReport::absorb_metrics`] is the checked path, for metrics that came
+//! - [`TrialSummary::absorb_metrics`] is the checked path, for metrics that came
 //!   from an agent or a probe. A name the harness owns (see
 //!   [`is_harness_reserved`]) is re-homed under `agent/<name>` and recorded in
-//!   [`TrialReport::displaced_metrics`] instead of overwriting the harness's
+//!   [`TrialSummary::displaced_metrics`] instead of overwriting the harness's
 //!   own value.
 //!
 //! The safe path carries the obvious name deliberately: [`Trial`](crate::evaluator::Trial)
@@ -38,17 +38,17 @@ pub enum Phase {
     /// Played while the agent learns, before evaluation
     /// ([`EvaluatorConfig::train_steps`](crate::evaluator::EvaluatorConfig::train_steps)).
     Training,
-    /// Played with learning switched off; the episodes a [`TrialReport`]
+    /// Played with learning switched off; the episodes a [`TrialSummary`]
     /// keeps and its return metrics describe. The default, because every
-    /// episode a report written before 0.7.0 holds is one.
+    /// episode a summary written before 0.7.0 holds is one.
     #[default]
     Evaluation,
 }
 
 /// Compact summary of a single episode within a trial.
 ///
-/// A [`Reporter`](crate::reporter::Reporter) receives one for every episode
-/// of either [`Phase`]; [`TrialReport::episodes`] keeps the evaluation ones.
+/// A [`RunSink`](crate::sink::RunSink) receives one for every episode
+/// of either [`Phase`]; [`TrialSummary::episodes`] keeps the evaluation ones.
 /// The `return_value` is the undiscounted sum of rewards over the episode.
 ///
 /// `#[non_exhaustive]`: built only by the harness, so a later field is not a
@@ -121,7 +121,7 @@ impl EpisodeSummary {
 ///   never writes there directly.
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
-pub struct TrialReport {
+pub struct TrialSummary {
     /// Unique identifier for this trial within its suite.
     pub key: TrialKey,
     /// The environment's id: the name the suite registered it under
@@ -164,8 +164,8 @@ pub struct TrialReport {
     pub error_message: Option<String>,
     /// The hash of the task the trial faced, when its unit was built with a
     /// task (`TrialUnit::with_task` or `Suite::with_task`, feature `json`);
-    /// the full fingerprint is [`BenchmarkReport::tasks`]`[key.env_idx]`,
-    /// stored once per unit. `None` otherwise, and in a report written before
+    /// the full fingerprint is [`SuiteSummary::tasks`]`[key.env_idx]`,
+    /// stored once per unit. `None` otherwise, and in a summary written before
     /// 0.7.0 (`#[serde(default)]`).
     #[cfg_attr(feature = "json", serde(default))]
     pub task_hash: Option<String>,
@@ -176,12 +176,12 @@ pub struct TrialReport {
     pub provenance: Option<Provenance>,
 }
 
-impl TrialReport {
-    /// Creates an empty `TrialReport` for the given trial identity.
+impl TrialSummary {
+    /// Creates an empty `TrialSummary` for the given trial identity.
     ///
     /// All metric maps and the episode list start empty. Call
     /// [`absorb_metrics`](Self::absorb_metrics) and push to
-    /// [`episodes`](Self::episodes) to populate the report during evaluation.
+    /// [`episodes`](Self::episodes) to populate the summary during evaluation.
     #[must_use]
     pub fn new(key: TrialKey, env_id: String, trial_seed: u64) -> Self {
         Self {
@@ -305,28 +305,28 @@ fn insert<V>(
     Some(name)
 }
 
-/// A fresh [`BenchmarkReport::run_id`]: 64 random bits as 16 hexadecimal
+/// A fresh [`SuiteSummary::run_id`]: 64 random bits as 16 hexadecimal
 /// digits, from the operating system's entropy and not from any seed of the
 /// run, so the same experiment run twice has two IDs.
 pub(crate) fn new_run_id() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
-/// Aggregated results for an entire benchmark suite run.
+/// Aggregated results for an entire suite run.
 ///
-/// Constructed at the start of a run via [`BenchmarkReport::new`] and held
-/// in memory while the `Evaluator` fills in individual [`TrialReport`]s.
-/// Call [`finalize`](BenchmarkReport::finalize) when all trials complete to
-/// mark the report as no longer in progress.
+/// Constructed at the start of a run via [`SuiteSummary::new`] and held
+/// in memory while the `Evaluator` fills in individual [`TrialSummary`]s.
+/// Call [`finalize`](SuiteSummary::finalize) when all trials complete to
+/// mark the summary as no longer in progress.
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
-pub struct BenchmarkReport {
-    /// Name of the benchmark suite, used as a display label in reports.
+pub struct SuiteSummary {
+    /// Name of the suite, used as a display label in summaries.
     pub suite_name: String,
     /// Root seed from which all trial seeds were derived.
     pub base_seed: u64,
     /// Ordered list of completed (or failed) trial results.
-    pub trials: Vec<TrialReport>,
+    pub trials: Vec<TrialSummary>,
     /// `true` while trials are still running; `false` after [`finalize`](Self::finalize).
     pub in_progress: bool,
     /// What tells this run from every other: 16 hexadecimal digits, drawn at
@@ -334,22 +334,22 @@ pub struct BenchmarkReport {
     /// [`base_seed`](Self::base_seed), so two runs of one seed differ. A run
     /// resumed from a checkpoint keeps the checkpoint's. Sinks receive it as
     /// [`SuiteInfo::run_id`](crate::suite::SuiteInfo::run_id). It is what
-    /// joins this report to whatever else a sink wrote for the run: a
+    /// joins this summary to whatever else a sink wrote for the run: a
     /// recording sink names its output by it, so a resumed run adds to what
-    /// it began. `None` only in a report written before 0.7.0
+    /// it began. `None` only in a summary written before 0.7.0
     /// (`#[serde(default)]`).
     #[cfg_attr(feature = "json", serde(default))]
     pub run_id: Option<String>,
-    /// The build that last wrote this report: the one that finished the run.
+    /// The build that last wrote this summary: the one that finished the run.
     /// A trial resumed from a checkpoint may have run on another; each
-    /// [`TrialReport::provenance`] says which. `None` only in a report
+    /// [`TrialSummary::provenance`] says which. `None` only in a summary
     /// written before 0.7.0 (`#[serde(default)]`).
     #[cfg_attr(feature = "json", serde(default))]
     pub provenance: Option<Provenance>,
     /// Each unit's task fingerprint, indexed by
     /// [`TrialKey::env_idx`](crate::suite::TrialKey): `None` for a unit built
     /// without a task. Each trial carries only the hash
-    /// ([`TrialReport::task_hash`]). Empty in a report written before 0.7.0
+    /// ([`TrialSummary::task_hash`]). Empty in a summary written before 0.7.0
     /// (`#[serde(default)]`).
     #[cfg_attr(feature = "json", serde(default))]
     pub tasks: Vec<Option<TaskFingerprint>>,
@@ -406,11 +406,11 @@ impl Provenance {
     }
 }
 
-impl BenchmarkReport {
-    /// Creates an empty, in-progress `BenchmarkReport` for a suite run.
+impl SuiteSummary {
+    /// Creates an empty, in-progress `SuiteSummary` for a suite run.
     ///
     /// `in_progress` is set to `true` until [`finalize`](Self::finalize) is
-    /// called. Push completed [`TrialReport`]s into [`trials`](Self::trials)
+    /// called. Push completed [`TrialSummary`]s into [`trials`](Self::trials)
     /// as they become available. [`provenance`](Self::provenance) is this
     /// build's ([`Provenance::this_build`]), and [`run_id`](Self::run_id) is
     /// newly drawn.
@@ -427,7 +427,7 @@ impl BenchmarkReport {
         }
     }
 
-    /// Marks the report as complete by setting `in_progress` to `false`.
+    /// Marks the summary as complete by setting `in_progress` to `false`.
     pub fn finalize(&mut self) {
         self.in_progress = false;
     }
@@ -437,8 +437,8 @@ impl BenchmarkReport {
 mod tests {
     use super::*;
 
-    fn report() -> TrialReport {
-        TrialReport::new(
+    fn trial_summary() -> TrialSummary {
+        TrialSummary::new(
             TrialKey {
                 env_idx: 0,
                 trial_idx: 0,
@@ -449,9 +449,9 @@ mod tests {
     }
 
     #[test]
-    fn a_new_report_names_this_build() {
-        let report = BenchmarkReport::new("s".into(), 0);
-        assert_eq!(report.provenance, Some(Provenance::this_build()));
+    fn a_new_summary_names_this_build() {
+        let summary = SuiteSummary::new("s".into(), 0);
+        assert_eq!(summary.provenance, Some(Provenance::this_build()));
         let p = Provenance::this_build();
         assert_eq!(p.rlevo_version, env!("CARGO_PKG_VERSION"));
         assert!(p.platform.contains('-'), "{}", p.platform);
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn harness_metrics_are_inserted_verbatim() {
-        let mut r = report();
+        let mut r = trial_summary();
         r.absorb_harness_metrics(vec![Metric::Scalar {
             name: "return/mean".to_string(),
             value: 1.0,
@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn unreserved_agent_names_keep_last_writer_wins() {
-        let mut r = report();
+        let mut r = trial_summary();
         r.absorb_metrics(vec![Metric::Scalar {
             name: "rl/epsilon".to_string(),
             value: 0.1,
@@ -505,7 +505,7 @@ mod tests {
     /// only guards scalars leaves counters and histograms clobberable.
     #[test]
     fn every_metric_kind_is_checked() {
-        let mut r = report();
+        let mut r = trial_summary();
         r.absorb_harness_metrics(vec![
             Metric::Scalar {
                 name: "return/mean".to_string(),
@@ -559,7 +559,7 @@ mod tests {
     /// recorded. Must not panic.
     #[test]
     fn occupied_agent_slot_drops_the_value_but_still_records() {
-        let mut r = report();
+        let mut r = trial_summary();
         r.absorb_harness_metrics(vec![Metric::Scalar {
             name: "success_rate".to_string(),
             value: 0.5,
@@ -598,7 +598,7 @@ mod tests {
     }
 
     /// Checkpoints written before `displaced_metrics` existed must still load:
-    /// `checkpoint::load` deserializes `BenchmarkReport` from
+    /// `checkpoint::load` deserializes `SuiteSummary` from
     /// `.ckpt.json` files produced by earlier binaries, so without
     /// `#[serde(default)]` every resume would fail. This deserializes the
     /// pre-change shape rather than asserting the attribute is present.
@@ -622,7 +622,7 @@ mod tests {
             }]
         }"#;
 
-        let decoded: BenchmarkReport =
+        let decoded: SuiteSummary =
             serde_json::from_str(json).expect("a pre-`displaced_metrics` checkpoint must load");
 
         assert_eq!(decoded.trials.len(), 1);

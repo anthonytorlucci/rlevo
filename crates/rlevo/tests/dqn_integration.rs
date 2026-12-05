@@ -17,7 +17,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, train};
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
 use rlevo_environments::classic::cartpole::{CartPoleAction, CartPoleObservation};
 use rlevo_reinforcement_learning::algorithms::dqn::dqn_agent::DqnAgent;
@@ -402,7 +402,7 @@ fn dqn_run_suite_reports_the_agents_counters() {
             };
             DqnAgent::new(q_network(&device), config, device).expect("valid config")
         },
-        &mut LoggingReporter::new(),
+        &mut LoggingSink::new(),
     );
 
     let trial = &report.trials[0];

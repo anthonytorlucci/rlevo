@@ -1,6 +1,6 @@
 //! The run's blueprint, read back from its file.
 //!
-//! Each test drives a [`RerunSink`] by hand through the `Reporter` calls,
+//! Each test drives a [`RerunSink`] by hand through the `RunSink` calls,
 //! then opens the `.rbl` with rerun's own reader and holds it to the trial
 //! files beside it. The file's path comes from the documented rule; nothing
 //! hands it over.
@@ -17,9 +17,9 @@ use common::{
 
 use rlevo_core::environment::EpisodeStatus;
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 // ── Driving the sink by hand ────────────────────────────────────────────────
@@ -37,7 +37,7 @@ fn suite(run_id: &str, env_ids: &[&str]) -> SuiteInfo {
 }
 
 fn suite_end(sink: &mut RerunSink) {
-    sink.on_suite_end(&BenchmarkReport::new("suite".to_string(), 0));
+    sink.on_suite_end(&SuiteSummary::new("suite".to_string(), 0));
 }
 
 fn trial(env_idx: usize, trial_idx: usize, env_id: &str) -> TrialInfo {
@@ -48,8 +48,8 @@ fn trial(env_idx: usize, trial_idx: usize, env_id: &str) -> TrialInfo {
     )
 }
 
-fn report(trial: &TrialInfo) -> TrialReport {
-    TrialReport::new(trial.key, trial.env_id.clone(), trial.trial_seed)
+fn report(trial: &TrialInfo) -> TrialSummary {
+    TrialSummary::new(trial.key, trial.env_id.clone(), trial.trial_seed)
 }
 
 fn sink(dir: &Path, label: &str) -> RerunSink {

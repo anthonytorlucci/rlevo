@@ -10,8 +10,8 @@ use rlevo::evo::fitness::FromLandscape;
 use rlevo::evo::strategy::{EvolutionaryLoop, Strategy, StrategyMetrics};
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo::harness::metrics::{GENERATIONS, WALL_CLOCK_SECONDS};
-use rlevo::harness::report::{BenchmarkReport, TrialReport};
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
+use rlevo::harness::summary::{SuiteSummary, TrialSummary};
 
 use crate::hill_climber::{HillClimber, HillClimberParams};
 use crate::null::Null;
@@ -26,8 +26,8 @@ pub(crate) const TRIALS: usize = 2;
 pub(crate) const BUDGET: usize = 60;
 pub(crate) const BASE_SEED: u64 = 2026;
 
-/// One run's reports, by trial index.
-type Trials = BTreeMap<usize, TrialReport>;
+/// One run's trial summaries, by trial index.
+type Trials = BTreeMap<usize, TrialSummary>;
 
 pub(crate) fn sphere() -> Sphere {
     Sphere::new(DIM).expect("a positive dimension")
@@ -58,8 +58,8 @@ where
         num_threads: Some(2),
         ..EvaluatorConfig::default()
     };
-    let mut reporter = LoggingReporter::new();
-    let report: BenchmarkReport = Evaluator::new(config).run_trials(
+    let mut sink = LoggingSink::new();
+    let summary: SuiteSummary = Evaluator::new(config).run_trials(
         "byoa-1b",
         &["sphere-d4".into()],
         |_key, seed, _agent_seed| GenerationTrial {
@@ -73,17 +73,17 @@ where
             )
             .expect("valid parameters"),
         },
-        &mut reporter,
+        &mut sink,
     );
 
-    if report.trials.len() != TRIALS {
+    if summary.trials.len() != TRIALS {
         return Err(format!(
-            "expected {TRIALS} trials, the report holds {}",
-            report.trials.len()
+            "expected {TRIALS} trials, the summary holds {}",
+            summary.trials.len()
         ));
     }
     let mut trials = Trials::new();
-    for trial in report.trials {
+    for trial in summary.trials {
         if trial.errored {
             return Err(format!(
                 "a trial errored: {}",
@@ -114,7 +114,7 @@ where
     Ok(trials)
 }
 
-fn best_ever(trial: &TrialReport) -> f64 {
+fn best_ever(trial: &TrialSummary) -> f64 {
     trial.scalars[BEST_EVER]
 }
 
@@ -203,22 +203,22 @@ fn determinism(runs: &Runs) -> Result<String, String> {
     ];
     let mut compared = 0;
     for (name, first, second) in &again {
-        for (trial, report) in *first {
+        for (trial, summary) in *first {
             let repeat = &second[trial];
-            let keys = |r: &TrialReport| -> Vec<String> {
+            let keys = |r: &TrialSummary| -> Vec<String> {
                 r.scalars
                     .keys()
                     .filter(|key| key.as_str() != WALL_CLOCK_SECONDS)
                     .cloned()
                     .collect()
             };
-            if keys(report) != keys(repeat) {
+            if keys(summary) != keys(repeat) {
                 return Err(format!(
                     "{name}, trial {trial}: the second run reports other scalars"
                 ));
             }
-            for key in keys(report) {
-                let (a, b) = (report.scalars[&key], repeat.scalars[&key]);
+            for key in keys(summary) {
+                let (a, b) = (summary.scalars[&key], repeat.scalars[&key]);
                 if a.to_bits() != b.to_bits() {
                     return Err(format!(
                         "{name}, trial {trial}: `{key}` is {a} and then {b}"

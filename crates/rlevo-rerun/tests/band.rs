@@ -13,9 +13,9 @@ use rlevo_environments::classic::cartpole::{
 };
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, Phase, TrialReport};
-use rlevo_harness::reporter::{Boundary, Frame, Reporter};
+use rlevo_harness::sink::{Boundary, Frame, RunSink};
 use rlevo_harness::suite::{Suite, SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{
@@ -31,10 +31,10 @@ fn band_file(dir: &Path, env_idx: usize, env: &str) -> PathBuf {
         .join(format!("ppo.{env_idx}-{env}.band.rrd"))
 }
 
-/// A run driven by hand through the sink's `Reporter` calls.
+/// A run driven by hand through the sink's `RunSink` calls.
 struct Run {
     sink: RerunSink,
-    report: BenchmarkReport,
+    report: SuiteSummary,
 }
 
 impl Run {
@@ -54,7 +54,7 @@ impl Run {
         ));
         Self {
             sink,
-            report: BenchmarkReport::new("band".to_string(), 0),
+            report: SuiteSummary::new("band".to_string(), 0),
         }
     }
 
@@ -80,7 +80,7 @@ impl Run {
             };
             self.sink.on_metrics(&info, boundary, &[loss]);
         }
-        let mut report = TrialReport::new(key, env.1.to_string(), 1000 + idx as u64);
+        let mut report = TrialSummary::new(key, env.1.to_string(), 1000 + idx as u64);
         report.errored = matches!(how, How::Errors);
         self.sink.on_trial_end(&info, &report);
         self.report.trials.push(report);
@@ -97,7 +97,7 @@ impl Run {
             env_idx: env.0,
             trial_idx: idx,
         };
-        let mut report = TrialReport::new(key, env.1.to_string(), 1000 + idx as u64);
+        let mut report = TrialSummary::new(key, env.1.to_string(), 1000 + idx as u64);
         report.errored = errored;
         self.report.trials.push(report);
     }
@@ -288,7 +288,7 @@ fn frame_rows_have_no_band_and_the_band_is_in_the_views() {
         None,
         RUN_ID.to_string(),
     ));
-    let mut report = BenchmarkReport::new("band".to_string(), 0);
+    let mut report = SuiteSummary::new("band".to_string(), 0);
     let none = std::collections::BTreeMap::new();
     for idx in 0..2 {
         let key = TrialKey {
@@ -306,7 +306,7 @@ fn frame_rows_have_no_band_and_the_band_is_in_the_views() {
             };
             sink.on_metrics(&info, Boundary::TrainingEpisode { index, step }, &[loss]);
         }
-        let trial = TrialReport::new(key, "env".to_string(), idx as u64);
+        let trial = TrialSummary::new(key, "env".to_string(), idx as u64);
         sink.on_trial_end(&info, &trial);
         report.trials.push(trial);
     }

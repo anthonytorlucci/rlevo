@@ -16,8 +16,8 @@ frames of the sampled episodes, with each step's reward. It writes a default
 layout: a view of each drawn trial's frames, and a view per metric.
 
 `rlevo-rerun` is the one crate in the workspace that depends on rerun. The
-harness (`rlevo-harness`) reports a run through its `Reporter` trait and
-knows nothing about rerun; this crate turns those reports into `.rrd`
+harness (`rlevo-harness`) reports a run through its `RunSink` trait and
+knows nothing about rerun; this crate turns those events into `.rrd`
 recordings that the rerun viewer opens. No rerun type appears in its API.
 
 ## Use
@@ -49,7 +49,7 @@ if let Some(how) = sink.viewer_instructions() {
 
 A run writes one file per trial into `runs/<run ID>/`, all under one
 recording ID, so the viewer shows them as one recording. The run ID is in the
-harness's report (`BenchmarkReport::run_id`). Beside the trial files, at the
+harness's summary (`SuiteSummary::run_id`). Beside the trial files, at the
 suite's end, it writes the run's blueprint, `runs/<run ID>/ppo.rbl`: a tab per
 environment, with a view of each drawn trial's frames and a view per metric,
 every seed overlaid. One sink records run after run, each in its own directory. 

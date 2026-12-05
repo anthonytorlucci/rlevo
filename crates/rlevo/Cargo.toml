@@ -40,7 +40,7 @@ rand_distr = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 tempfile = "3"
-# The harness examples install a subscriber so `LoggingReporter`'s `tracing`
+# The harness examples install a subscriber so `LoggingSink`'s `tracing`
 # events reach the terminal.
 tracing-subscriber = { workspace = true }
 
@@ -264,8 +264,8 @@ name = "rastrigin_run_suite"
 path = "tests/rastrigin_run_suite.rs"
 
 [[test]]
-name = "recording_episode_count"
-path = "tests/recording_episode_count.rs"
+name = "sink_episode_count"
+path = "tests/sink_episode_count.rs"
 
 [[test]]
 name = "sac_integration"

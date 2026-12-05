@@ -10,8 +10,8 @@ use parking_lot::Mutex;
 use rerun::log::ChunkBatcherConfig;
 use rerun::{AsComponents, EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
 use rlevo_core::render::{Primitive, Rect, Scene};
-use rlevo_harness::report::{EpisodeSummary, Phase};
-use rlevo_harness::reporter::Frame;
+use rlevo_harness::sink::Frame;
+use rlevo_harness::summary::{EpisodeSummary, Phase};
 
 use crate::band::Thinned;
 use crate::fan;

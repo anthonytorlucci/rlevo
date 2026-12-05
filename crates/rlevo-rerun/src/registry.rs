@@ -25,7 +25,7 @@ pub(crate) struct RunState {
 }
 
 /// Runs by ID. More than one sink may record a run (two in a
-/// `MultiReporter`), so an ID maps to each sink's state.
+/// `MultiSink`), so an ID maps to each sink's state.
 static RUNS: LazyLock<Mutex<HashMap<String, Vec<Arc<RunState>>>>> = LazyLock::new(Mutex::default);
 
 /// Update events emitted outside any trial, in this process, ever.

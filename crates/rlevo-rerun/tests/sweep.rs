@@ -12,9 +12,9 @@ use std::path::Path;
 use rlevo_core::action::{ContinuousAction, DiscreteAction};
 use rlevo_core::environment::Environment;
 use rlevo_core::render::{Primitive, SceneSource};
-use rlevo_harness::report::{BenchmarkReport, Phase, TrialReport};
-use rlevo_harness::reporter::{Frame, Reporter};
+use rlevo_harness::sink::{Frame, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use rlevo_environments::box2d::bipedal_walker::BipedalWalker;
@@ -116,8 +116,8 @@ fn sweep<E: Environment + SceneSource>(
             ),
         );
     }
-    sink.on_trial_end(&trial, &TrialReport::new(key, name.to_string(), 1));
-    sink.on_suite_end(&BenchmarkReport::new("sweep".to_string(), 0));
+    sink.on_trial_end(&trial, &TrialSummary::new(key, name.to_string(), 1));
+    sink.on_suite_end(&SuiteSummary::new("sweep".to_string(), 0));
 
     let recorded = read(&trial_file(dir, RUN_ID, "ppo", 0, name, 0));
     let entities = recorded.entities();

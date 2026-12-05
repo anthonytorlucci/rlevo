@@ -7,7 +7,7 @@
 //!    candidate with the landscape's own `evaluate`.
 //! 2. `GenerationProbe` — the GA implements the drive seam directly, so
 //!    `Evaluator::run_trials` drives it as a `GenerationTrial` and produces a
-//!    `BenchmarkReport` alongside RL trials.
+//!    `SuiteSummary` alongside RL trials.
 //!
 //! There is no agent and no episode axis: each `advance` runs one GA
 //! generation and reports a typed `GaGenerationMetrics`, so the costs stay in
@@ -33,7 +33,7 @@
 //!
 //! # Output
 //!
-//! Structured log lines from `LoggingReporter` followed by a per-trial
+//! Structured log lines from `LoggingSink` followed by a per-trial
 //! summary printed to stdout:
 //!
 //! ```text
@@ -57,7 +57,7 @@ use rlevo::core::fitness::Landscape;
 use rlevo::envs::landscapes::rastrigin::Rastrigin;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo::harness::metrics::Metric;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 
 // --- GA state driven as a GenerationProbe ------------------------------
 
@@ -229,18 +229,18 @@ fn main() {
     };
 
     let evaluator = Evaluator::new(cfg);
-    let mut reporter = LoggingReporter::new();
-    let report = evaluator.run_trials(
+    let mut sink = LoggingSink::new();
+    let summary = evaluator.run_trials(
         "rastrigin-ga",
         &["rastrigin-10d".into()],
         |_key, env_seed, _agent_seed| GenerationTrial {
             probe: GaEnv::new(env_seed, DIM, POP, MAX_GENS),
         },
-        &mut reporter,
+        &mut sink,
     );
 
-    println!("=== {} ===", report.suite_name);
-    for trial in &report.trials {
+    println!("=== {} ===", summary.suite_name);
+    for trial in &summary.trials {
         // Read the best cost straight off the trial's scalars. The previous
         // `BenchEnv` version had to negate `episodes.last()`'s return, since a
         // `BenchStep` reward is maximise-space while this landscape is a cost.

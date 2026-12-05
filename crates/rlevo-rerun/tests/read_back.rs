@@ -1,6 +1,6 @@
 //! What the sink writes, read back from the files.
 //!
-//! Each test drives a [`RerunSink`] (by hand through the `Reporter` calls, or
+//! Each test drives a [`RerunSink`] (by hand through the `RunSink` calls, or
 //! through a real `Evaluator` run), then opens the `.rrd` files with rerun's
 //! own reader and checks what is in them. Nothing here trusts what the sink
 //! says it wrote.
@@ -17,9 +17,9 @@ use common::{path, read, read_as_written, trial_file};
 
 use rlevo_core::environment::EpisodeStatus;
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, Phase, Provenance, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, Phase, Provenance, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 // ── Driving the sink by hand ────────────────────────────────────────────────
@@ -42,10 +42,10 @@ fn suite_of_run(run_id: &str, env_ids: &[&str]) -> SuiteInfo {
 }
 
 fn suite_end(sink: &mut RerunSink) {
-    sink.on_suite_end(&BenchmarkReport::new("suite".to_string(), 0));
+    sink.on_suite_end(&SuiteSummary::new("suite".to_string(), 0));
 }
 
-fn errored(trial: &TrialInfo, message: &str) -> TrialReport {
+fn errored(trial: &TrialInfo, message: &str) -> TrialSummary {
     let mut report = report(trial);
     report.errored = true;
     report.error_message = Some(message.to_string());
@@ -76,8 +76,8 @@ fn trial(env_idx: usize, trial_idx: usize, env_id: &str) -> TrialInfo {
     )
 }
 
-fn report(trial: &TrialInfo) -> TrialReport {
-    let mut report = TrialReport::new(trial.key, trial.env_id.clone(), trial.trial_seed);
+fn report(trial: &TrialInfo) -> TrialSummary {
+    let mut report = TrialSummary::new(trial.key, trial.env_id.clone(), trial.trial_seed);
     report.provenance = Some(Provenance::this_build());
     report
 }
@@ -127,7 +127,7 @@ fn counter(name: &str, count: u64) -> Metric {
 }
 
 /// Ends `trial` and returns the path its file is, or will be, at.
-fn end(sink: &mut RerunSink, trial: &TrialInfo, report: &TrialReport) -> PathBuf {
+fn end(sink: &mut RerunSink, trial: &TrialInfo, report: &TrialSummary) -> PathBuf {
     sink.on_trial_end(trial, report);
     file_of(trial)
 }

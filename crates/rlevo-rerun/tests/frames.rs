@@ -17,9 +17,9 @@ use rlevo_core::render::{Image, Point2, Rect, Scene};
 use rlevo_environments::classic::bandit::KArmedBanditObservation;
 use rlevo_environments::classic::bandit::{KArmedBandit, KArmedBanditAction, KArmedBanditConfig};
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-use rlevo_harness::reporter::{Boundary, Frame, Reporter};
+use rlevo_harness::sink::{Boundary, Frame, RunSink};
 use rlevo_harness::suite::{FrameSampling, Suite, SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{
@@ -88,8 +88,8 @@ fn record(dir: &Path, steps: &[Sent]) -> Recorded {
         );
         sink.on_frame(&trial, &frame);
     }
-    sink.on_trial_end(&trial, &TrialReport::new(key(), "e".to_string(), 1));
-    sink.on_suite_end(&BenchmarkReport::new("suite".to_string(), 0));
+    sink.on_trial_end(&trial, &TrialSummary::new(key(), "e".to_string(), 1));
+    sink.on_suite_end(&SuiteSummary::new("suite".to_string(), 0));
     read(&trial_file(dir, RUN_ID, "ppo", 0, "e", 0))
 }
 
@@ -513,8 +513,8 @@ fn every_series_is_drawn_min_max() {
             value: 0.5,
         }],
     );
-    sink.on_trial_end(&trial, &TrialReport::new(key(), "e".to_string(), 1));
-    sink.on_suite_end(&BenchmarkReport::new("suite".to_string(), 0));
+    sink.on_trial_end(&trial, &TrialSummary::new(key(), "e".to_string(), 1));
+    sink.on_suite_end(&SuiteSummary::new("suite".to_string(), 0));
 
     let rec = read(&trial_file(dir.path(), RUN_ID, "ppo", 0, "e", 0));
     let policy = rerun::SeriesLines::descriptor_aggregation_policy().component;

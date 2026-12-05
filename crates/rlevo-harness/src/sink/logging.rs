@@ -1,36 +1,36 @@
-//! Tracing-backed [`Reporter`] with no additional dependencies.
+//! Tracing-backed [`RunSink`] with no additional dependencies.
 //!
-//! [`LoggingReporter`] emits one `INFO`-level tracing event per lifecycle
+//! [`LoggingSink`] emits one `INFO`-level tracing event per lifecycle
 //! callback under the `rlevo_harness` target, except training episodes, which
 //! it logs at `DEBUG`. It is always compiled; no feature flag is required.
 //!
-//! [`Reporter`]: crate::reporter::Reporter
+//! [`RunSink`]: crate::sink::RunSink
 
 use tracing::{debug, info};
 
-use crate::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-use crate::reporter::Reporter;
+use crate::sink::RunSink;
 use crate::suite::{SuiteInfo, TrialInfo};
+use crate::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 
-/// [`Reporter`] that emits a structured `INFO` tracing event at each lifecycle boundary.
+/// [`RunSink`] that emits a structured `INFO` tracing event at each lifecycle boundary.
 ///
 /// Events are tagged with `target: "rlevo_harness"` so they can be
 /// filtered independently of other `rlevo` spans. The struct carries no
 /// state; it is cheaply cloneable via its [`Default`] derivation.
 ///
-/// [`Reporter`]: crate::reporter::Reporter
+/// [`RunSink`]: crate::sink::RunSink
 #[derive(Debug, Default)]
-pub struct LoggingReporter;
+pub struct LoggingSink;
 
-impl LoggingReporter {
-    /// Creates a new `LoggingReporter`.
+impl LoggingSink {
+    /// Creates a new `LoggingSink`.
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 }
 
-impl Reporter for LoggingReporter {
+impl RunSink for LoggingSink {
     fn on_suite_start(&mut self, suite: &SuiteInfo) {
         info!(
             target: "rlevo_harness",
@@ -84,23 +84,23 @@ impl Reporter for LoggingReporter {
         false
     }
 
-    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport) {
+    fn on_trial_end(&mut self, trial: &TrialInfo, summary: &TrialSummary) {
         info!(
             target: "rlevo_harness",
             env = %trial.env_id,
             trial_idx = trial.key.trial_idx,
-            episodes = report.episodes.len(),
-            scalars = report.scalars.len(),
-            errored = report.errored,
+            episodes = summary.episodes.len(),
+            scalars = summary.scalars.len(),
+            errored = summary.errored,
             "trial end"
         );
     }
 
-    fn on_suite_end(&mut self, report: &BenchmarkReport) {
+    fn on_suite_end(&mut self, summary: &SuiteSummary) {
         info!(
             target: "rlevo_harness",
-            suite = %report.suite_name,
-            trials = report.trials.len(),
+            suite = %summary.suite_name,
+            trials = summary.trials.len(),
             "suite end"
         );
     }

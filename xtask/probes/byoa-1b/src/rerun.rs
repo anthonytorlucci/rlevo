@@ -1,5 +1,5 @@
 //! Step 8 (`stream-rerun`): run both `HillClimber` and `Null` on `Sphere`
-//! through `MultiReporter` with `JsonReporter` and `RerunSink` so
+//! through `MultiSink` with `JsonSink` and `RerunSink` so
 //! `tests/verify.rs` can verify `ea/best_fitness_ever`, `ea/best_fitness`, the
 //! five-member population fan, and the generated blueprint's fan views.
 
@@ -7,8 +7,8 @@ use rlevo::burn::tensor::{Device, Tensor};
 use rlevo::evo::fitness::FromLandscape;
 use rlevo::evo::strategy::{EvolutionaryLoop, Strategy};
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
-use rlevo::harness::reporter::MultiReporter;
-use rlevo::harness::reporter::json::JsonReporter;
+use rlevo::harness::sink::MultiSink;
+use rlevo::harness::sink::json::JsonSink;
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use crate::harness::{BASE_SEED, BUDGET, TRIALS, params, sphere};
@@ -30,11 +30,11 @@ where
         num_threads: Some(2),
         ..EvaluatorConfig::default()
     };
-    let json = JsonReporter::new(format!("{out_dir}/report.json"));
-    let sink = RerunSink::new(RerunConfig::new(out_dir, label))
+    let json = JsonSink::new(format!("{out_dir}/report.json"));
+    let rerun = RerunSink::new(RerunConfig::new(out_dir, label))
         .map_err(|e| format!("RerunSink::new failed: {e}"))?;
-    let mut reporter = MultiReporter::new(vec![Box::new(json), Box::new(sink)]);
-    let _report = Evaluator::new(config).run_trials(
+    let mut sink = MultiSink::new(vec![Box::new(json), Box::new(rerun)]);
+    let _summary = Evaluator::new(config).run_trials(
         "byoa-1b",
         &[UNIT_ID.into()],
         |_key, seed, _agent_seed| GenerationTrial {
@@ -48,7 +48,7 @@ where
             )
             .expect("valid parameters"),
         },
-        &mut reporter,
+        &mut sink,
     );
     Ok(())
 }

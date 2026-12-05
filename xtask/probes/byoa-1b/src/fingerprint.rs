@@ -6,8 +6,8 @@ use rlevo::burn::tensor::Device;
 use rlevo::evo::fitness::FromLandscape;
 use rlevo::evo::strategy::EvolutionaryLoop;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
-use rlevo::harness::reporter::MultiReporter;
-use rlevo::harness::reporter::json::JsonReporter;
+use rlevo::harness::sink::MultiSink;
+use rlevo::harness::sink::json::JsonSink;
 use rlevo::harness::suite::TrialUnit;
 use rlevo_rerun::{RerunConfig, RerunSink};
 
@@ -37,11 +37,11 @@ pub fn run_one(out_dir: &str, base_seed: u64) -> Result<(), String> {
         num_threads: Some(2),
         ..EvaluatorConfig::default()
     };
-    let json = JsonReporter::new(format!("{out_dir}/report.json"));
-    let sink = RerunSink::new(RerunConfig::new(out_dir, LABEL))
+    let json = JsonSink::new(format!("{out_dir}/report.json"));
+    let rerun = RerunSink::new(RerunConfig::new(out_dir, LABEL))
         .map_err(|e| format!("RerunSink::new failed: {e}"))?;
-    let mut reporter = MultiReporter::new(vec![Box::new(json), Box::new(sink)]);
-    let _report = Evaluator::new(config).run_trials(
+    let mut sink = MultiSink::new(vec![Box::new(json), Box::new(rerun)]);
+    let _summary = Evaluator::new(config).run_trials(
         "byoa-1b-task",
         &[unit],
         |_key, seed, _agent_seed| GenerationTrial {
@@ -55,7 +55,7 @@ pub fn run_one(out_dir: &str, base_seed: u64) -> Result<(), String> {
             )
             .expect("valid parameters"),
         },
-        &mut reporter,
+        &mut sink,
     );
     Ok(())
 }

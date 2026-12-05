@@ -15,8 +15,8 @@ use rlevo::evo::algorithms::cma_es::{CmaEs, CmaEsConfig};
 use rlevo::evo::fitness::FromLandscape;
 use rlevo::evo::strategy::{EvolutionaryLoop, Strategy, StrategyMetrics};
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
-use rlevo::harness::report::BenchmarkReport;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
+use rlevo::harness::summary::SuiteSummary;
 
 use strategy::{MyConfig, MyStrategy};
 
@@ -47,12 +47,12 @@ fn sphere() -> Sphere {
 }
 
 /// `strategy` on the sphere, one loop per trial, seeded by the trial.
-fn on_sphere<S>(strategy: S, params: &S::Params) -> BenchmarkReport
+fn on_sphere<S>(strategy: S, params: &S::Params) -> SuiteSummary
 where
     S: Strategy<Genome = Tensor<2>> + Clone,
     S::Params: Validate,
 {
-    let mut reporter = LoggingReporter::new();
+    let mut sink = LoggingSink::new();
     Evaluator::new(config()).run_trials(
         "sphere",
         &["sphere".into()],
@@ -67,15 +67,15 @@ where
             )
             .expect("the parameters are valid"),
         },
-        &mut reporter,
+        &mut sink,
     )
 }
 
 /// One row of the table: the best cost each strategy found, averaged over
 /// its trials. The sphere's minimum is 0.
-fn row(name: &str, report: &BenchmarkReport) -> Result<String, String> {
+fn row(name: &str, summary: &SuiteSummary) -> Result<String, String> {
     let mut best = 0.0;
-    for trial in &report.trials {
+    for trial in &summary.trials {
         if trial.errored {
             let why = trial.error_message.as_deref().unwrap_or("no message");
             return Err(format!("{name}: a trial errored: {why}"));
@@ -83,11 +83,11 @@ fn row(name: &str, report: &BenchmarkReport) -> Result<String, String> {
         best += trial.scalars[StrategyMetrics::BEST_FITNESS_EVER];
     }
     #[allow(clippy::cast_precision_loss)]
-    let trials = report.trials.len() as f64;
+    let trials = summary.trials.len() as f64;
     Ok(format!(
         "| {name} | {:.3e} | {GENERATIONS} | {} |",
         best / trials,
-        report.trials.len()
+        summary.trials.len()
     ))
 }
 

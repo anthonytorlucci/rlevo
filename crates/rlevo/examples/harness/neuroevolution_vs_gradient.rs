@@ -56,9 +56,9 @@ use rlevo::evo::fitness::sanitize_fitness_tensor;
 use rlevo::evo::param_reshaper::ModuleReshaper;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo::harness::metrics::{EPISODE_LENGTH_MEAN, RETURN_MEAN};
-use rlevo::harness::report::BenchmarkReport;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
+use rlevo::harness::summary::SuiteSummary;
 use rlevo::prelude::{
     Agent, DiscreteAction, EpisodeStatus, HostRow, Rng, RngExt, Strategy, Transition,
 };
@@ -398,13 +398,13 @@ fn table_row(
     name: &str,
     weights: &str,
     updates: &str,
-    report: &BenchmarkReport,
+    summary: &SuiteSummary,
     seconds: f64,
 ) -> Result<String, String> {
     let mut returns = 0.0;
     let mut lengths = 0.0;
     let mut solved = 0;
-    for trial in &report.trials {
+    for trial in &summary.trials {
         if trial.errored {
             let why = trial.error_message.as_deref().unwrap_or("no message");
             return Err(format!("{name}: a trial errored: {why}"));
@@ -416,29 +416,29 @@ fn table_row(
         }
     }
     #[allow(clippy::cast_precision_loss)]
-    let trials = report.trials.len() as f64;
+    let trials = summary.trials.len() as f64;
     Ok(format!(
         "| {name} | {weights} | {updates} | {:.1} | {:.1} | {solved}/{} | {seconds:.1} |",
         returns / trials,
         lengths / trials,
-        report.trials.len(),
+        summary.trials.len(),
     ))
 }
 
-/// A counter every trial of `report` reported, averaged over the trials.
-fn counter(report: &BenchmarkReport, name: &str) -> u64 {
-    let total: u64 = report
+/// A counter every trial of `summary` reported, averaged over the trials.
+fn counter(summary: &SuiteSummary, name: &str) -> u64 {
+    let total: u64 = summary
         .trials
         .iter()
         .map(|t| t.counters.get(name).copied().unwrap_or(0))
         .sum();
-    total / report.trials.len().max(1) as u64
+    total / summary.trials.len().max(1) as u64
 }
 
 fn main() -> Result<(), String> {
     let suite = Suite::new("cartpole").with_env("CartPole", cartpole);
     let evaluator = Evaluator::new(config());
-    let mut reporter = LoggingReporter::new();
+    let mut sink = LoggingSink::new();
     let [evolved, ppo_weights, dqn_weights] = weights();
 
     println!(
@@ -453,12 +453,12 @@ fn main() -> Result<(), String> {
     println!("|---|---:|---:|---:|---:|---:|---:|");
 
     let start = Instant::now();
-    let random = evaluator.run_suite(&suite, |_seed| Random, &mut reporter);
+    let random = evaluator.run_suite(&suite, |_seed| Random, &mut sink);
     let seconds = start.elapsed().as_secs_f64();
     println!("{}", table_row("random", "0", "none", &random, seconds)?);
 
     let start = Instant::now();
-    let evolution = evaluator.run_suite(&suite, NeuroevolutionAgent::new, &mut reporter);
+    let evolution = evaluator.run_suite(&suite, NeuroevolutionAgent::new, &mut sink);
     let seconds = start.elapsed().as_secs_f64();
     let generations = format!("{} generations", counter(&evolution, GENERATIONS));
     println!(
@@ -473,7 +473,7 @@ fn main() -> Result<(), String> {
     );
 
     let start = Instant::now();
-    let policy_gradient = evaluator.run_suite(&suite, ppo, &mut reporter);
+    let policy_gradient = evaluator.run_suite(&suite, ppo, &mut sink);
     let seconds = start.elapsed().as_secs_f64();
     let iterations = format!(
         "{} PPO iterations",
@@ -491,7 +491,7 @@ fn main() -> Result<(), String> {
     );
 
     let start = Instant::now();
-    let value = evaluator.run_suite(&suite, dqn, &mut reporter);
+    let value = evaluator.run_suite(&suite, dqn, &mut sink);
     let seconds = start.elapsed().as_secs_f64();
     let steps = format!("{} gradient steps", counter(&value, "rl/gradient_updates"));
     println!(

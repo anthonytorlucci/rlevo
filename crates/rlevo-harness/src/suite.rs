@@ -98,9 +98,9 @@ impl FrameSampling {
 /// environment, a landscape, or anything else a trial is built from, named by
 /// its id and, when known, the task it is.
 ///
-/// Every [`TrialReport`](crate::report::TrialReport) of the unit carries the id
+/// Every [`TrialSummary`](crate::summary::TrialSummary) of the unit carries the id
 /// as `env_id` and the task's hash as `task_hash`, and the
-/// [`BenchmarkReport`](crate::report::BenchmarkReport) the fingerprint, once,
+/// [`SuiteSummary`](crate::summary::SuiteSummary) the fingerprint, once,
 /// in `tasks`. The id is not part of the task. Pass units to
 /// [`Evaluator::run_trials`](crate::evaluator::Evaluator::run_trials); a
 /// [`Suite`] holds one per environment it registers.
@@ -237,7 +237,7 @@ impl<E> Suite<E> {
     }
 
     /// Draws the suite's environments with `scene`, so a sink that
-    /// [wants frames](crate::reporter::Reporter::wants_frames) receives
+    /// [wants frames](crate::sink::RunSink::wants_frames) receives
     /// them.
     ///
     /// It applies to every environment of the suite, since a `Suite<E>`
@@ -365,7 +365,7 @@ impl<E> Suite<E> {
     }
 }
 
-/// Static metadata about a suite, passed to reporters before trials begin.
+/// Static metadata about a suite, passed to sinks before trials begin.
 ///
 /// Derived from a [`Suite`] at run start and does not hold any closures, so it
 /// is cheaply cloneable and serializable.
@@ -382,12 +382,12 @@ pub struct SuiteInfo {
     /// Number of independent seeds evaluated per environment.
     pub num_trials_per_env: usize,
     /// Success threshold from the evaluator config, surfaced so recording
-    /// reporters can stamp it onto the run manifest without reaching into
+    /// sinks can stamp it onto the run manifest without reaching into
     /// [`EvaluatorConfig`](crate::evaluator::EvaluatorConfig). `None` when the
     /// suite defines no success criterion.
     pub success_threshold: Option<f64>,
     /// What tells this run from every other
-    /// ([`BenchmarkReport::run_id`](crate::report::BenchmarkReport::run_id)).
+    /// ([`SuiteSummary::run_id`](crate::summary::SuiteSummary::run_id)).
     /// A run resumed from a checkpoint has the ID it began with, so a sink
     /// that names its output by this ID adds to what the earlier run wrote.
     pub run_id: String,
@@ -424,7 +424,7 @@ pub struct TrialKey {
     pub trial_idx: usize,
 }
 
-/// Runtime metadata about an in-flight trial passed to reporters.
+/// Runtime metadata about an in-flight trial passed to sinks.
 ///
 /// `#[non_exhaustive]`: built only by the harness, so a later field is not a
 /// breaking change.

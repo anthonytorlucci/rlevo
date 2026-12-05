@@ -26,9 +26,9 @@ use rlevo_environments::classic::acrobot::{Acrobot, AcrobotConfig, BookDynamics}
 use rlevo_environments::grids::{DoorKeyConfig, DoorKeyEnv, GridAction};
 use rlevo_environments::toy_text::taxi::Taxi;
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo_harness::report::{BenchmarkReport, Phase, TrialReport};
-use rlevo_harness::reporter::{Frame, Reporter};
+use rlevo_harness::sink::{Frame, RunSink};
 use rlevo_harness::suite::{Suite, SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{Recorded, frame_strings, path, read, row_times, strips, trial_file};
@@ -99,8 +99,8 @@ fn record_episodes<E: Environment + SceneSource>(
             }
         }
     }
-    sink.on_trial_end(&trial, &TrialReport::new(key, name.to_string(), 1));
-    sink.on_suite_end(&BenchmarkReport::new("producers".to_string(), 0));
+    sink.on_trial_end(&trial, &TrialSummary::new(key, name.to_string(), 1));
+    sink.on_suite_end(&SuiteSummary::new("producers".to_string(), 0));
     read(&trial_file(dir, RUN_ID, "ppo", 0, name, 0))
 }
 

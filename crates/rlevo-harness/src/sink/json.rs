@@ -1,49 +1,49 @@
-//! JSON-file [`Reporter`] that buffers the suite and writes one document on completion.
+//! JSON-file [`RunSink`] that buffers the suite and writes one document on completion.
 //!
-//! [`JsonReporter`] ignores trial-level and episode-level callbacks; it
-//! only captures the [`BenchmarkReport`] delivered via `on_suite_end` and
+//! [`JsonSink`] ignores trial-level and episode-level callbacks; it
+//! only captures the [`SuiteSummary`] delivered via `on_suite_end` and
 //! pretty-prints it to a configurable output path. Parent directories are
 //! created automatically.
 //!
-//! Write failures are surfaced through [`JsonReporter::write_error`] rather
-//! than propagating an error from `on_suite_end`, because [`Reporter`] trait
+//! Write failures are surfaced through [`JsonSink::write_error`] rather
+//! than propagating an error from `on_suite_end`, because [`RunSink`] trait
 //! methods are infallible. Check this accessor after suite completion if
 //! confirmation of a successful write is important.
 //!
-//! Requires the `json` feature (enables `serde` derives on report types).
+//! Requires the `json` feature (enables `serde` derives on summary types).
 //!
-//! [`Reporter`]: crate::reporter::Reporter
-//! [`BenchmarkReport`]: crate::report::BenchmarkReport
+//! [`RunSink`]: crate::sink::RunSink
+//! [`SuiteSummary`]: crate::summary::SuiteSummary
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::report::{BenchmarkReport, EpisodeSummary, TrialReport};
-use crate::reporter::Reporter;
+use crate::sink::RunSink;
 use crate::suite::{SuiteInfo, TrialInfo};
+use crate::summary::{EpisodeSummary, SuiteSummary, TrialSummary};
 
-/// [`Reporter`] that serialises the finished suite to a JSON file.
+/// [`RunSink`] that serialises the finished suite to a JSON file.
 ///
-/// Only the final [`BenchmarkReport`] is captured; intermediate
+/// Only the final [`SuiteSummary`] is captured; intermediate
 /// trial/episode events are discarded. The file is written atomically
 /// (create → flush) in [`on_suite_end`]; if the write fails the error is
 /// stored internally and retrievable via [`write_error`].
 ///
-/// [`Reporter`]: crate::reporter::Reporter
-/// [`BenchmarkReport`]: crate::report::BenchmarkReport
-/// [`on_suite_end`]: crate::reporter::Reporter::on_suite_end
-/// [`write_error`]: JsonReporter::write_error
+/// [`RunSink`]: crate::sink::RunSink
+/// [`SuiteSummary`]: crate::summary::SuiteSummary
+/// [`on_suite_end`]: crate::sink::RunSink::on_suite_end
+/// [`write_error`]: JsonSink::write_error
 #[derive(Debug)]
-pub struct JsonReporter {
+pub struct JsonSink {
     output_path: PathBuf,
     last_suite: Option<SuiteInfo>,
-    last_report: Option<BenchmarkReport>,
+    last_summary: Option<SuiteSummary>,
     write_error: Option<String>,
 }
 
-impl JsonReporter {
-    /// Creates a `JsonReporter` that will write output to `output_path`.
+impl JsonSink {
+    /// Creates a `JsonSink` that will write output to `output_path`.
     ///
     /// Parent directories of `output_path` are created on first write if
     /// they do not already exist.
@@ -52,18 +52,18 @@ impl JsonReporter {
         Self {
             output_path: output_path.into(),
             last_suite: None,
-            last_report: None,
+            last_summary: None,
             write_error: None,
         }
     }
 
-    /// Returns the buffered report (available after `on_suite_end`).
+    /// Returns the buffered summary (available after `on_suite_end`).
     #[must_use]
-    pub fn report(&self) -> Option<&BenchmarkReport> {
-        self.last_report.as_ref()
+    pub fn summary(&self) -> Option<&SuiteSummary> {
+        self.last_summary.as_ref()
     }
 
-    /// Returns the path the reporter will write (or has written) the JSON file to.
+    /// Returns the path the sink will write (or has written) the JSON file to.
     #[must_use]
     pub fn output_path(&self) -> &Path {
         &self.output_path
@@ -83,19 +83,19 @@ impl JsonReporter {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let report = self
-            .last_report
+        let summary = self
+            .last_summary
             .as_ref()
-            .ok_or_else(|| io::Error::other("no report buffered"))?;
+            .ok_or_else(|| io::Error::other("no summary buffered"))?;
         let file = File::create(&self.output_path)?;
         let mut w = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut w, report).map_err(io::Error::other)?;
+        serde_json::to_writer_pretty(&mut w, summary).map_err(io::Error::other)?;
         w.flush()?;
         Ok(())
     }
 }
 
-impl Reporter for JsonReporter {
+impl RunSink for JsonSink {
     fn on_suite_start(&mut self, suite: &SuiteInfo) {
         self.last_suite = Some(suite.clone());
     }
@@ -104,16 +104,16 @@ impl Reporter for JsonReporter {
 
     fn on_episode(&mut self, _trial: &TrialInfo, _ep: &EpisodeSummary) {}
 
-    /// The JSON document holds each trial's last read, which the report
+    /// The JSON document holds each trial's last read, which the summary
     /// already carries.
     fn wants_metrics(&self) -> bool {
         false
     }
 
-    fn on_trial_end(&mut self, _trial: &TrialInfo, _report: &TrialReport) {}
+    fn on_trial_end(&mut self, _trial: &TrialInfo, _summary: &TrialSummary) {}
 
-    fn on_suite_end(&mut self, report: &BenchmarkReport) {
-        self.last_report = Some(report.clone());
+    fn on_suite_end(&mut self, summary: &SuiteSummary) {
+        self.last_summary = Some(summary.clone());
         if let Err(e) = self.write_document() {
             self.write_error = Some(e.to_string());
         }

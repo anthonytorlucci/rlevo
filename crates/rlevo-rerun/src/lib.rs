@@ -3,8 +3,8 @@
 //!
 //! This crate is the one place in the workspace that links rerun. The
 //! harness ([`rlevo_harness`]) reports a run through its
-//! [`Reporter`](rlevo_harness::reporter::Reporter) trait and knows nothing
-//! about rerun; [`RerunSink`] is a `Reporter` that turns those reports into
+//! [`RunSink`](rlevo_harness::sink::RunSink) trait and knows nothing
+//! about rerun; [`RerunSink`] is a `RunSink` that turns those events into
 //! `.rrd` recordings the rerun viewer opens. No rerun type appears in this
 //! crate's API, so a rerun upgrade is not a breaking change of it.
 //!
@@ -19,8 +19,8 @@
 //! ```
 //!
 //! with free text cleaned to letters, digits, `_` and `-`. The run ID is in
-//! the harness's report ([`BenchmarkReport::run_id`](rlevo_harness::report::BenchmarkReport::run_id)), which is what joins a
-//! report's JSON to its recordings. Each file holds, for its trial:
+//! the harness's summary ([`SuiteSummary::run_id`](rlevo_harness::summary::SuiteSummary::run_id)), which is what joins a
+//! summary's JSON to its recordings. Each file holds, for its trial:
 //!
 //! - every episode's return and length, training and evaluation apart;
 //! - every metric the trial's agent or generation loop reported, at each
