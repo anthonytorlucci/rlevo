@@ -75,11 +75,6 @@ impl Trefethen {
         // `$\pm 4.5$` was clipping.
         (-6.5, 6.5)
     }
-
-    /// 2D projection used by the renderer — the exact surface for a 2-D function.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        self.evaluate(&[x, y])
-    }
 }
 
 impl Landscape for Trefethen {
@@ -107,28 +102,6 @@ impl Landscape for Trefethen {
 impl Default for Trefethen {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Trefethen {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Trefethen",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Trefethen",
-        )
     }
 }
 
@@ -218,44 +191,5 @@ mod tests {
         // At (6, 4) the quadratic (36+16)/4 = 13 dominates, so f > 10.
         let t = Trefethen::new();
         assert!(t.evaluate(&[6.0, 4.0]) > 10.0);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let t = Trefethen::new();
-        let plain_no_trailing: String = t.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(t.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let t = Trefethen::new();
-        let styled = t.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Trefethen")
-            .expect("Trefethen label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let t = Trefethen::new();
-        for line in t.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

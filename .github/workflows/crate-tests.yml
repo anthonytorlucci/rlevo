@@ -327,8 +327,8 @@ jobs:
   # features that crate's test targets need. Those overrides live in the tier
   # table, not here: a bare `cargo test -p <crate>` *skips* a target whose
   # `required-features` are unmet and compiles a `#![cfg(feature = ...)]` file to
-  # nothing — both silently, with a zero exit code. `rlevo-harness` needs
-  # `record` for exactly that reason.
+  # nothing — both silently, with a zero exit code. Any future crate that needs
+  # extra features for its fast tests declares them in `FAST_CRATES`.
   #
   # The heavy `#[ignore]`d tests are not run here; they are `weekly-tests.yml`'s
   # `cargo xtask test-heavy` tier.

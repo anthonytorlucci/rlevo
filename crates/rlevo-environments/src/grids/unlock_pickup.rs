@@ -608,16 +608,6 @@ fn sample_color<R: Rng + ?Sized>(rng: &mut R) -> Color {
     Color::ALL[rng.random_range(0..Color::ALL.len())]
 }
 
-impl crate::render::AsciiRenderable for UnlockPickupEnv {
-    fn render_ascii(&self) -> String {
-        render_ascii(&self.state.grid, &self.state.agent)
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::core::render::render_styled(&self.state.grid, &self.state.agent)
-    }
-}
-
 impl Display for UnlockPickupEnv {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -710,12 +700,6 @@ impl Environment for UnlockPickupEnv {
         let snapshot = self.emit(observation, reward, status);
         self.guard.record(snapshot.status);
         Ok(snapshot)
-    }
-}
-
-impl rlevo_core::render::payload::GridPayloadSource for UnlockPickupEnv {
-    fn grid_snapshot(&self) -> rlevo_core::render::payload::GridSnapshot {
-        crate::grids::core::render::grid_snapshot(&self.state.grid, &self.state.agent)
     }
 }
 

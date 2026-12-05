@@ -49,9 +49,6 @@
 use serde::{Deserialize, Serialize};
 
 /// A point in an environment's own units, `+y` up.
-///
-/// The same type served the report stack's payload snapshots, which
-/// re-export it from here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Point2 {
     /// Horizontal coordinate.

@@ -355,9 +355,8 @@ while !evo_loop.is_done() {
   error for an invalid one, before any tensor is built.
 - **Replay** — `reset()` re-seeds from the loop's seed, so two runs of one loop
   are identical.
-- **Metrics and observers** — `latest_metrics()` after every step, a `tracing`
-  event per generation, and an optional `PopulationObserver` for per-individual
-  fitness.
+- **Metrics** — `latest_metrics()` after every step (including the population
+  fitness spread quartiles and whiskers) and a `tracing` event per generation.
 
 `EvolutionaryLoop` calls your `BatchFitnessFn` once per generation; it does not
 parallelize the population evaluation itself (the shipped `FromLandscape`

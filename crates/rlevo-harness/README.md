@@ -31,7 +31,7 @@ Suite<E>
         │                     + probe emit_metrics                  (generation)
         │
         ├── checkpoint::save  (atomic JSON write)
-        └── Reporter events  (LoggingReporter / JsonReporter / RecordingReporter)
+        └── Reporter events  (LoggingReporter / JsonReporter / external sinks)
 ```
 
 ---
@@ -122,37 +122,13 @@ Always-on re-export of the `rlevo-metrics-registry` leaf crate (ADR 0015). Suppl
 
 ### `reporter` — Event Sink
 
-The `Reporter` trait receives lifecycle events (`on_suite_start`, `on_trial_start`, `on_episode` for training and evaluation episodes, `on_metrics` at each episode or generation with the `Boundary` it was read at, `on_trial_end`, `on_suite_end`) with no metric-computation responsibility. `on_metrics` defaults to doing nothing, and a sink that does not use it returns `false` from `wants_metrics` so the trial skips the reads. A trial's wall clock leaves out reporting time. Each trial runs inside a root `trial` tracing span (`env`, `env_idx`, `trial`, `seed`). Four built-in implementations are provided:
+The `Reporter` trait receives lifecycle events (`on_suite_start`, `on_trial_start`, `on_episode` for training and evaluation episodes, `on_metrics` at each episode or generation with the `Boundary` it was read at, `on_trial_end`, `on_suite_end`) with no metric-computation responsibility. `on_metrics` defaults to doing nothing, and a sink that does not use it returns `false` from `wants_metrics` so the trial skips the reads. A trial's wall clock leaves out reporting time. Each trial runs inside a root `trial` tracing span (`env`, `env_idx`, `trial`, `seed`). Three built-in implementations are provided:
 
 | Reporter | Feature gate | Behaviour |
 |----------|-------------|-----------|
 | `LoggingReporter` | always | Emits structured `tracing::info!` events under the target `rlevo_harness` |
 | `JsonReporter` | `json` | Buffers events; writes a single JSON document atomically at suite end |
-| `RecordingReporter` | `record` | Drives the on-disk `EpisodeRecord` writer; pairs with `RecordingTap` + `RecordingLayer` |
 | `MultiReporter` | always | Fans the event stream out to a `Vec<Box<dyn Reporter>>` in insertion order |
-
-### `record` — On-Disk Per-Episode Recording
-
-The `record` module emits per-episode files plus a run manifest under `runs/<run_id>/`:
-
-```
-runs/<run_id>/
-  ├── episode_000000.rec   ← 16-byte preamble + EpisodeRecordHeader + length-prefixed RecordChunks
-  ├── episode_000001.rec
-  ├── ...
-  └── run.toml             ← RunManifest (seed, env_family, hyperparameters, …)
-```
-
-Four producers share one `Arc<Mutex<dyn RecordSink>>`:
-
-| Producer | Role |
-|----------|------|
-| `RecordingTap<E>` | Wraps `Environment`; emits per-step `FrameRecord` (subject to `frame_stride`) + closes the episode when the snapshot's status is done |
-| `RecordingReporter` | Drives the suite lifecycle; finalises `run.toml` at `on_suite_end`. Two modes: with or without per-episode signals |
-| `PopulationReporter` | `PopulationObserver` attached with `EvolutionaryLoop::with_observer`; writes one `PopulationSample` (fitnesses, diversity, best) per generation |
-| `RecordingLayer` | `tracing_subscriber::Layer` that captures canonical metric fields (the `metrics_registry` table) |
-
-Encoding: bincode 2.x with `bincode::config::standard()`. `FORMAT_VERSION` is stamped into every `EpisodeRecordHeader`; loaders refuse mismatched versions.
 
 ### `checkpoint` — Resume Support
 
@@ -165,7 +141,6 @@ When `checkpoint_dir` is set and the `json` feature is enabled, `Evaluator` save
 | Feature | Default | Enables |
 |---------|---------|---------|
 | `json` | yes | `JsonReporter`, checkpoint load/save (`serde` + `serde_json`) |
-| `record` | no | `record` module: per-episode files + `RunManifest` (`bincode` + `toml` + `time`) |
 
 ---
 

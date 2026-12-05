@@ -48,12 +48,9 @@ const FAST_CRATES: &[FastCrate] = &[
         name: "rlevo-core",
         features: &[],
     },
-    // The `record` module and its unit tests are behind `record`, which is
-    // not among this crate's defaults (`json` only). Without the override
-    // they compile to nothing and never run.
     FastCrate {
         name: "rlevo-harness",
-        features: &["record"],
+        features: &[],
     },
     FastCrate {
         name: "rlevo-environments",

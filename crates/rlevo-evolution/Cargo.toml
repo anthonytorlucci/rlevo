@@ -15,9 +15,8 @@ burn = { workspace = true }
 rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
 rand = { workspace = true }
 rand_distr = { workspace = true }
-# Lock type for `SharedPopulationObserver`: unified on `parking_lot` so the
-# observer handle and the recording-tier sinks in `rlevo-harness` share
-# one `Mutex` type (ADR 0010). Already a transitive workspace dependency.
+# Non-poisoning interior locks used by `MemeticWrapper`, `HallOfFame`, and
+# `InnovationRegistry`.
 parking_lot = { workspace = true }
 # Row-parallel host-side phenotype decode + evaluation in Gene Expression
 # Programming (3e-R1 §5). Pinned at the workspace version.

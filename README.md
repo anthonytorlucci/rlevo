@@ -31,7 +31,7 @@ The ERL research community has produced a rich ecosystem of Python implementatio
 
 **Backend-agnostic tensors via Burn.** Neural network weights, population tensors, and replay buffers are all Burn tensors. Hardware backends (CPU through Burn's Flex, GPU through wgpu) swap without touching algorithm code: the library crates name no backend, and a Cargo feature of `rlevo` selects one.
 
-**Reproducible, structured run records.** Every run can emit a typed, versioned `EpisodeRecord` with full provenance (algorithm, versions, git SHA, device, seeds), replayable in a self-contained static-HTML report — built for reproducible experiments and shareable results.
+**Reproducible, structured run telemetry.** Every evaluation suite can export a JSON `BenchmarkReport` with build and task provenance (git commit, rustc version, seeds, canonical task fingerprint) and stream per-trial metrics, population fans, and 2-D environment scenes to [Rerun](https://rerun.io) (`.rrd` + `.rbl` blueprints) via the separate `rlevo-rerun` adapter crate.
 
 ## Target Audiences (current focus for `v0.6`)
 

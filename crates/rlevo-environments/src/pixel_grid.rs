@@ -215,38 +215,6 @@ impl PixelGridState {
         let cell = row * GRID_SIDE + col;
         self.agent = u32::try_from(cell).expect("cell index fits in u32");
     }
-
-    /// Render this state to a `$\text{GRID\_SIDE} \times \text{GRID\_SIDE}$` ASCII frame.
-    ///
-    /// Agent and goal are distinguished by **glyph** (`@` / `*`) as well as
-    /// color in the pixel projection — never color alone — so the frame is
-    /// legible without color perception. Agent-on-goal renders `@`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a cell index exceeds `u32::MAX`. `CELL_COUNT` is a compile-time
-    /// constant far below that bound, so this is unreachable in practice.
-    #[must_use]
-    pub fn render_ascii(&self) -> String {
-        let mut out = String::with_capacity(CELL_COUNT * 2);
-        for cell in 0..CELL_COUNT {
-            let cell = u32::try_from(cell).expect("cell index fits in u32");
-            let glyph = if cell == self.agent {
-                '@'
-            } else if cell == self.goal {
-                '*'
-            } else {
-                '.'
-            };
-            out.push(glyph);
-            if (cell as usize) % GRID_SIDE == GRID_SIDE - 1 {
-                out.push('\n');
-            } else {
-                out.push(' ');
-            }
-        }
-        out
-    }
 }
 
 impl PixelGridState {
@@ -550,7 +518,6 @@ pub struct PixelGridEnv {
     state: PixelGridState,
     config: PixelGridConfig,
     steps: usize,
-    render: bool,
     rng: StdRng,
     /// Rejects a `step()` taken after the episode ended. Neither ending is
     /// self-limiting: an agent standing on the goal keeps satisfying
@@ -584,7 +551,7 @@ impl PixelGridEnv {
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`] (zero
     /// `max_steps`).
-    pub fn with_config(config: PixelGridConfig, render: bool) -> Result<Self, ConfigError> {
+    pub fn with_config(config: PixelGridConfig, _render: bool) -> Result<Self, ConfigError> {
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
         let state = Self::initial_state(config, &mut rng);
@@ -592,7 +559,6 @@ impl PixelGridEnv {
             state,
             config,
             steps: 0,
-            render,
             rng,
             guard: EpisodeGuard::new(),
         })
@@ -667,21 +633,15 @@ impl PixelGridEnv {
         }
     }
 
-    /// Build a snapshot from a pre-computed `observation`, emitting an optional
-    /// ASCII debug frame when `render` is set.
+    /// Build a snapshot from a pre-computed `observation`.
     ///
     /// The caller supplies the observation, which `reset` and `step` build
     /// with [`PixelGridState::project`].
     fn snapshot(
-        &self,
         observation: PixelObservation,
         reward: f32,
         status: SnapshotStatus,
     ) -> Snapshot<PixelObservation> {
-        if self.render {
-            // Render is a debug side effect; drop the string when internal.
-            let _ = self.state.render_ascii();
-        }
         let reward = ScalarReward::new(reward);
         match status {
             SnapshotStatus::Running => Snapshot::running(observation, reward),
@@ -747,7 +707,7 @@ impl Environment for PixelGridEnv {
             self.state.goal
         );
         let observation = self.state.project();
-        Ok(self.snapshot(observation, 0.0, SnapshotStatus::Running))
+        Ok(Self::snapshot(observation, 0.0, SnapshotStatus::Running))
     }
 
     /// Applies a 4-way move, then emits the resulting rank-3 pixel snapshot.
@@ -785,15 +745,15 @@ impl Environment for PixelGridEnv {
         let observation = self.state.project();
 
         let snap = if self.state.at_goal() {
-            self.snapshot(
+            Self::snapshot(
                 observation,
                 success_reward(self.steps, self.config.max_steps),
                 SnapshotStatus::Terminated,
             )
         } else if self.steps >= self.config.max_steps {
-            self.snapshot(observation, 0.0, SnapshotStatus::Truncated)
+            Self::snapshot(observation, 0.0, SnapshotStatus::Truncated)
         } else {
-            self.snapshot(observation, 0.0, SnapshotStatus::Running)
+            Self::snapshot(observation, 0.0, SnapshotStatus::Running)
         };
         // Single exit: the guard is fed the emitted snapshot's *own*
         // `EpisodeStatus` — the single source of truth for done-ness — not the

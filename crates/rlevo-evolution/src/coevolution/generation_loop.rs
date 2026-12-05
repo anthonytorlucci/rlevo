@@ -114,10 +114,7 @@ impl CoEAMetrics {
 /// only `binding_fitness` stays canonical.
 ///
 /// Per-generation metrics are emitted through `tracing` with structured
-/// per-population fields. (A dual-population [`PopulationObserver`] channel —
-/// the single-population
-/// [`PopulationSnapshot`](crate::observer::PopulationSnapshot) cannot carry
-/// both populations — is deferred to a follow-up.)
+/// per-population fields and reported through `GenerationProbe::emit_metrics`.
 ///
 /// # Determinism
 ///
@@ -125,8 +122,6 @@ impl CoEAMetrics {
 /// a function of its seed, because every draw comes from the loop's host RNG
 /// and none from the backend's process-global generator. The parallel case
 /// is measured and pinned for the single-population loop only.
-///
-/// [`PopulationObserver`]: crate::observer::PopulationObserver
 pub struct CoEvolutionaryLoop<C>
 where
     C: CoEvolutionaryAlgorithm,

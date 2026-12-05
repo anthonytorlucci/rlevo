@@ -35,11 +35,6 @@ impl Himmelblau {
     pub const fn bounds(&self) -> (f64, f64) {
         (-6.0, 6.0)
     }
-
-    /// 2D projection used by the renderer — the exact surface for a 2-D function.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        self.evaluate(&[x, y])
-    }
 }
 
 impl Landscape for Himmelblau {
@@ -58,28 +53,6 @@ impl Landscape for Himmelblau {
 impl Default for Himmelblau {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Himmelblau {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Himmelblau",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Himmelblau",
-        )
     }
 }
 
@@ -195,45 +168,6 @@ mod tests {
                     "f({x1}, {x2}) = {v} beats f* = {F_OPT}: bounds admit a spurious optimum"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let h = Himmelblau::new();
-        let plain_no_trailing: String = h.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(h.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let h = Himmelblau::new();
-        let styled = h.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Himmelblau")
-            .expect("Himmelblau label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let h = Himmelblau::new();
-        for line in h.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
         }
     }
 }

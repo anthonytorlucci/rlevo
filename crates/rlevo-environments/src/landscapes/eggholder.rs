@@ -65,22 +65,6 @@ impl Eggholder {
     pub const fn bounds(&self) -> (f64, f64) {
         (-512.0, 512.0)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// The first two coordinates vary across the render window — and the `$n = 2$`
-    /// optimum `$(512, 404.2318)$` lies in that plane — so coordinates beyond the
-    /// first two are held at `0.0`.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        let mut p = vec![0.0_f64; self.dim];
-        if !p.is_empty() {
-            p[0] = x;
-        }
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for Eggholder {
@@ -100,28 +84,6 @@ impl Landscape for Eggholder {
                 -xi * t1.sin() - (xn + 47.0) * t2.sin()
             })
             .sum()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Eggholder {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Eggholder",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Eggholder",
-        )
     }
 }
 
@@ -177,44 +139,5 @@ mod tests {
     #[test]
     fn dim_accessor_reports_configured_dim() {
         assert_eq!(Eggholder::new(7).expect("dim >= 2").dim(), 7);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let e = Eggholder::new(2).expect("dim >= 2");
-        let plain_no_trailing: String = e.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(e.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let e = Eggholder::new(2).expect("dim >= 2");
-        let styled = e.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Eggholder")
-            .expect("Eggholder label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let e = Eggholder::new(2).expect("dim >= 2");
-        for line in e.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

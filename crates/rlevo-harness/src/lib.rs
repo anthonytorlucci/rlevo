@@ -18,14 +18,11 @@
 //! - [`report`] — in-memory report types written by the evaluator.
 //! - [`checkpoint`] — atomic partial-report persistence for crash recovery.
 //! - [`task`] — the task fingerprint that says two runs faced the same task.
-//! - `record` *(feature `record`)* — per-episode binary recording surface.
 
 pub mod checkpoint;
 pub mod evaluator;
 pub mod metrics;
 pub mod metrics_registry;
-#[cfg(feature = "record")]
-pub mod record;
 pub mod report;
 pub mod reporter;
 #[doc(hidden)]

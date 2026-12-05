@@ -12,7 +12,7 @@
 //! | Guard | Rule | Reads |
 //! |---|---|---|
 //! | `evolution-names-no-environment` | `rlevo-evolution` never names the environment contract (ADR 0002) | its manifest and every `.rs` file under it |
-//! | `harness-edge-is-record-only` | no published crate depends on `rlevo-harness` but the umbrella, the rerun adapter `rlevo-rerun`, and `rlevo-environments` under `record` (`docs/rules.md` section 10, ADR 0084) | `cargo metadata` |
+//! | `only-umbrella-and-sinks-depend-on-harness` | no published crate depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`) (`docs/rules.md` section 10, ADR 0084) | `cargo metadata` |
 //! | `umbrella-defaults-carry-no-viz` | `rlevo`'s default features turn on no viz, recording or `rerun` feature (ADR 0084) | `cargo metadata` |
 //! | `published-graphs-reach-no-viz` | no published crate reaches a viz package at its default features, in its build or its test build; `rlevo-rerun` alone may reach `rerun`, and a viz package only through it (`docs/rules.md` section 10) | `cargo tree` |
 //! | `no-manifest-names-a-terminal-ui` | no workspace member names `ratatui` or `crossterm`, in any dependency section or behind any feature (ADR 0096) | `cargo metadata` |
@@ -46,9 +46,8 @@ use serde_json::Value;
 use tracel_xtask::prelude::*;
 
 /// Packages that are viz or viewer stacks. No published crate reaches one at
-/// its default features: the harness's are behind `report` and `record`, and
-/// `rerun` belongs to [`RERUN_ADAPTER`], which no other crate's defaults
-/// reach.
+/// its default features: `rerun` belongs to [`RERUN_ADAPTER`], which no other
+/// crate's defaults reach.
 const VIZ_PACKAGES: &[&str] = &[
     "ratatui",
     "crossterm",
@@ -66,7 +65,7 @@ const TERMINAL_UI_PACKAGES: &[&str] = &["ratatui", "crossterm"];
 /// The crate whose sources must not name the environment contract.
 const EVOLUTION: &str = "rlevo-evolution";
 
-/// The harness, and the two published crates allowed a normal edge to it.
+/// The harness and the published crates allowed a normal edge to it.
 const HARNESS: &str = "rlevo-harness";
 const UMBRELLA: &str = "rlevo";
 const ENVIRONMENTS: &str = "rlevo-environments";
@@ -79,7 +78,7 @@ const RERUN_ADAPTER: &str = "rlevo-rerun";
 /// its gRPC client, and `crossterm` sits under a table printer.
 const RERUN: &str = "rerun";
 
-/// The one feature of `rlevo-environments` that may enable its harness edge.
+/// Legacy feature name still rejected defensively in umbrella defaults.
 const RECORD: &str = "record";
 
 #[macros::declare_command_args(None, None)]
@@ -110,7 +109,7 @@ pub fn handle_command(_args: &GuardsCmdArgs, _env: Environment, _ctx: Context) -
 
     let verdicts = vec![
         evolution_names_no_environment(&metadata)?,
-        harness_edge_is_record_only(&metadata),
+        only_umbrella_and_sinks_depend_on_harness(&metadata),
         umbrella_defaults_carry_no_viz(&metadata)?,
         published_graphs_reach_no_viz(&metadata)?,
         no_manifest_names_a_terminal_ui(&metadata),
@@ -268,26 +267,17 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-// ---- harness-edge-is-record-only -------------------------------------------
+// ---- only-umbrella-and-sinks-depend-on-harness -----------------------------
 
-/// Whether a feature-table entry turns on the optional harness dependency.
-/// A weak `rlevo-harness?/x` does not; it applies only once something else
-/// has.
-fn enables_harness(value: &str) -> bool {
-    value == HARNESS
-        || value == format!("dep:{HARNESS}")
-        || value.starts_with(&format!("{HARNESS}/"))
-}
-
-fn harness_edge_is_record_only(metadata: &Value) -> Verdict {
-    let name = "harness-edge-is-record-only";
+fn only_umbrella_and_sinks_depend_on_harness(metadata: &Value) -> Verdict {
+    let name = "only-umbrella-and-sinks-depend-on-harness";
     let mut violations = Vec::new();
     let mut edges = 0;
 
     for pkg in packages(metadata).filter(|p| is_published(p) && p["name"] != HARNESS) {
         let pkg_name = pkg["name"].as_str().unwrap_or_default();
         // A dev-dependency never reaches a consumer.
-        for dep in pkg["dependencies"]
+        for _dep in pkg["dependencies"]
             .as_array()
             .into_iter()
             .flatten()
@@ -296,39 +286,8 @@ fn harness_edge_is_record_only(metadata: &Value) -> Verdict {
             edges += 1;
             match pkg_name {
                 UMBRELLA | RERUN_ADAPTER => {}
-                ENVIRONMENTS => {
-                    if dep["optional"] != true {
-                        violations.push(format!(
-                            "{ENVIRONMENTS} depends on {HARNESS} unconditionally; only `{RECORD}` may enable it"
-                        ));
-                    }
-                    let enabling: BTreeSet<&str> = pkg["features"]
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .filter(|(_, values)| {
-                            values
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str)
-                                .any(enables_harness)
-                        })
-                        .map(|(feature, _)| feature.as_str())
-                        .collect();
-                    for feature in enabling.iter().filter(|f| **f != RECORD) {
-                        violations.push(format!(
-                            "{ENVIRONMENTS}'s `{feature}` feature enables {HARNESS}; only `{RECORD}` may"
-                        ));
-                    }
-                    if feature_closure(pkg, "default").contains(RECORD) {
-                        violations.push(format!(
-                            "{ENVIRONMENTS}'s default features reach `{RECORD}`"
-                        ));
-                    }
-                }
                 other => violations.push(format!(
-                    "{other} depends on {HARNESS}; no production crate does but {UMBRELLA}, {RERUN_ADAPTER} and {ENVIRONMENTS} under `{RECORD}`"
+                    "{other} depends on {HARNESS}; no production crate does but {UMBRELLA} and {RERUN_ADAPTER}"
                 )),
             }
         }
@@ -568,14 +527,6 @@ mod tests {
         json!({ "name": "rlevo-harness", "kind": null, "optional": optional })
     }
 
-    fn environments(optional: bool, features: &Value) -> Value {
-        package_with(
-            "rlevo-environments",
-            &json!([harness_dep(optional)]),
-            features,
-        )
-    }
-
     fn workspace(packages: &[Value]) -> Value {
         json!({ "packages": packages })
     }
@@ -622,13 +573,9 @@ mod tests {
     }
 
     #[test]
-    fn harness_edge_passes_for_the_umbrella_and_a_record_gated_environments_edge() {
+    fn harness_edge_passes_for_the_umbrella_and_sink_adapter_only() {
         let metadata = workspace(&[
             package_with("rlevo", &json!([harness_dep(false)]), &json!({})),
-            environments(
-                true,
-                &json!({ "default": ["box2d"], "box2d": [], "record": ["dep:rlevo-harness", "rlevo-harness/record"] }),
-            ),
             package_with("rlevo-rerun", &json!([harness_dep(false)]), &json!({})),
             // A dev-dependency never reaches a consumer.
             package_with(
@@ -638,54 +585,29 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            harness_edge_is_record_only(&metadata).violations,
+            only_umbrella_and_sinks_depend_on_harness(&metadata).violations,
             Vec::<String>::new()
         );
     }
 
     #[test]
-    fn harness_edge_fails_for_a_third_crate() {
-        let metadata = workspace(&[package_with(
-            "rlevo-reinforcement-learning",
-            &json!([harness_dep(false)]),
-            &json!({}),
-        )]);
-        assert_eq!(harness_edge_is_record_only(&metadata).violations.len(), 1);
-    }
-
-    #[test]
-    fn harness_edge_fails_for_a_required_or_widely_enabled_environments_edge() {
-        let required = workspace(&[environments(false, &json!({ "record": [] }))]);
-        assert_eq!(harness_edge_is_record_only(&required).violations.len(), 1);
-
-        let second_feature = workspace(&[environments(
-            true,
-            &json!({ "record": ["dep:rlevo-harness"], "bench": ["rlevo-harness/record"] }),
-        )]);
-        assert_eq!(
-            harness_edge_is_record_only(&second_feature)
-                .violations
-                .len(),
-            1
-        );
-
-        let record_by_default = workspace(&[environments(
-            true,
-            &json!({ "default": ["record"], "record": ["dep:rlevo-harness"] }),
-        )]);
-        assert_eq!(
-            harness_edge_is_record_only(&record_by_default)
-                .violations
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_weak_feature_entry_does_not_enable_the_harness() {
-        assert!(!enables_harness("rlevo-harness?/record"));
-        assert!(enables_harness("rlevo-harness/record"));
-        assert!(enables_harness("dep:rlevo-harness"));
+    fn harness_edge_fails_for_environments_and_other_production_crates() {
+        for crate_name in ["rlevo-environments", "rlevo-reinforcement-learning"] {
+            for optional in [false, true] {
+                let metadata = workspace(&[package_with(
+                    crate_name,
+                    &json!([harness_dep(optional)]),
+                    &json!({}),
+                )]);
+                assert_eq!(
+                    only_umbrella_and_sinks_depend_on_harness(&metadata)
+                        .violations
+                        .len(),
+                    1,
+                    "{crate_name} optional={optional}"
+                );
+            }
+        }
     }
 
     #[test]

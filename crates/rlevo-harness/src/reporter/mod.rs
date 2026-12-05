@@ -208,8 +208,8 @@ pub trait Reporter: Send {
 
 /// Fans a single stream of reporter events out to multiple sinks in
 /// insertion order. Used when an execution must drive both a progress
-/// reporter (e.g. `LoggingReporter`) and a recording reporter
-/// (e.g. `RecordingReporter`) from the same suite run.
+/// reporter (e.g. `LoggingReporter`) and an external sink (e.g. `RerunSink`)
+/// from the same suite run.
 pub struct MultiReporter {
     reporters: Vec<Box<dyn Reporter>>,
 }

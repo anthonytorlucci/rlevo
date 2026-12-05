@@ -11,7 +11,7 @@
 //!
 //! Requires `$n \geq 1$`.
 
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::PI;
 
 use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
@@ -51,22 +51,6 @@ impl Michalewicz {
     pub const fn bounds(&self) -> (f64, f64) {
         (0.0, PI)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// Coordinates beyond the first two are fixed at `$\pi/2$`, a reasonable interior
-    /// point in `$[0, \pi]$`, since closed-form per-dimension optima are only
-    /// tabulated for small `n`.
-    fn evaluate_2d(&self, x: f64, y: f64) -> f64 {
-        let mut p = vec![FRAC_PI_2; self.dim];
-        if !p.is_empty() {
-            p[0] = x;
-        }
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for Michalewicz {
@@ -90,28 +74,6 @@ impl Landscape for Michalewicz {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Michalewicz {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Michalewicz",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Michalewicz",
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     // The optimum coordinate 2.20290552 is quoted digit-for-digit from the
@@ -119,6 +81,8 @@ mod tests {
     // harder to check against the published table, which is the only reason
     // the literal is written out in full.
     #![allow(clippy::unreadable_literal)]
+
+    use std::f64::consts::FRAC_PI_2;
 
     use super::*;
     use approx::assert_relative_eq;
@@ -186,44 +150,5 @@ mod tests {
         smooth.m = 2;
         let _ = smooth.evaluate(&[1.0, 1.5]);
         let _ = steep.evaluate(&[1.0, 1.5]);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let m = Michalewicz::new(2).expect("dim >= 1");
-        let plain_no_trailing: String = m.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(m.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let m = Michalewicz::new(2).expect("dim >= 1");
-        let styled = m.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Michalewicz")
-            .expect("Michalewicz label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let m = Michalewicz::new(2).expect("dim >= 1");
-        for line in m.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

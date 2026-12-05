@@ -8614,7 +8614,6 @@ dependencies = [
  "rapier2d",
  "rapier3d",
  "rlevo-core",
- "rlevo-harness",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -8659,19 +8658,14 @@ name = "rlevo-harness"
 version = "0.6.1"
 dependencies = [
  "approx",
- "bincode",
- "parking_lot",
  "rand 0.10.3",
  "rayon",
  "rlevo-core",
- "rlevo-evolution",
  "rlevo-metrics-registry",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "time",
- "toml",
  "tracing",
  "tracing-subscriber",
 ]
