@@ -542,7 +542,12 @@ fn attempt(
         Kind::Listing { listing, .. } => Some(listing::read(&workspace.root, listing)?),
         _ => None,
     };
+    let decoy_head = stage::init_decoy_repo(run_dir)?;
     let stage = stage::stage(workspace, run_dir)?;
+    let probe_env = stage::ProbeEnv {
+        decoy_head,
+        packaged_vcs: stage::packaged_harness_vcs(&stage)?,
+    };
     let probe_dir = run_dir.join("probe");
     let target_dir = run_dir.join("target");
 
@@ -564,7 +569,7 @@ fn attempt(
             &templates.join(probe.name),
             &probe_dir,
             &stage,
-            &workspace.version,
+            workspace.versions(),
             &sources,
         )?;
     }
@@ -585,6 +590,8 @@ fn attempt(
             resolved.unreached.join(", "),
         ));
     }
+    facts.push(("decoy HEAD", probe_env.decoy_head.clone()));
+    facts.push(("packaged harness VCS", probe_env.packaged_vcs_fact()));
     facts.push(("toolchain", stage::toolchain(&probe_dir)));
 
     let (walk, contract, sentinel) = match &probe.kind {
@@ -608,6 +615,7 @@ fn attempt(
         &target_dir,
         probe.name,
         &resolved,
+        &probe_env,
         contract,
         sentinel,
     )?;
@@ -840,10 +848,14 @@ mod tests {
             };
             let labels: Vec<&str> = walk.steps.iter().map(|step| step.label).collect();
             assert_eq!(labels[..2], ["scaffold", "add-deps"], "{}", probe.name);
+            assert_eq!(walk.allowed_deps.first(), Some(&"rlevo"), "{}", probe.name);
             assert_eq!(walk.levels[0].feature, None, "{}", probe.name);
             for level in walk.levels {
                 assert!(labels.contains(&level.step), "{}", probe.name);
                 for label in level.reports {
+                    assert!(labels.contains(label), "{}", probe.name);
+                }
+                for label in level.verifies {
                     assert!(labels.contains(label), "{}", probe.name);
                 }
             }

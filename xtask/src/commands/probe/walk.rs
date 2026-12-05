@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tracel_xtask::prelude::*;
 
-use super::stage::{self, Resolved};
+use super::stage::{self, ProbeEnv, Resolved};
 
 /// One step of the walk.
 #[derive(Debug)]
@@ -50,12 +50,21 @@ pub struct Step {
 pub struct Walk {
     /// What each of its step lines starts with.
     pub prefix: &'static str,
+    /// Direct `[dependencies]` an author is expected to add on this walk.
+    /// `"rlevo"` is always required; recording walks also allow `"rlevo-rerun"`
+    /// (S110, S129). Any other direct dependency is a finding.
+    pub allowed_deps: &'static [&'static str],
     /// The steps, in order. A step's number is its position here.
     pub steps: &'static [Step],
     /// The build levels, each including the one before it. The first is the
     /// base build, with no feature.
     pub levels: &'static [Level],
 }
+
+/// Non-recording walks expect `rlevo` alone.
+const UMBRELLA_ONLY: &[&str] = &["rlevo"];
+/// Recording walks expect `rlevo` and the `rlevo-rerun` sink crate (S110, S129).
+const RECORDING_DEPS: &[&str] = &["rlevo", "rlevo-rerun"];
 
 /// The two steps every walk opens with, which `xtask` checks itself.
 const SCAFFOLD: Step = Step {
@@ -71,6 +80,7 @@ const ADD_DEPS: Step = Step {
 /// run of their own environment.
 pub const BYOE1: Walk = Walk {
     prefix: "BYOE-STEP",
+    allowed_deps: RECORDING_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -99,18 +109,21 @@ pub const BYOE1: Walk = Walk {
                 "Environment implemented against public API only; the file names nothing outside rlevo::core",
             ),
             reports: &["post-terminal"],
+            verifies: &[],
         },
         Level {
             feature: Some("agent"),
             step: "implement-agent",
             built: Some("the policy implements Agent with act alone"),
             reports: &[],
+            verifies: &[],
         },
         Level {
             feature: Some("harness"),
             step: "run-suite",
             built: None,
             reports: &["run-suite"],
+            verifies: &[],
         },
     ],
 };
@@ -119,6 +132,7 @@ pub const BYOE1: Walk = Walk {
 /// run of a shipped optimiser on their own cost surface.
 pub const BYOE2: Walk = Walk {
     prefix: "BYOE-STEP",
+    allowed_deps: RECORDING_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -147,24 +161,28 @@ pub const BYOE2: Walk = Walk {
                 "Landscape implemented against public API only; the file names nothing outside rlevo::core",
             ),
             reports: &[],
+            verifies: &[],
         },
         Level {
             feature: Some("engine"),
             step: "wrap-landscape",
             built: None,
             reports: &["wrap-landscape"],
+            verifies: &[],
         },
         Level {
             feature: Some("strategy"),
             step: "build-loop",
             built: None,
             reports: &["build-loop"],
+            verifies: &[],
         },
         Level {
             feature: Some("harness"),
             step: "run-trials",
             built: None,
             reports: &["run-trials"],
+            verifies: &[],
         },
     ],
 };
@@ -173,6 +191,7 @@ pub const BYOE2: Walk = Walk {
 /// run of their own `Strategy`, compared with a strategy that never moves.
 pub const BYOA1B: Walk = Walk {
     prefix: "BYOA-STEP",
+    allowed_deps: RECORDING_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -203,18 +222,21 @@ pub const BYOA1B: Walk = Walk {
             step: "implement-strategy",
             built: Some("the hill-climber implements Strategy against public API only"),
             reports: &[],
+            verifies: &[],
         },
         Level {
             feature: Some("null"),
             step: "null-strategy",
             built: Some("the null strategy implements Strategy"),
             reports: &[],
+            verifies: &[],
         },
         Level {
             feature: Some("harness"),
             step: "run-trials",
             built: None,
             reports: &["run-trials", "ordering", "determinism"],
+            verifies: &[],
         },
     ],
 };
@@ -227,6 +249,7 @@ pub const BYOA1B: Walk = Walk {
 /// before the training run (step 4), which needs it.
 pub const BYOA1A: Walk = Walk {
     prefix: "BYOA-STEP",
+    allowed_deps: RECORDING_DEPS,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -253,24 +276,28 @@ pub const BYOA1A: Walk = Walk {
             step: "implement-algorithm",
             built: Some("the learner implements Agent against public API only"),
             reports: &[],
+            verifies: &[],
         },
         Level {
             feature: Some("env"),
             step: "first-party-env",
             built: Some("FrozenLake and TimeLimit reached through rlevo::envs"),
             reports: &[],
+            verifies: &[],
         },
         Level {
             feature: Some("learn"),
             step: "learning-seam",
             built: None,
             reports: &["learning-seam"],
+            verifies: &[],
         },
         Level {
             feature: Some("harness"),
             step: "baseline",
             built: None,
             reports: &["baseline"],
+            verifies: &[],
         },
     ],
 };
@@ -279,6 +306,7 @@ pub const BYOA1A: Walk = Walk {
 /// listing in the documentation, copied as written.
 pub const LEARNER1: Walk = Walk {
     prefix: "LEARNER-STEP",
+    allowed_deps: UMBRELLA_ONLY,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -296,6 +324,7 @@ pub const LEARNER1: Walk = Walk {
         step: "build-listing",
         built: Some("the listing compiles as written"),
         reports: &["run-listing"],
+        verifies: &[],
     }],
 };
 
@@ -307,6 +336,7 @@ pub const LEARNER1: Walk = Walk {
 /// steps are `xtask`'s, run once the crate builds ([`lint`], [`test()`]).
 pub const TEMPLATE: Walk = Walk {
     prefix: "TEMPLATE-STEP",
+    allowed_deps: UMBRELLA_ONLY,
     steps: &[
         SCAFFOLD,
         ADD_DEPS,
@@ -332,6 +362,7 @@ pub const TEMPLATE: Walk = Walk {
         step: "build-template",
         built: Some("the generated crate builds as rendered"),
         reports: &["run-template"],
+        verifies: &[],
     }],
 };
 
@@ -348,11 +379,18 @@ pub struct Level {
     /// The step a build failure at this level is reported at.
     pub step: &'static str,
     /// What the step line says when the level builds and the step has no
-    /// code to run. `None` when the binary reports the step itself.
+    /// code to run. `None` when the binary or verifier reports the step itself.
     pub built: Option<&'static str>,
-    /// Steps the binary reports once this level is built.
+    /// Steps the probe binary reports once this level is built.
     pub reports: &'static [&'static str],
+    /// Steps `tests/verify.rs` (compiled with `[dev-dependencies]`, e.g.
+    /// `rerun` and `serde_json` per S129) reports once this level is built.
+    pub verifies: &'static [&'static str],
 }
+
+/// The integration test target inside a recording probe that verifies written
+/// JSON and `.rrd` artefacts using `[dev-dependencies]`.
+const VERIFY_TARGET: &str = "verify";
 
 /// The one crate an author asks for. Every other direct dependency of the
 /// probe is one they had to add by hand.
@@ -377,6 +415,15 @@ pub type Outcomes = BTreeMap<&'static str, Outcome>;
 /// The steps a probe binary reported, by label, in the order it printed them.
 type Reported = Vec<(String, Outcome)>;
 
+/// What [`build_levels`] compiled and expects the probe binary and its
+/// verifier to report.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BuiltLevels {
+    highest_feature: Option<&'static str>,
+    binary_reports: Vec<&'static str>,
+    verify_reports: Vec<&'static str>,
+}
+
 /// Take `walk` with the probe at `probe_dir`, whose graph has already
 /// resolved from the stage.
 ///
@@ -391,13 +438,15 @@ type Reported = Vec<(String, Outcome)>;
 /// # Errors
 ///
 /// Returns an error if a build or the binary cannot be started, or if the
-/// binary reports a step the walk does not have.
+/// binary or its verifier reports a step the walk does not have.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     walk: &Walk,
     probe_dir: &Path,
     target_dir: &Path,
     binary: &str,
     resolved: &Resolved,
+    env: &ProbeEnv,
     contract: Option<&str>,
     sentinel: Option<&str>,
 ) -> Result<Outcomes> {
@@ -409,7 +458,7 @@ pub fn run(
             probe_dir.display()
         )),
     );
-    outcomes.insert("add-deps", hand_added(resolved));
+    outcomes.insert("add-deps", hand_added(resolved, walk.allowed_deps));
 
     if let Some(file) = contract {
         let source = fs::read_to_string(probe_dir.join(file))
@@ -427,15 +476,16 @@ pub fn run(
         }
     }
 
-    let expected = build_levels(walk, &mut outcomes, |feature| {
+    let built = build_levels(walk, &mut outcomes, |feature| {
         build(probe_dir, target_dir, feature)
     })?;
 
-    if !expected.is_empty() {
-        let executable = target_dir
-            .join("debug")
-            .join(format!("{binary}{}", std::env::consts::EXE_SUFFIX));
-        let (ended, reported) = run_binary(&executable, probe_dir)?;
+    let executable = target_dir
+        .join("debug")
+        .join(format!("{binary}{}", std::env::consts::EXE_SUFFIX));
+
+    if !built.binary_reports.is_empty() || !built.verify_reports.is_empty() {
+        let (ended, reported) = run_process(&executable, &[], probe_dir, env, &[], "probe")?;
         let status = describe(ended);
         if let Some(sentinel) = sentinel {
             let outcome = listing_outcome(
@@ -445,28 +495,65 @@ pub fn run(
                 &fs::read_to_string(probe_dir.join("probe-stderr.log"))?,
                 sentinel,
             );
-            for label in expected {
+            for label in built.binary_reports {
                 outcomes.entry(label).or_insert_with(|| outcome.clone());
             }
             return Ok(outcomes);
         }
-        for (label, outcome) in reported {
-            let Some(step) = walk.steps.iter().find(|step| step.label == label) else {
-                bail!("the probe reported a step this walk does not have: `{label}`");
-            };
-            outcomes.entry(step.label).or_insert(outcome);
-        }
-        for label in expected {
+        record_reported(walk, &mut outcomes, reported)?;
+        for label in built.binary_reports {
             outcomes.entry(label).or_insert_with(|| {
                 Outcome::Fail(format!("the probe did not report this step ({status})"))
             });
         }
     }
+
+    if !built.verify_reports.is_empty() {
+        match build_verify(probe_dir, target_dir, built.highest_feature)? {
+            Ok(verify_exe) => {
+                let bin_str = executable.to_string_lossy();
+                let extra_env = [(stage::PROBE_BIN_ENV, bin_str.as_ref())];
+                let (ended, reported) = run_process(
+                    &verify_exe,
+                    &["--nocapture", "--test-threads=1"],
+                    probe_dir,
+                    env,
+                    &extra_env,
+                    "verify",
+                )?;
+                let status = describe(ended);
+                record_reported(walk, &mut outcomes, reported)?;
+                for label in built.verify_reports {
+                    outcomes.entry(label).or_insert_with(|| {
+                        Outcome::Fail(format!("the verifier did not report this step ({status})"))
+                    });
+                }
+            }
+            Err(error) => {
+                for label in built.verify_reports {
+                    outcomes.entry(label).or_insert_with(|| {
+                        Outcome::Fail(format!("verify test does not compile: {error}"))
+                    });
+                }
+            }
+        }
+    }
     Ok(outcomes)
 }
 
+fn record_reported(walk: &Walk, outcomes: &mut Outcomes, reported: Reported) -> Result<()> {
+    for (label, outcome) in reported {
+        let Some(step) = walk.steps.iter().find(|step| step.label == label) else {
+            bail!("the probe reported a step this walk does not have: `{label}`");
+        };
+        outcomes.entry(step.label).or_insert(outcome);
+    }
+    Ok(())
+}
+
 /// Build the probe's levels with `build`, record what the builds show, and
-/// return the steps the binary must then report.
+/// return the highest compiled feature plus the steps the binary and its
+/// verifier must then report.
 ///
 /// The whole probe is built first. Only if that fails are the levels built
 /// in order, and the first that fails names its step. The levels after it
@@ -479,21 +566,25 @@ fn build_levels(
     walk: &Walk,
     outcomes: &mut Outcomes,
     mut build: impl FnMut(Option<&'static str>) -> Result<std::result::Result<(), String>>,
-) -> Result<Vec<&'static str>> {
-    let mut expected = Vec::new();
+) -> Result<BuiltLevels> {
+    let mut result = BuiltLevels::default();
     let top = walk.levels.last().and_then(|level| level.feature);
     if build(top)?.is_ok() {
+        result.highest_feature = top;
         for level in walk.levels {
             record_built(outcomes, level);
-            expected.extend(level.reports);
+            result.binary_reports.extend(level.reports);
+            result.verify_reports.extend(level.verifies);
         }
-        return Ok(expected);
+        return Ok(result);
     }
     for (index, level) in walk.levels.iter().enumerate() {
         match build(level.feature)? {
             Ok(()) => {
+                result.highest_feature = level.feature;
                 record_built(outcomes, level);
-                expected.extend(level.reports);
+                result.binary_reports.extend(level.reports);
+                result.verify_reports.extend(level.verifies);
             }
             Err(error) => {
                 outcomes.insert(
@@ -501,8 +592,11 @@ fn build_levels(
                     Outcome::Fail(format!("does not compile: {error}")),
                 );
                 let failed = step_number(walk, level.step);
-                for later in &walk.levels[index + 1..] {
-                    for label in std::iter::once(later.step).chain(later.reports.iter().copied()) {
+                for later in &walk.levels[index..] {
+                    for label in std::iter::once(later.step)
+                        .chain(later.reports.iter().copied())
+                        .chain(later.verifies.iter().copied())
+                    {
                         outcomes.entry(label).or_insert_with(|| {
                             Outcome::Fail(format!(
                                 "not built: the code of step {failed} does not compile"
@@ -514,7 +608,7 @@ fn build_levels(
             }
         }
     }
-    Ok(expected)
+    Ok(result)
 }
 
 /// A step's number: its position in the walk, from 1.
@@ -533,8 +627,8 @@ fn record_built(outcomes: &mut Outcomes, level: &Level) {
     }
 }
 
-/// Step 2: the crates an author adds by hand beyond the one they asked for.
-fn hand_added(resolved: &Resolved) -> Outcome {
+/// Step 2: the crates an author adds by hand beyond the ones `allowed` names.
+fn hand_added(resolved: &Resolved, allowed: &[&str]) -> Outcome {
     if !resolved.direct.contains(ASKED_FOR) {
         return Outcome::Fail(format!("the probe does not depend on {ASKED_FOR}"));
     }
@@ -542,17 +636,26 @@ fn hand_added(resolved: &Resolved) -> Outcome {
         .direct
         .iter()
         .map(String::as_str)
-        .filter(|name| *name != ASKED_FOR)
+        .filter(|name| !allowed.contains(name))
         .collect();
     if extra.is_empty() {
-        Outcome::Pass(format!("{ASKED_FOR} alone is sufficient"))
-    } else {
-        Outcome::Fail(format!(
-            "{ASKED_FOR} alone is insufficient; {} additional crate(s) required by hand: {}",
-            extra.len(),
-            extra.join(", ")
-        ))
+        let present: Vec<&str> = resolved.direct.iter().map(String::as_str).collect();
+        return Outcome::Pass(match present.as_slice() {
+            [only] => format!("{only} alone is sufficient"),
+            [first, second] => format!("{first} and {second} are sufficient"),
+            many => format!("{} are sufficient", many.join(", ")),
+        });
     }
+    let expected = match allowed {
+        [only] => format!("{only} alone is"),
+        [first, second] => format!("{first} and {second} are"),
+        many => format!("{} are", many.join(", ")),
+    };
+    Outcome::Fail(format!(
+        "{expected} insufficient; {} additional crate(s) required by hand: {}",
+        extra.len(),
+        extra.join(", ")
+    ))
 }
 
 /// Paths in `source` that reach `rlevo` anywhere but `rlevo::core`.
@@ -716,19 +819,86 @@ fn first_error(messages: &str) -> Option<String> {
         })
 }
 
-/// Run the probe binary and collect the steps it reports.
+/// Compile the probe's `tests/verify.rs` integration test at `feature` and
+/// return the compiled test executable path. The inner error is the compiler's
+/// first diagnostic.
+fn build_verify(
+    probe_dir: &Path,
+    target_dir: &Path,
+    feature: Option<&str>,
+) -> Result<std::result::Result<PathBuf, String>> {
+    let mut cargo = stage::probe_cargo(probe_dir, target_dir);
+    cargo.args([
+        "test",
+        "--test",
+        VERIFY_TARGET,
+        "--no-run",
+        "--message-format=json",
+    ]);
+    if let Some(feature) = feature {
+        cargo.args(["--features", feature]);
+    }
+    let built = stage::run(&mut cargo)?;
+    if !built.ok {
+        return Ok(Err(first_error(&built.stdout).unwrap_or_else(|| {
+            first_error_line(&built.stderr, "verify test failed to compile")
+        })));
+    }
+    find_test_executable(&built.stdout, VERIFY_TARGET).map_or_else(
+        || {
+            Ok(Err(format!(
+                "cargo test --test {VERIFY_TARGET} produced no executable"
+            )))
+        },
+        |exe| Ok(Ok(exe)),
+    )
+}
+
+/// Extract the compiled test executable path for integration test `name` from
+/// `cargo test --no-run --message-format=json` output.
+fn find_test_executable(messages: &str, name: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["reason"] == "compiler-artifact")
+        .find(|record| {
+            record["target"]["name"].as_str() == Some(name)
+                && record["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "test"))
+        })
+        .and_then(|record| record["executable"].as_str().map(PathBuf::from))
+}
+
+/// Run a probe executable (the probe binary or its `verify` test binary) and
+/// collect the steps it reports.
 ///
-/// Its streams go to files beside the probe, which a kept run keeps. The
-/// binary is killed at [`RUN_LIMIT`]: a defect in a probe must fail the run,
-/// and a hang reads as flake. The exit status is `None` when it was killed.
-fn run_binary(executable: &Path, probe_dir: &Path) -> Result<(Option<ExitStatus>, Reported)> {
-    let log = probe_dir.join("probe-stderr.log");
-    let mut child = Command::new(executable)
+/// Its streams go to `<log_prefix>-stdout.log` and `<log_prefix>-stderr.log`
+/// beside the probe, which a kept run keeps. The process is killed at
+/// [`RUN_LIMIT`]: a defect in a probe must fail the run, and a hang reads as
+/// flake. The exit status is `None` when it was killed.
+fn run_process(
+    executable: &Path,
+    args: &[&str],
+    probe_dir: &Path,
+    env: &ProbeEnv,
+    extra_env: &[(&str, &str)],
+    log_prefix: &str,
+) -> Result<(Option<ExitStatus>, Reported)> {
+    let log = probe_dir.join(format!("{log_prefix}-stderr.log"));
+    let mut command = Command::new(executable);
+    command
+        .args(args)
         .current_dir(probe_dir)
         .stdout(Stdio::from(fs::File::create(
-            probe_dir.join("probe-stdout.log"),
+            probe_dir.join(format!("{log_prefix}-stdout.log")),
         )?))
-        .stderr(Stdio::from(fs::File::create(&log)?))
+        .stderr(Stdio::from(fs::File::create(&log)?));
+    env.apply(&mut command);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("could not start {}", executable.display()))?;
 
@@ -980,6 +1150,7 @@ mod tests {
     /// `dependency` is step 5 and is built before `finding`, step 4.
     const OUT_OF_ORDER: Walk = Walk {
         prefix: "TEST-STEP",
+        allowed_deps: UMBRELLA_ONLY,
         steps: &[
             SCAFFOLD,
             ADD_DEPS,
@@ -999,6 +1170,10 @@ mod tests {
                 label: "last",
                 fatal: true,
             },
+            Step {
+                label: "verified",
+                fatal: true,
+            },
         ],
         levels: &[
             Level {
@@ -1006,24 +1181,28 @@ mod tests {
                 step: "base",
                 built: Some("built"),
                 reports: &[],
+                verifies: &[],
             },
             Level {
                 feature: Some("dependency"),
                 step: "dependency",
                 built: Some("built"),
                 reports: &[],
+                verifies: &[],
             },
             Level {
                 feature: Some("finding"),
                 step: "finding",
                 built: None,
                 reports: &["finding"],
+                verifies: &[],
             },
             Level {
                 feature: Some("last"),
                 step: "last",
                 built: None,
                 reports: &["last"],
+                verifies: &["verified"],
             },
         ],
     };
@@ -1051,21 +1230,29 @@ mod tests {
 
     /// The outcomes of a walk over [`OUT_OF_ORDER`] whose binary reports
     /// nothing: `xtask`'s two steps pass, the builds decide the rest.
-    fn walk_out_of_order(failing: &'static str) -> Outcomes {
+    fn walk_out_of_order(failing: &'static str) -> (Outcomes, BuiltLevels) {
         let mut outcomes = Outcomes::new();
         outcomes.insert("scaffold", Outcome::Pass("created".to_string()));
         outcomes.insert("add-deps", Outcome::Pass("rlevo alone".to_string()));
-        let expected = build_levels(&OUT_OF_ORDER, &mut outcomes, build_failing_from(failing))
+        let built = build_levels(&OUT_OF_ORDER, &mut outcomes, build_failing_from(failing))
             .expect("the fake build does not error");
-        assert!(expected.is_empty(), "no level that reports a step built");
-        outcomes
+        assert!(
+            built.binary_reports.is_empty(),
+            "no level that reports a step built"
+        );
+        assert!(
+            built.verify_reports.is_empty(),
+            "no level that verifies a step built"
+        );
+        (outcomes, built)
     }
 
     #[test]
     fn test_a_level_built_before_an_earlier_step_stops_the_walk_at_its_own_step() {
-        let outcomes = walk_out_of_order("dependency");
+        let (outcomes, built) = walk_out_of_order("dependency");
+        assert_eq!(built.highest_feature, None);
         let (lines, verdict) = super::super::walk_report(&OUT_OF_ORDER, &outcomes);
-        assert_eq!(verdict, super::super::Verdict::FailsAt { step: 5, of: 6 });
+        assert_eq!(verdict, super::super::Verdict::FailsAt { step: 5, of: 7 });
         assert_eq!(
             lines[3],
             "TEST-STEP 4 FAIL finding :: not built: the code of step 5 does not compile"
@@ -1078,25 +1265,48 @@ mod tests {
 
     #[test]
     fn test_the_levels_after_a_failed_one_are_not_built() {
-        let outcomes = walk_out_of_order("finding");
+        let (outcomes, built) = walk_out_of_order("finding");
+        assert_eq!(built.highest_feature, Some("dependency"));
         assert_eq!(outcomes["dependency"], Outcome::Pass("built".to_string()));
         assert_eq!(
             outcomes["last"],
             Outcome::Fail("not built: the code of step 4 does not compile".to_string())
         );
+        assert_eq!(
+            outcomes["verified"],
+            Outcome::Fail("not built: the code of step 4 does not compile".to_string())
+        );
         let (_, verdict) = super::super::walk_report(&OUT_OF_ORDER, &outcomes);
-        assert_eq!(verdict, super::super::Verdict::FailsAt { step: 6, of: 6 });
+        assert_eq!(verdict, super::super::Verdict::FailsAt { step: 6, of: 7 });
     }
 
     #[test]
     fn test_a_whole_build_records_every_level_and_expects_its_reports() {
         let mut outcomes = Outcomes::new();
-        let expected = build_levels(&OUT_OF_ORDER, &mut outcomes, |_| Ok(Ok(())))
+        let built = build_levels(&OUT_OF_ORDER, &mut outcomes, |_| Ok(Ok(())))
             .expect("the fake build does not error");
-        assert_eq!(expected, ["finding", "last"]);
+        assert_eq!(built.highest_feature, Some("last"));
+        assert_eq!(built.binary_reports, ["finding", "last"]);
+        assert_eq!(built.verify_reports, ["verified"]);
         assert_eq!(outcomes["base"], Outcome::Pass("built".to_string()));
         assert_eq!(outcomes["dependency"], Outcome::Pass("built".to_string()));
         assert!(!outcomes.contains_key("finding"));
+        assert!(!outcomes.contains_key("verified"));
+    }
+
+    #[test]
+    fn test_find_test_executable_locates_verify_artifact() {
+        let messages = concat!(
+            r#"{"reason":"compiler-artifact","target":{"name":"byoe-1-thermostat","kind":["bin"]},"executable":"/tmp/target/debug/byoe-1-thermostat"}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"verify","kind":["test"]},"executable":"/tmp/target/debug/deps/verify-abc123"}"#,
+            "\n",
+        );
+        assert_eq!(
+            find_test_executable(messages, "verify"),
+            Some(PathBuf::from("/tmp/target/debug/deps/verify-abc123"))
+        );
+        assert_eq!(find_test_executable(messages, "other"), None);
     }
 
     fn resolved(direct: &[&str]) -> Resolved {
@@ -1113,15 +1323,47 @@ mod tests {
     #[test]
     fn test_the_umbrella_alone_passes_step_two() {
         assert_eq!(
-            hand_added(&resolved(&["rlevo"])),
+            hand_added(&resolved(&["rlevo"]), UMBRELLA_ONLY),
             Outcome::Pass("rlevo alone is sufficient".to_string())
+        );
+    }
+
+    #[test]
+    fn test_recording_walk_allows_rlevo_and_rlevo_rerun() {
+        assert_eq!(
+            hand_added(&resolved(&["rlevo", "rlevo-rerun"]), RECORDING_DEPS),
+            Outcome::Pass("rlevo and rlevo-rerun are sufficient".to_string())
+        );
+        assert_eq!(
+            hand_added(&resolved(&["rlevo"]), RECORDING_DEPS),
+            Outcome::Pass("rlevo alone is sufficient".to_string())
+        );
+        assert_eq!(
+            hand_added(&resolved(&["rlevo", "rlevo-rerun"]), UMBRELLA_ONLY),
+            Outcome::Fail(
+                "rlevo alone is insufficient; 1 additional crate(s) required by hand: rlevo-rerun"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            hand_added(
+                &resolved(&["rlevo", "rlevo-rerun", "serde_json"]),
+                RECORDING_DEPS
+            ),
+            Outcome::Fail(
+                "rlevo and rlevo-rerun are insufficient; 1 additional crate(s) required by hand: serde_json"
+                    .to_string()
+            )
         );
     }
 
     #[test]
     fn test_every_hand_added_crate_is_listed() {
         assert_eq!(
-            hand_added(&resolved(&["rlevo", "rlevo-harness", "rand"])),
+            hand_added(
+                &resolved(&["rlevo", "rlevo-harness", "rand"]),
+                UMBRELLA_ONLY
+            ),
             Outcome::Fail(
                 "rlevo alone is insufficient; 2 additional crate(s) required by hand: \
                  rand, rlevo-harness"
@@ -1133,7 +1375,7 @@ mod tests {
     #[test]
     fn test_a_probe_that_skips_the_umbrella_fails_step_two() {
         assert_eq!(
-            hand_added(&resolved(&["rlevo-core"])),
+            hand_added(&resolved(&["rlevo-core"]), UMBRELLA_ONLY),
             Outcome::Fail("the probe does not depend on rlevo".to_string())
         );
     }

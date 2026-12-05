@@ -35,12 +35,92 @@ pub struct Workspace {
     pub root: PathBuf,
     /// The umbrella `rlevo`'s version: the release an author asks for.
     pub version: String,
+    /// The `rlevo-rerun` sink crate's version (its own release line).
+    pub rerun_sink_version: String,
+    /// The `rerun` SDK version `rlevo-rerun` pins, with any leading `^`
+    /// stripped, for recording probes' `[dev-dependencies]`.
+    pub rerun_version: String,
     /// Members `cargo package` must skip: those marked `publish = false`.
     pub unpublished: Vec<String>,
     /// Members that are packaged and staged, each with its own version. Most
     /// share the umbrella's; a crate on its own release line (`rlevo-rerun`)
     /// does not.
     pub published: Vec<(String, String)>,
+}
+
+impl Workspace {
+    /// The versions substituted into a probe's `Cargo.toml.template`.
+    #[must_use]
+    pub fn versions(&self) -> Versions<'_> {
+        Versions {
+            rlevo: &self.version,
+            rlevo_rerun: &self.rerun_sink_version,
+            rerun: &self.rerun_version,
+        }
+    }
+}
+
+/// Dependency versions substituted into a probe's `Cargo.toml.template`.
+#[derive(Debug, Clone, Copy)]
+pub struct Versions<'a> {
+    /// The umbrella `rlevo` version (`{{rlevo_version}}`).
+    pub rlevo: &'a str,
+    /// The `rlevo-rerun` sink crate version (`{{rlevo_rerun_version}}`).
+    pub rlevo_rerun: &'a str,
+    /// The `rerun` SDK version `rlevo-rerun` pins (`{{rerun_version}}`).
+    pub rerun: &'a str,
+}
+
+/// Environment variable carrying the decoy repository's HEAD commit SHA.
+pub const DECOY_HEAD_ENV: &str = "RLEVO_PROBE_DECOY_HEAD";
+/// Environment variable carrying the staged `rlevo-harness` packaged commit SHA,
+/// when `.cargo_vcs_info.json` was present.
+pub const PACKAGED_COMMIT_ENV: &str = "RLEVO_PROBE_PACKAGED_COMMIT";
+/// Environment variable carrying the staged `rlevo-harness` dirty flag
+/// (`"true"` or `"false"`), when `.cargo_vcs_info.json` was present.
+pub const PACKAGED_DIRTY_ENV: &str = "RLEVO_PROBE_PACKAGED_DIRTY";
+/// Environment variable carrying the path to the built probe binary, handed to
+/// `tests/verify.rs` so multi-process checks can spawn it directly.
+pub const PROBE_BIN_ENV: &str = "RLEVO_PROBE_BIN";
+
+/// Provenance expectations handed to a probe binary and its verifier through
+/// environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeEnv {
+    /// HEAD commit of the decoy git repository enclosing the run directory.
+    pub decoy_head: String,
+    /// Packaged commit SHA and dirty flag from the staged `rlevo-harness`'s
+    /// `.cargo_vcs_info.json`, if present and valid.
+    pub packaged_vcs: Option<(String, bool)>,
+}
+
+impl ProbeEnv {
+    /// Apply these provenance expectations to `command`, clearing any inherited
+    /// values from the parent environment first.
+    pub fn apply(&self, command: &mut Command) {
+        command.env(DECOY_HEAD_ENV, &self.decoy_head);
+        match &self.packaged_vcs {
+            Some((sha, dirty)) => {
+                command
+                    .env(PACKAGED_COMMIT_ENV, sha)
+                    .env(PACKAGED_DIRTY_ENV, if *dirty { "true" } else { "false" });
+            }
+            None => {
+                command
+                    .env_remove(PACKAGED_COMMIT_ENV)
+                    .env_remove(PACKAGED_DIRTY_ENV);
+            }
+        }
+    }
+
+    /// One-line description of the packaged harness VCS state for run facts.
+    #[must_use]
+    pub fn packaged_vcs_fact(&self) -> String {
+        match &self.packaged_vcs {
+            Some((sha, dirty)) => format!("{sha} (dirty={dirty})"),
+            None => "none (no .cargo_vcs_info.json)".to_string(),
+        }
+    }
 }
 
 /// The extracted crates a probe is patched onto.
@@ -127,6 +207,8 @@ pub fn workspace() -> Result<Workspace> {
     );
 
     let mut version = None;
+    let mut rerun_sink_version = None;
+    let mut rerun_version = None;
     let mut unpublished = Vec::new();
     let mut published = Vec::new();
     for package in json["packages"].as_array().into_iter().flatten() {
@@ -138,6 +220,16 @@ pub fn workspace() -> Result<Workspace> {
         if name == "rlevo" {
             version = package["version"].as_str().map(str::to_string);
         }
+        if name == "rlevo-rerun" {
+            rerun_sink_version = package["version"].as_str().map(str::to_string);
+            rerun_version = package["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|dep| dep["name"] == "rerun" && dep["kind"].is_null())
+                .and_then(|dep| dep["req"].as_str())
+                .map(|req| req.strip_prefix('^').unwrap_or(req).to_string());
+        }
         if withheld {
             unpublished.push(name);
         } else {
@@ -148,6 +240,9 @@ pub fn workspace() -> Result<Workspace> {
     Ok(Workspace {
         root,
         version: version.context("the workspace has no `rlevo` member")?,
+        rerun_sink_version: rerun_sink_version
+            .context("the workspace has no `rlevo-rerun` member")?,
+        rerun_version: rerun_version.context("`rlevo-rerun` has no normal `rerun` dependency")?,
         unpublished,
         published,
     })
@@ -215,8 +310,108 @@ pub fn patch_table(stage: &Stage) -> String {
     table
 }
 
-/// Write the probe crate: its manifest from the template, its sources, and
-/// the patch table.
+/// Initialize `run_dir` as a decoy git repository with one empty commit and
+/// return its HEAD SHA.
+///
+/// Called before staging so the staged `rlevo-harness` crate and the probe
+/// crate both sit inside an unrelated enclosing repository. If the harness's
+/// build script ever fell back to asking `git` outside rlevo's own checkout,
+/// it would record this decoy HEAD instead of `.cargo_vcs_info.json` or
+/// nothing.
+///
+/// # Errors
+///
+/// Returns an error if `git` cannot initialize the repository, create the
+/// empty commit, or resolve `HEAD` to a hex commit SHA.
+pub fn init_decoy_repo(run_dir: &Path) -> Result<String> {
+    let init = run(Command::new("git")
+        .current_dir(run_dir)
+        .args(["init", "--quiet"]))?;
+    if !init.ok {
+        bail!(
+            "could not initialize decoy git repo at {}:\n{}",
+            run_dir.display(),
+            init.stderr
+        );
+    }
+    let commit = run(Command::new("git").current_dir(run_dir).args([
+        "-c",
+        "user.name=rlevo-probe-decoy",
+        "-c",
+        "user.email=decoy@invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--allow-empty",
+        "--no-verify",
+        "--quiet",
+        "-m",
+        "decoy repository for provenance check",
+    ]))?;
+    if !commit.ok {
+        bail!(
+            "could not create empty commit in decoy git repo at {}:\n{}",
+            run_dir.display(),
+            commit.stderr
+        );
+    }
+    let head = run(Command::new("git")
+        .current_dir(run_dir)
+        .args(["rev-parse", "HEAD"]))?;
+    if !head.ok {
+        bail!(
+            "could not resolve decoy HEAD at {}:\n{}",
+            run_dir.display(),
+            head.stderr
+        );
+    }
+    let sha = head.stdout.trim().to_string();
+    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("decoy git repo produced a non-hex HEAD `{sha}`");
+    }
+    Ok(sha)
+}
+
+/// Read the packaged commit SHA and dirty flag from the staged
+/// `rlevo-harness`'s `.cargo_vcs_info.json`, or `None` when absent or empty.
+///
+/// # Errors
+///
+/// Returns an error if `rlevo-harness` is not in `stage`, or if
+/// `.cargo_vcs_info.json` exists but cannot be read.
+pub fn packaged_harness_vcs(stage: &Stage) -> Result<Option<(String, bool)>> {
+    let (_, version) = stage
+        .crates
+        .iter()
+        .find(|(name, _)| name == "rlevo-harness")
+        .context("the stage has no `rlevo-harness` crate")?;
+    let path = stage
+        .crates_dir
+        .join(format!("rlevo-harness-{version}"))
+        .join(".cargo_vcs_info.json");
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(parse_vcs_info(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+/// Parse cargo's `.cargo_vcs_info.json` (`{"git": {"sha1": "<hex>", "dirty": true}}`)
+/// into `(sha1, dirty)`, matching `rlevo-harness`'s `build_provenance::parse_vcs_info`.
+fn parse_vcs_info(text: &str) -> Option<(String, bool)> {
+    let json: Value = serde_json::from_str(text).ok()?;
+    let sha = json["git"]["sha1"].as_str()?;
+    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dirty = json["git"]["dirty"].as_bool().unwrap_or(false);
+    Some((sha.to_string(), dirty))
+}
+
+/// Write the probe crate: its manifest from the template, its sources, its
+/// optional `tests/` tree, and the patch table.
 ///
 /// `sources` are `(path under the probe, content)` pairs written after the
 /// template's own `src/` tree is copied, for a probe whose source is derived
@@ -224,29 +419,36 @@ pub fn patch_table(stage: &Stage) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error if the template is unreadable or the probe cannot be
-/// written.
+/// Returns an error if the template is unreadable, leaves an unrendered
+/// `{{...}}` placeholder in `Cargo.toml`, or cannot be written.
 pub fn render(
     template_dir: &Path,
     probe_dir: &Path,
     stage: &Stage,
-    version: &str,
+    versions: Versions<'_>,
     sources: &[(&str, String)],
 ) -> Result<()> {
     fs::create_dir_all(probe_dir.join(".cargo"))?;
     let template = template_dir.join("Cargo.toml.template");
     let manifest = fs::read_to_string(&template)
         .with_context(|| format!("no manifest template at {}", template.display()))?;
-    fs::write(
-        probe_dir.join("Cargo.toml"),
-        manifest.replace("{{rlevo_version}}", version),
-    )?;
+    let rendered = manifest
+        .replace("{{rlevo_version}}", versions.rlevo)
+        .replace("{{rlevo_rerun_version}}", versions.rlevo_rerun)
+        .replace("{{rerun_version}}", versions.rerun);
+    if rendered.contains("{{") {
+        bail!("unrendered placeholder left in {}", template.display());
+    }
+    fs::write(probe_dir.join("Cargo.toml"), rendered)?;
     fs::write(
         probe_dir.join(".cargo").join("config.toml"),
         patch_table(stage),
     )?;
     if template_dir.join("src").is_dir() {
         copy_tree(&template_dir.join("src"), &probe_dir.join("src"))?;
+    }
+    if template_dir.join("tests").is_dir() {
+        copy_tree(&template_dir.join("tests"), &probe_dir.join("tests"))?;
     }
     for (path, content) in sources {
         let target = probe_dir.join(path);
@@ -457,5 +659,112 @@ mod tests {
         assert!(is_rlevo_crate("rlevo-core"));
         assert!(!is_rlevo_crate("rlevolution"));
         assert!(!is_rlevo_crate("burn"));
+    }
+
+    #[test]
+    fn test_parse_vcs_info_reads_clean_dirty_and_rejects_invalid() {
+        assert_eq!(
+            parse_vcs_info(
+                r#"{"git":{"sha1":"0123456789abcdef"},"path_in_vcs":"crates/rlevo-harness"}"#
+            ),
+            Some(("0123456789abcdef".to_string(), false))
+        );
+        assert_eq!(
+            parse_vcs_info(r#"{"git":{"sha1":"deadbeef","dirty":true}}"#),
+            Some(("deadbeef".to_string(), true))
+        );
+        for bad in [
+            "",
+            "{}",
+            r#"{"git":{"sha1":""}}"#,
+            r#"{"git":{"sha1":"not-hex"}}"#,
+            r#"{"git":{"sha1":42}}"#,
+        ] {
+            assert_eq!(parse_vcs_info(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_render_substitutes_all_versions_and_copies_tests() {
+        let root =
+            std::env::temp_dir().join(format!("rlevo-xtask-stage-render-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let template_dir = root.join("template");
+        let probe_dir = root.join("probe");
+        fs::create_dir_all(template_dir.join("src")).unwrap();
+        fs::create_dir_all(template_dir.join("tests")).unwrap();
+        fs::write(
+            template_dir.join("Cargo.toml.template"),
+            "rlevo = \"{{rlevo_version}}\"\n\
+             rlevo-rerun = \"{{rlevo_rerun_version}}\"\n\
+             rerun = \"{{rerun_version}}\"\n",
+        )
+        .unwrap();
+        fs::write(template_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(template_dir.join("tests/verify.rs"), "#[test] fn ok() {}\n").unwrap();
+
+        let stage = Stage {
+            crates_dir: root.join("crates"),
+            crates: vec![("rlevo".to_string(), "0.6.1".to_string())],
+        };
+        let versions = Versions {
+            rlevo: "0.6.1",
+            rlevo_rerun: "0.1.0",
+            rerun: "0.43.2",
+        };
+        render(&template_dir, &probe_dir, &stage, versions, &[]).expect("renders cleanly");
+
+        let manifest = fs::read_to_string(probe_dir.join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("rlevo = \"0.6.1\""));
+        assert!(manifest.contains("rlevo-rerun = \"0.1.0\""));
+        assert!(manifest.contains("rerun = \"0.43.2\""));
+        assert!(probe_dir.join("tests/verify.rs").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_render_rejects_unrendered_placeholder() {
+        let root = std::env::temp_dir().join(format!(
+            "rlevo-xtask-stage-unrendered-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let template_dir = root.join("template");
+        let probe_dir = root.join("probe");
+        fs::create_dir_all(&template_dir).unwrap();
+        fs::write(
+            template_dir.join("Cargo.toml.template"),
+            "rlevo = \"{{typo_version}}\"\n",
+        )
+        .unwrap();
+
+        let stage = Stage {
+            crates_dir: root.join("crates"),
+            crates: Vec::new(),
+        };
+        let versions = Versions {
+            rlevo: "0.6.1",
+            rlevo_rerun: "0.1.0",
+            rerun: "0.43.2",
+        };
+        assert!(render(&template_dir, &probe_dir, &stage, versions, &[]).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_init_decoy_repo_creates_valid_head_commit() {
+        let root =
+            std::env::temp_dir().join(format!("rlevo-xtask-stage-decoy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let head = init_decoy_repo(&root).expect("decoy repo initializes");
+        assert_eq!(head.len(), 40);
+        assert!(head.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(root.join(".git").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
