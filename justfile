@@ -20,18 +20,36 @@ list-examples:
 # ── rlevo-examples (heavy: Rerun and physics features) ───────────────────────
 # Not in default-members; each recipe supplies the required feature flags.
 
+# Demonstrates Burn's true backend independence - where only the device value
+# changes, not the logic.
+backend-sweep-neuroevolution:
+    cargo run -p rlevo-examples --example backend_sweep_neuroevolution --release
+
 # competitive co-evolution predator–prey arms race on a separable quadratic.
 coevo-competitive:
-    cargo run --release -p rlevo-examples --example competitive_predator_prey
+    cargo run -p rlevo-examples --example competitive_predator_prey --release
 
 # cooperative CCGA on 6-D Rastrigin split across two 3-D sub-populations.
 coevo-cooperative:
-    cargo run --release -p rlevo-examples --example cooperative_ccga_rastrigin
+    cargo run -p rlevo-examples --example cooperative_ccga_rastrigin --release
 
 # EDAs: UMDA vs MIMIC on Rosenbrock (dependency capture) + PBIL vs cGA on OneMax
 # (probability-vector convergence). Prints model internals each generation.
 eda-showcase:
-    cargo run --release -p rlevo-examples --example eda_showcase
+    cargo run -p rlevo-examples --example eda_showcase --release
+
+# Benchmarks four neuroevolution strategies (GA, EDA/UMDA, CMA-ES, memetic) on
+# the deterministic Sante Fe trail task, evolving GRU and Elman recurrent
+# policies whose flattened weights serve as genomes, with fitness measured by
+# pellets eaten in a single argmax rollout.
+santa-fe-ant-deterministic:
+    cargo run -p rlevo-examples --example santa_fe_ant_deterministic --release
+
+# Same neuroevolution pipeline as `sante_fe_ant_deterministic` but with
+# stochastic action selection - policies use seeded softmax sampling instead
+# of argmax, and fitness is the mean pellets eaten across a fixed seed set
+santa-fe-ant-stochastic:
+    cargo run -p rlevo-examples --example santa_fe_ant_deterministic --release
 
 # PPO training on CartPole streamed to Rerun (.rrd + .rbl blueprint).
 rerun-ppo-cartpole:
@@ -40,6 +58,21 @@ rerun-ppo-cartpole:
 # Evolutionary optimization on 2-D Sphere streamed to Rerun (.rrd + .rbl blueprint).
 rerun-sphere:
     cargo run -p rlevo-examples --features rerun --example rerun_sphere_landscape --release
+
+rerun-grids:
+    cargo run -p rlevo-examples --features rerun --example rerun_grids --release
+
+rerun-inverted-pendulum:
+    cargo run -p rlevo-examples --features rerun,locomotion --example rerun_inverted_pendulum --release
+
+# Runs a uniformly random policy for 4 episodes of up to 250 steps each, recording the rigid-body lander, legs, terrain, and helipad scenes to a Rerun `.rrd` archive.
+rerun-lunar-lander:
+    cargo run -p rlevo-examples --features rerun,box2d --example rerun_lunar_lander --release
+
+# Records a uniformly random agent playing 8 episodes on a non-slipper 4x4
+# FrozenLake environment to a Rerun `.rrd` archive
+rerun-frozen-lake:
+    cargo run -p rlevo-examples --features rerun --example rerun_frozen_lake --release
 
 # ── viz-examples CI targets ─────────────────────────────────────────────────
 
@@ -51,6 +84,7 @@ clippy-vis-examples:
     cargo clippy -p rlevo-examples --examples \
         --features rerun,box2d,locomotion \
         -- -D warnings
+
 
 # ── Common checks ────────────────────────────────────────────────────────────
 lint:

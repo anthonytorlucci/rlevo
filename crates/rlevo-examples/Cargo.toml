@@ -51,8 +51,8 @@ required-features = ["rerun"]
 
 # Examples — toy_text
 [[example]]
-name = "rerun_toy_text"
-path = "examples/toy_text/rerun_toy_text.rs"
+name = "rerun_frozen_lake"
+path = "examples/toy_text/rerun_frozen_lake.rs"
 required-features = ["rerun"]
 
 # Examples — locomotion
