@@ -626,7 +626,7 @@ impl Environment for BipedalWalker {
 }
 
 // ---------------------------------------------------------------------------
-// ASCII renderer
+// Scene rendering
 // ---------------------------------------------------------------------------
 
 /// The unit direction of lidar ray `i` of 10, from straight down (`i = 0`)
@@ -699,12 +699,15 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
         .into_iter()
         .filter(|(touching, _)| *touching)
         .filter_map(|(_, leg)| body_point(world, leg, foot));
-        let view = self.viewport();
+        let hull_x = world
+            .bodies()
+            .get(s.hull_handle)
+            .map_or(0.0, |b| b.translation().x);
         let lowest = hull
             .iter()
             .chain(&legs)
             .flatten()
-            .fold(view.y_min, |low, p| low.min(p.y - 0.2));
+            .fold(GROUND_Y - 0.5, |low, p| low.min(p.y - 0.2));
         Scene::new()
             .with_line_strips("ground", ground)
             .with_line_strips("hull", hull)
@@ -712,85 +715,9 @@ impl rlevo_core::render::SceneSource for BipedalWalker {
             .with_line_strips("lidar", lidar)
             .with_points("contacts", contacts)
             .with_bounds(Rect::new(
-                Point2::new(view.x_min, lowest),
-                Point2::new(view.x_max, view.y_max),
+                Point2::new(hull_x - 5.0, lowest),
+                Point2::new(hull_x + 5.0, GROUND_Y + 3.5),
             ))
-    }
-}
-
-impl crate::render::AsciiRenderable for BipedalWalker {
-    fn render_ascii(&self) -> String {
-        let bodies = self.collect_bodies();
-        let viewport = self.viewport();
-        super::super::render::render_box2d_ascii(
-            "Walker",
-            &bodies,
-            viewport,
-            Some(GROUND_Y),
-            self.steps,
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        let bodies = self.collect_bodies();
-        let viewport = self.viewport();
-        super::super::render::render_box2d_styled(
-            "Walker",
-            &bodies,
-            viewport,
-            Some(GROUND_Y),
-            self.steps,
-        )
-    }
-}
-
-impl BipedalWalker {
-    /// Collect hull and leg body positions for the ASCII/styled renderer.
-    ///
-    /// Returns up to five [`Bodyish`](super::super::render::Bodyish) entries:
-    /// one `Agent` for the hull (with rotation angle) and up to four `Dynamic`
-    /// entries for the leg segments.
-    fn collect_bodies(&self) -> Vec<super::super::render::Bodyish> {
-        use super::super::render::Bodyish;
-
-        let mut bodies = Vec::with_capacity(5);
-        if let Some(hull) = self.world.bodies().get(self.state.hull_handle) {
-            let p = hull.translation();
-            bodies.push(Bodyish::Agent {
-                x: p.x,
-                y: p.y,
-                angle_rad: hull.rotation().angle(),
-            });
-        }
-        for handle in [
-            self.state.leg1_upper_handle,
-            self.state.leg1_lower_handle,
-            self.state.leg2_upper_handle,
-            self.state.leg2_lower_handle,
-        ] {
-            if let Some(seg) = self.world.bodies().get(handle) {
-                let p = seg.translation();
-                bodies.push(Bodyish::Dynamic { x: p.x, y: p.y });
-            }
-        }
-        bodies
-    }
-
-    /// 10-unit-wide viewport horizontally centred on the hull; vertical
-    /// span fixed so the rendered scene shows the ground line plus ~3 m
-    /// of headroom above the hull.
-    fn viewport(&self) -> super::super::render::Viewport {
-        let hull_x = self
-            .world
-            .bodies()
-            .get(self.state.hull_handle)
-            .map_or(0.0, |b| b.translation().x);
-        super::super::render::Viewport {
-            x_min: hull_x - 5.0,
-            x_max: hull_x + 5.0,
-            y_min: GROUND_Y - 0.5,
-            y_max: GROUND_Y + 3.5,
-        }
     }
 }
 
@@ -884,35 +811,6 @@ mod tests {
             BipedalWalker::with_terrain(cfg, Box::new(FlatTerrain)).expect("valid config");
         let snap = env.reset().unwrap();
         assert!(snap.observation.is_finite());
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let mut env =
-            BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("valid config");
-        env.reset().unwrap();
-        let plain_no_trailing: String = env.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(env.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_palette_consts() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{AGENT_FG, AGENT_MODIFIER};
-
-        let mut env =
-            BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("valid config");
-        env.reset().unwrap();
-        let styled = env.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Walker")
-            .expect("Walker label span present");
-        assert_eq!(label.style.fg, Some(AGENT_FG));
-        assert!(label.style.modifier.contains(AGENT_MODIFIER));
     }
 
     #[test]
@@ -1285,22 +1183,6 @@ mod tests {
             !snap.status.is_done(),
             "the first step of a fresh episode must not be done"
         );
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let mut env =
-            BipedalWalker::with_config(BipedalWalkerConfig::default()).expect("valid config");
-        env.reset().unwrap();
-        for line in env.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }
 

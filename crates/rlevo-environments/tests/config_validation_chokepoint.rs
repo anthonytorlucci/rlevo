@@ -799,7 +799,7 @@ fn test_pixel_grid_with_config_rejects_zero_max_steps() {
         ..PixelGridConfig::default()
     };
     assert_rejected(
-        PixelGridEnv::with_config(cfg, false),
+        PixelGridEnv::with_config(cfg),
         "PixelGridConfig",
         "max_steps",
         &ConstraintKind::Zero,

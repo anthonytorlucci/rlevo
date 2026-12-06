@@ -45,7 +45,10 @@ use rlevo_core::render::Rect;
 
 use crate::fan::{self, FanView};
 use crate::frame::view_ranges;
-use crate::trial::{FrameView, TrialKind, frame_origin, metric_origin};
+use crate::trial::{
+    FNV1A_OFFSET, FrameView, TrialKind, fnv1a_64, frame_origin, metric_label_root, metric_origin,
+    rerun_app_id,
+};
 
 /// The metrics whose views come first in every environment, in order. The
 /// rest follow in the set's order, which keeps `rl/` and `ea/` names
@@ -160,7 +163,7 @@ fn layout(
             drawn.sort_by_key(|view| view.trial_idx);
             let frame_views = drawn.into_iter().map(|view| ViewSpec {
                 title: format!("{env}, trial {}", view.trial_idx),
-                origin: frame_origin(label, env, view.trial_idx),
+                origin: frame_origin(env, label, view.trial_idx),
                 kind: ViewKind::Frames(view.bounds),
             });
             // A fan per family, each trial's in trial order, whatever order
@@ -175,9 +178,9 @@ fn layout(
                         .iter()
                         .map(|&place| {
                             let metric = format!("{}/{}", fan.family, fan::MEMBERS[place]);
-                            metric_origin(label, env, &metric, None).join(&EntityPath::new(vec![
-                                EntityPathPart::new(fan.trial_idx.to_string()),
-                            ]))
+                            metric_label_root(env, label, &metric, None).join(&EntityPath::new(
+                                vec![EntityPathPart::new(fan.trial_idx.to_string())],
+                            ))
                         })
                         .collect(),
                 ),
@@ -185,8 +188,9 @@ fn layout(
             let series = pairs.iter().map(|&(metric, phase)| ViewSpec {
                 title: title(metric, phase),
                 // From the one function the trials' paths come from, so
-                // free text is escaped as it is there.
-                origin: metric_origin(label, env, metric, phase),
+                // free text is escaped as it is there, and omitting `label`
+                // lets routed multi-label runs overlay in the same view.
+                origin: metric_origin(env, metric, phase),
                 kind: ViewKind::Series,
             });
             EnvLayout {
@@ -211,17 +215,9 @@ fn timeline(kind: TrialKind) -> &'static str {
 /// an ID but the store that holds it.
 fn id(parts: &[&str]) -> [u8; 16] {
     // FNV-1a, twice, from two starting values: 128 bits with no dependency.
-    let hash = |mut state: u64| {
-        for part in parts {
-            for byte in part.bytes().chain([0xff]) {
-                state = (state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        state
-    };
     let mut bytes = [0; 16];
-    bytes[..8].copy_from_slice(&hash(0xcbf2_9ce4_8422_2325).to_be_bytes());
-    bytes[8..].copy_from_slice(&hash(0x6c62_272e_07bb_0142).to_be_bytes());
+    bytes[..8].copy_from_slice(&fnv1a_64(FNV1A_OFFSET, parts).to_be_bytes());
+    bytes[8..].copy_from_slice(&fnv1a_64(0x6c62_272e_07bb_0142, parts).to_be_bytes());
     bytes
 }
 
@@ -243,11 +239,11 @@ fn hyphenated(id: [u8; 16]) -> String {
 /// [module docs](self) for why it is written entity by entity.
 fn store(
     kind: TrialKind,
+    application: &str,
     label: &str,
     layout: &[EnvLayout],
 ) -> Result<Vec<LogMsg>, rerun::RecordingStreamError> {
-    let application = kind.application_id();
-    let (blueprint, messages) = RecordingStreamBuilder::new(application)
+    let (blueprint, messages) = RecordingStreamBuilder::new(rerun_app_id(application))
         .recording_id(RecordingId::random())
         .blueprint()
         .memory()?;
@@ -258,23 +254,18 @@ fn store(
     for env in layout {
         let mut views = Vec::new();
         for view in &env.views {
-            let path = format!(
-                "view/{}",
-                // A fan's view has an ID of its own kind: its title,
-                // `<family>, trial <n>`, can equal a frame view's,
-                // `<env>, trial <n>`.
-                hyphenated(id(&[
-                    if matches!(view.kind, ViewKind::Fan(_)) {
-                        "fan-view"
-                    } else {
-                        "view"
-                    },
-                    application,
-                    label,
-                    &env.name,
-                    &view.title,
-                ]))
-            );
+            // Metric views omit `label` so two algorithms on the same task
+            // share view IDs and overlay cleanly; per-trial frame and fan
+            // views keep `label` and their own kind tag so titles never
+            // collide.
+            let view_id = match view.kind {
+                ViewKind::Series => id(&["view", application, &env.name, &view.title]),
+                ViewKind::Frames(_) => {
+                    id(&["frame-view", application, label, &env.name, &view.title])
+                }
+                ViewKind::Fan(_) => id(&["fan-view", application, label, &env.name, &view.title]),
+            };
+            let path = format!("view/{}", hyphenated(view_id));
             let contents: Vec<QueryExpression> = match &view.kind {
                 ViewKind::Fan(entities) => entities
                     .iter()
@@ -315,7 +306,7 @@ fn store(
             }
             views.push(IncludedContent(format!("/{path}").into()));
         }
-        let grid = id(&["grid", application, label, &env.name]);
+        let grid = id(&["grid", application, &env.name]);
         blueprint.log(
             format!("container/{}", hyphenated(grid)),
             &ContainerBlueprint::new(ContainerKind::Grid)
@@ -328,7 +319,7 @@ fn store(
     let root = if let [only] = grids[..] {
         only
     } else {
-        let tabs = id(&["tabs", application, label]);
+        let tabs = id(&["tabs", application]);
         let contents = grids
             .iter()
             .map(|grid| IncludedContent(format!("/container/{}", hyphenated(*grid)).into()));
@@ -353,17 +344,24 @@ fn store(
 /// `env_names`, a view of every metric in `names`. It is sent as the
 /// application's default, not as the active blueprint, so a layout the
 /// viewer has kept for the application stands.
+#[expect(clippy::too_many_arguments, reason = "internal blueprint writer")]
 pub(crate) fn write(
     path: &Path,
     kind: TrialKind,
+    application: &str,
     label: &str,
     env_names: &[String],
     names: &BTreeSet<(String, Option<&'static str>)>,
     frames: &[FrameView],
     fans: &[FanView],
 ) -> Result<(), BlueprintError> {
-    let messages = store(kind, label, &layout(label, env_names, names, frames, fans))
-        .map_err(BlueprintError::Stream)?;
+    let messages = store(
+        kind,
+        application,
+        label,
+        &layout(label, env_names, names, frames, fans),
+    )
+    .map_err(BlueprintError::Stream)?;
     // Before the file is opened: with rerun switched off there is no store,
     // and no file is left behind for it.
     let blueprint_id = messages
@@ -373,7 +371,7 @@ pub(crate) fn write(
             _ => None,
         })
         .ok_or(BlueprintError::Nothing)?;
-    let stream = RecordingStreamBuilder::new(kind.application_id())
+    let stream = RecordingStreamBuilder::new(rerun_app_id(application))
         .blueprint()
         .save(path)
         .map_err(BlueprintError::Stream)?;
@@ -484,7 +482,7 @@ mod tests {
             .into_iter()
             .map(|(title, metric, phase)| ViewSpec {
                 title: title.to_string(),
-                origin: metric_origin("my run", env, metric, phase),
+                origin: metric_origin(env, metric, phase),
                 kind: ViewKind::Series,
             })
             .collect();

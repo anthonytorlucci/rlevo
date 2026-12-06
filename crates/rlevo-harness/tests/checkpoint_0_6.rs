@@ -1,6 +1,6 @@
 //! A checkpoint written by 0.6.1 still loads, and resumes.
 //!
-//! `BenchmarkReport` is also the checkpoint, and `Evaluator::run_trials` loads
+//! `SuiteSummary` is also the checkpoint, and `Evaluator::run_trials` loads
 //! one with `.ok().flatten()`: a checkpoint that no longer parses restarts the
 //! run from nothing, silently. Every field added since 0.6.1 therefore takes
 //! `#[serde(default)]`, and this test holds them to it.
@@ -15,8 +15,8 @@ use std::path::Path;
 
 use rlevo_core::environment::EpisodeStatus;
 use rlevo_harness::checkpoint;
-use rlevo_harness::report::Phase;
 use rlevo_harness::suite::TrialKey;
+use rlevo_harness::summary::Phase;
 
 fn fixture() -> &'static Path {
     Path::new(concat!(

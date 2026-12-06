@@ -1,5 +1,4 @@
-//! Build-time provenance for `report::Provenance` (and the `record`
-//! feature's run manifest).
+//! Build-time provenance for `summary::Provenance`.
 //!
 //! Emits three `cargo:rustc-env` values read with `option_env!`:
 //! `GIT_COMMIT`, `GIT_DIRTY` (`"1"`/`"0"`/`""`) and `RUSTC_VERSION`. The

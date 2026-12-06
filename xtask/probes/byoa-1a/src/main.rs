@@ -18,7 +18,7 @@
 
 // The lower levels compile a prefix of the walk, which leaves the items the
 // later steps use without a caller.
-#![cfg_attr(not(feature = "harness"), allow(dead_code))]
+#![cfg_attr(not(feature = "fingerprint"), allow(dead_code))]
 
 mod q_learner;
 
@@ -31,11 +31,38 @@ mod learn;
 #[cfg(feature = "harness")]
 mod harness;
 
+#[cfg(feature = "rerun")]
+mod rerun;
+
+#[cfg(feature = "fingerprint")]
+mod fingerprint;
+
 fn main() {
+    #[cfg(feature = "fingerprint")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.len() == 4 && args[1] == "--fingerprint-run" {
+            let seed: u64 = args[3].parse().expect("numeric base_seed");
+            if let Err(detail) = fingerprint::run_one(&args[2], seed) {
+                eprintln!("{detail}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+
     #[cfg(feature = "learn")]
     learn::run(report);
     #[cfg(feature = "harness")]
     harness::run(report);
+    #[cfg(feature = "rerun")]
+    if let Err(detail) = rerun::run() {
+        report("stream-rerun", Err(detail));
+    }
+    #[cfg(feature = "fingerprint")]
+    if let Err(detail) = fingerprint::run() {
+        report("same-task-proof", Err(detail));
+    }
 }
 
 fn report(label: &str, outcome: Result<String, String>) {

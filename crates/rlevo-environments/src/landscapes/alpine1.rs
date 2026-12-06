@@ -14,7 +14,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Alpine function No.01 evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Alpine1 {
     /// Number of input dimensions.
     dim: usize,
@@ -45,21 +45,6 @@ impl Alpine1 {
     pub const fn bounds(&self) -> (f64, f64) {
         (-10.0, 10.0)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// Coordinates beyond the first two are held at `0.0` so the rendered slice
-    /// passes through the global optimum at the origin.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        let mut p = vec![0.0_f64; self.dim];
-        if !p.is_empty() {
-            p[0] = x;
-        }
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for Alpine1 {
@@ -72,28 +57,6 @@ impl Landscape for Alpine1 {
         assert_eq!(x.len(), self.dim, "input dimension mismatch");
         // non-differentiable at zero crossings of x*sin(x) + 0.1*x
         x.iter().map(|xi| (xi * xi.sin() + 0.1 * xi).abs()).sum()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Alpine1 {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Alpine1",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Alpine1",
-        )
     }
 }
 
@@ -145,44 +108,5 @@ mod tests {
         let a = Alpine1::new(1).expect("dim >= 1");
         let expected = (PI * PI.sin() + 0.1 * PI).abs();
         assert_relative_eq!(a.evaluate(&[PI]), expected, epsilon = 1e-10);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let a = Alpine1::new(2).expect("dim >= 1");
-        let plain_no_trailing: String = a.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(a.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let a = Alpine1::new(2).expect("dim >= 1");
-        let styled = a.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Alpine1")
-            .expect("Alpine1 label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let a = Alpine1::new(2).expect("dim >= 1");
-        for line in a.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

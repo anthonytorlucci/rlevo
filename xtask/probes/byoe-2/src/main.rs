@@ -18,7 +18,7 @@
 
 // The lower levels compile a prefix of the walk, which leaves the items the
 // later steps use without a caller.
-#![cfg_attr(not(feature = "harness"), allow(dead_code))]
+#![cfg_attr(not(feature = "rerun"), allow(dead_code))]
 
 mod well_siting;
 
@@ -31,6 +31,9 @@ mod strategy;
 #[cfg(feature = "harness")]
 mod harness;
 
+#[cfg(feature = "rerun")]
+mod rerun;
+
 fn main() {
     #[cfg(feature = "engine")]
     report("wrap-landscape", engine::check());
@@ -38,6 +41,10 @@ fn main() {
     report("build-loop", strategy::check());
     #[cfg(feature = "harness")]
     report("run-trials", harness::run());
+    #[cfg(feature = "rerun")]
+    if let Err(detail) = rerun::run() {
+        report("stream-rerun", Err(detail));
+    }
 }
 
 fn report(label: &str, outcome: Result<String, String>) {

@@ -3,9 +3,9 @@
 //! budget on its configuration: no `Trial` is written here, and no loop.
 
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo::harness::report::BenchmarkReport;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
+use rlevo::harness::summary::SuiteSummary;
 
 use crate::frozen_lake::{ENV_ID, lake, learner};
 use crate::q_learner::UPDATES;
@@ -28,9 +28,9 @@ pub fn config() -> EvaluatorConfig {
 }
 
 /// The learner, trained and evaluated on FrozenLake.
-pub fn run_learner() -> BenchmarkReport {
+pub fn run_learner() -> SuiteSummary {
     let suite = Suite::new("byoa-1a").with_env(ENV_ID, lake);
-    Evaluator::new(config()).run_suite(&suite, |_seed| learner(), &mut LoggingReporter::new())
+    Evaluator::new(config()).run_suite(&suite, |_seed| learner(), &mut LoggingSink::new())
 }
 
 /// Run step 4 and report it.
@@ -39,11 +39,11 @@ pub fn run(report: impl Fn(&str, Result<String, String>)) {
 }
 
 /// The learner was shown every training step: one update per transition.
-fn trained(report: &BenchmarkReport) -> Result<String, String> {
-    let [trial] = report.trials.as_slice() else {
+fn trained(summary: &SuiteSummary) -> Result<String, String> {
+    let [trial] = summary.trials.as_slice() else {
         return Err(format!(
-            "expected 1 trial, the report holds {}",
-            report.trials.len()
+            "expected 1 trial, the summary holds {}",
+            summary.trials.len()
         ));
     };
     if trial.errored {

@@ -1,7 +1,7 @@
 //! Trial-boundary checkpointing.
 //!
 //! After each completed trial the evaluator serializes the partial
-//! `BenchmarkReport` to `<checkpoint_dir>/<suite_name>.ckpt.json`. On resume
+//! `SuiteSummary` to `<checkpoint_dir>/<suite_name>.ckpt.json`. On resume
 //! the evaluator loads the checkpoint and skips any `TrialKey` already
 //! present.
 //!
@@ -12,8 +12,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::report::BenchmarkReport;
 use crate::suite::TrialKey;
+use crate::summary::SuiteSummary;
 
 /// Returns the canonical checkpoint file path for a suite.
 ///
@@ -28,8 +28,8 @@ pub fn checkpoint_path(dir: &Path, suite_name: &str) -> PathBuf {
 /// Used by the evaluator at startup to skip already-finished trials when
 /// resuming from a checkpoint.
 #[must_use]
-pub fn completed_keys(report: &BenchmarkReport) -> HashSet<TrialKey> {
-    report
+pub fn completed_keys(summary: &SuiteSummary) -> HashSet<TrialKey> {
+    summary
         .trials
         .iter()
         .filter(|t| !t.errored)
@@ -37,23 +37,23 @@ pub fn completed_keys(report: &BenchmarkReport) -> HashSet<TrialKey> {
         .collect()
 }
 
-/// Loads a [`BenchmarkReport`] from `path`, or returns `None` if the file does not exist.
+/// Loads a [`SuiteSummary`] from `path`, or returns `None` if the file does not exist.
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or if deserialization fails.
 #[cfg(feature = "json")]
-pub fn load(path: &Path) -> std::io::Result<Option<BenchmarkReport>> {
+pub fn load(path: &Path) -> std::io::Result<Option<SuiteSummary>> {
     if !path.exists() {
         return Ok(None);
     }
     let bytes = std::fs::read(path)?;
-    let report: BenchmarkReport = serde_json::from_slice(&bytes)
+    let summary: SuiteSummary = serde_json::from_slice(&bytes)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(Some(report))
+    Ok(Some(summary))
 }
 
-/// Atomically writes `report` to `path` via a tmp-then-rename strategy.
+/// Atomically writes `summary` to `path` via a tmp-then-rename strategy.
 ///
 /// The parent directory is created if it does not already exist. The write
 /// is staged to a `.ckpt.json.tmp` sibling file and renamed into place so
@@ -64,7 +64,7 @@ pub fn load(path: &Path) -> std::io::Result<Option<BenchmarkReport>> {
 /// Returns an error if the parent directory cannot be created, the temporary
 /// file cannot be written, serialization fails, or the rename fails.
 #[cfg(feature = "json")]
-pub fn save(path: &Path, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn save(path: &Path, summary: &SuiteSummary) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -74,7 +74,7 @@ pub fn save(path: &Path, report: &BenchmarkReport) -> std::io::Result<()> {
     let tmp = path.with_extension("ckpt.json.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
-        let bytes = serde_json::to_vec(report).map_err(std::io::Error::other)?;
+        let bytes = serde_json::to_vec(summary).map_err(std::io::Error::other)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
@@ -82,7 +82,7 @@ pub fn save(path: &Path, report: &BenchmarkReport) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Loads a [`BenchmarkReport`] from `path`, or returns `None` if the file does not exist.
+/// Loads a [`SuiteSummary`] from `path`, or returns `None` if the file does not exist.
 ///
 /// This is the no-op stub compiled when the `json` feature is disabled.
 /// It always returns `Ok(None)`; enable the `json` feature for real
@@ -92,11 +92,11 @@ pub fn save(path: &Path, report: &BenchmarkReport) -> std::io::Result<()> {
 ///
 /// This stub never returns an error.
 #[cfg(not(feature = "json"))]
-pub fn load(_path: &Path) -> std::io::Result<Option<BenchmarkReport>> {
+pub fn load(_path: &Path) -> std::io::Result<Option<SuiteSummary>> {
     Ok(None)
 }
 
-/// Atomically writes `report` to `path` via a tmp-then-rename strategy.
+/// Atomically writes `summary` to `path` via a tmp-then-rename strategy.
 ///
 /// This is the no-op stub compiled when the `json` feature is disabled.
 /// It always returns `Ok(())`; enable the `json` feature for real
@@ -106,6 +106,6 @@ pub fn load(_path: &Path) -> std::io::Result<Option<BenchmarkReport>> {
 ///
 /// This stub never returns an error.
 #[cfg(not(feature = "json"))]
-pub fn save(_path: &Path, _report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn save(_path: &Path, _summary: &SuiteSummary) -> std::io::Result<()> {
     Ok(())
 }

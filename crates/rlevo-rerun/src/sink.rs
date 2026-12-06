@@ -6,16 +6,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, TrialReport};
-use rlevo_harness::reporter::{Boundary, Frame, Reporter};
+use rlevo_harness::sink::{Boundary, Frame, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, SuiteSummary, TrialSummary};
 
 use crate::band::{self, BandFile, EnvSeries};
 use crate::blueprint;
 use crate::fan::{self, FanView};
 use crate::registry::{self, RunState};
 use crate::trial::{
-    FrameView, TrialIdentity, TrialKind, TrialStream, env_name, file_safe, sequence,
+    FrameView, TrialIdentity, TrialKind, TrialStream, application_id, env_name, env_names,
+    file_safe, sequence,
 };
 
 /// Where a [`RerunSink`] writes and what it calls the run.
@@ -27,7 +28,7 @@ use crate::trial::{
 pub struct RerunConfig {
     /// The directory recordings are written under, created if absent. Each
     /// run gets a directory of its own inside it, named for the run's ID
-    /// ([`BenchmarkReport::run_id`]), so one sink may record run after run,
+    /// ([`SuiteSummary::run_id`]), so one sink may record run after run,
     /// and a run resumed from a checkpoint finds the files it began.
     pub output_dir: PathBuf,
     /// A short name for what is being run, usually the algorithm (`"ppo"`).
@@ -136,17 +137,17 @@ struct Ended {
     facts: Vec<(&'static str, String)>,
 }
 
-/// A [`Reporter`] that records a run as rerun `.rrd` files, one per trial.
+/// A [`RunSink`] that records a run as rerun `.rrd` files, one per trial.
 ///
 /// See the [crate docs](crate) for what a run writes. Build one, hand it to
 /// `Evaluator::run_suite` or `run_trials` (alone, or in a
-/// [`MultiReporter`](rlevo_harness::reporter::MultiReporter) beside a
-/// `JsonReporter`), and read [`viewer_instructions`](Self::viewer_instructions)
+/// [`MultiSink`](rlevo_harness::sink::MultiSink) beside a
+/// `JsonSink`), and read [`viewer_instructions`](Self::viewer_instructions)
 /// afterwards.
 ///
 /// A run's files are in `<output_dir>/<run ID>/`, and the run ID is in the
-/// harness's report ([`BenchmarkReport::run_id`]): that is what joins a
-/// report's JSON to its recordings. At the suite's end the sink writes the
+/// harness's summary ([`SuiteSummary::run_id`]): that is what joins a
+/// summary's JSON to its recordings. At the suite's end the sink writes the
 /// run's blueprint beside them, `<run label>.rbl`, the layout the viewer
 /// opens the run's metrics in, when there is something to lay out. One sink
 /// may record run after run. A run is no longer being recorded when the next
@@ -249,26 +250,31 @@ impl RerunSink {
     /// the run's directory, which for a resumed run holds the files of the
     /// earlier run too. `None` before any trial has ended.
     ///
-    /// When this run's blueprint was written, the open command sends the
-    /// trial files and the blueprint to the viewer on its standard input:
+    /// When this run's blueprint was written, the open command routes the
+    /// trial files and the blueprint through `rerun rrd route` into the viewer
+    /// on standard input:
     ///
     /// ```text
-    /// cat <run directory>/*.rrd <run directory>/<run label>.rbl | rerun --bind 127.0.0.1 -
+    /// rerun rrd route <run directory>/*.rrd <run directory>/<run label>.rbl | rerun --bind 127.0.0.1 -
     /// ```
     ///
     /// The pipe is what makes the layout apply. Given the same files as
     /// arguments, the viewer loads each through its local catalog, and the
     /// blueprint takes effect only if the catalog has registered it before
     /// the first recording starts to stream, which is a matter of timing.
-    /// One stream on standard input has no such order to lose.
+    /// One stream on standard input has no such order to lose. Without
+    /// `--recording-id`, `rerun rrd route` forwards every message without
+    /// decoding payloads and preserves the blueprint's default-not-active
+    /// activation command.
     ///
     /// When no blueprint was written (see the [crate docs](crate) for
     /// when), the command names the trial files as arguments and the viewer
     /// lays the run out itself. The blueprint is written at the suite's
     /// end, so instructions read before then do not name it. Each path is
     /// quoted for a POSIX shell when it needs to be; the `*.rrd` stays
-    /// outside the quotes, so the shell still expands it. The piped command
-    /// needs such a shell, for `cat` and the pipe.
+    /// outside the quotes, so the shell still expands it. On Windows
+    /// PowerShell, replace `<dir>/*.rrd` with `(Get-Item <dir>\*.rrd)` or
+    /// explicit file paths.
     ///
     /// A viewer is only sure to open recordings of versions next to its own,
     /// so the install commands name the version exactly. The viewer is told
@@ -282,11 +288,13 @@ impl RerunSink {
         let dir = self.run.as_ref()?.dir.display().to_string();
         let files = format!("{}/*.rrd", shell_quoted(&dir));
         let open = match &self.blueprint {
-            // One stream on standard input: as arguments, the viewer's
-            // catalog may register the blueprint after the first recording
-            // has started to stream, and then it applies no layout.
+            // One stream on standard input via `rerun rrd route`: as arguments,
+            // the viewer's catalog may register the blueprint after the first
+            // recording has started to stream, and then it applies no layout.
+            // Without `--recording-id`, `route` preserves the blueprint's
+            // `make_default: true, make_active: false` activation command.
             Some(blueprint) => format!(
-                "cat {files} {} | rerun --bind 127.0.0.1 -",
+                "rerun rrd route {files} {} | rerun --bind 127.0.0.1 -",
                 shell_quoted(&blueprint.display().to_string())
             ),
             None => format!("rerun --bind 127.0.0.1 {files}"),
@@ -369,12 +377,13 @@ impl RerunSink {
     /// Only environments this process ran a trial of are here, so a band
     /// file of one from an earlier process averaged trials that have since
     /// changed: it is replaced, or removed when no band is written.
-    fn write_bands(&mut self, report: &BenchmarkReport) {
+    fn write_bands(&mut self, report: &SuiteSummary) {
         let series = std::mem::take(&mut self.series);
         let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
             return;
         };
         let label = &self.config.run_label;
+        let app_id = application_id(kind, &env_names(&self.env_ids));
         for (env_idx, env) in &series {
             let env_name = env_name(&self.env_ids, *env_idx).unwrap_or_else(|| {
                 report
@@ -428,6 +437,7 @@ impl RerunSink {
             }
             let file = BandFile {
                 kind,
+                app_id: &app_id,
                 run_id: &run.id,
                 label,
                 env_name: &env_name,
@@ -463,7 +473,7 @@ impl RerunSink {
     /// fans would be in no view. Such a trial is given the families, and the
     /// members, this process's trials of its environment logged, or of any
     /// environment when none of its trials ran here.
-    fn with_earlier_fans(&self, report: &BenchmarkReport) -> Vec<FanView> {
+    fn with_earlier_fans(&self, report: &SuiteSummary) -> Vec<FanView> {
         let mut fans = self.fan_views.clone();
         for trial in &report.trials {
             let key = (trial.key.env_idx, trial.key.trial_idx);
@@ -508,16 +518,15 @@ impl RerunSink {
     /// that names no environment, or trials that logged no metric. A
     /// blueprint of empty grids would stand in for the viewer's own layout
     /// and show less than it.
-    fn write_blueprint(&mut self, report: &BenchmarkReport) {
+    fn write_blueprint(&mut self, report: &SuiteSummary) {
         let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
             return;
         };
         if self.written.is_empty() || self.env_ids.is_empty() || self.metric_names.is_empty() {
             return;
         }
-        let env_names: Vec<String> = (0..self.env_ids.len())
-            .filter_map(|index| env_name(&self.env_ids, index))
-            .collect();
+        let env_names = env_names(&self.env_ids);
+        let app_id = application_id(kind, &env_names);
         let label = &self.config.run_label;
         let path = run.dir.join(format!("{}.rbl", file_safe(label)));
         let fans = self.with_earlier_fans(report);
@@ -536,6 +545,7 @@ impl RerunSink {
         match blueprint::write(
             &path,
             kind,
+            &app_id,
             label,
             &env_names,
             &self.metric_names,
@@ -553,7 +563,7 @@ impl RerunSink {
     }
 }
 
-impl Reporter for RerunSink {
+impl RunSink for RerunSink {
     fn on_suite_start(&mut self, suite: &SuiteInfo) {
         self.suite.clone_from(&suite.name);
         // A sink may be handed to one run after another; what it knows of a
@@ -600,6 +610,7 @@ impl Reporter for RerunSink {
         let Some(run) = &self.run else {
             return;
         };
+        let suite_envs = env_names(&self.env_ids);
         let identity = TrialIdentity {
             run_id: run.id.clone(),
             suite: self.suite.clone(),
@@ -608,6 +619,7 @@ impl Reporter for RerunSink {
             // environment there: the trial's own ID stands, unchanged.
             env_name: env_name(&self.env_ids, trial.key.env_idx)
                 .unwrap_or_else(|| trial.env_id.clone()),
+            suite_envs,
             env_id: trial.env_id.clone(),
             env_idx: trial.key.env_idx,
             trial_idx: trial.key.trial_idx,
@@ -697,7 +709,7 @@ impl Reporter for RerunSink {
         }
     }
 
-    /// Logs the frame below the trial's frame root, `/env/<label>/<env>/<trial
+    /// Logs the frame below the trial's frame root, `/env/<env>/<label>/<trial
     /// index>`, and its reward, reward components and scalar parts as series
     /// under `/metrics/env/`. Frames come only from episodic trials.
     fn on_frame(&mut self, trial: &TrialInfo, frame: &Frame<'_>) {
@@ -716,7 +728,7 @@ impl Reporter for RerunSink {
         self.run.is_some()
     }
 
-    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialReport) {
+    fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialSummary) {
         let Some(run) = &self.run else {
             return;
         };
@@ -727,11 +739,16 @@ impl Reporter for RerunSink {
             let message = report.error_message.as_deref().unwrap_or("unknown error");
             format!("errored: {message}")
         });
+        let eval_episodes = report
+            .episodes
+            .iter()
+            .filter(|ep| ep.phase == rlevo_harness::summary::Phase::Evaluation)
+            .count();
         let mut facts = vec![
             ("errored", report.errored.to_string()),
             // The report keeps evaluation episodes; training ones reach sinks
             // through `on_episode` alone.
-            ("eval_episodes", report.episodes.len().to_string()),
+            ("eval_episodes", eval_episodes.to_string()),
         ];
         if let Some(hash) = &report.task_hash {
             facts.push(("task_hash", hash.clone()));
@@ -770,7 +787,7 @@ impl Reporter for RerunSink {
         }
     }
 
-    fn on_suite_end(&mut self, report: &BenchmarkReport) {
+    fn on_suite_end(&mut self, report: &SuiteSummary) {
         // Every trial of a run is of one kind. If none reached an episode or
         // a generation, the run says nothing either, and its files are filed
         // as episodic: arbitrary, but together.

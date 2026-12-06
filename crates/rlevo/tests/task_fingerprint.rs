@@ -19,9 +19,9 @@ use rlevo_environments::toy_text::frozen_lake::{
     FrozenPreset, RewardSchedule,
 };
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo_harness::report::BenchmarkReport;
-use rlevo_harness::reporter::logging::LoggingReporter;
+use rlevo_harness::sink::logging::LoggingSink;
 use rlevo_harness::suite::Suite;
+use rlevo_harness::summary::SuiteSummary;
 use rlevo_harness::task::{TaskFingerprint, task_fingerprint};
 
 const ENV_ID: &str = "frozen-lake";
@@ -43,11 +43,11 @@ fn config() -> FrozenLakeConfig {
     }
 }
 
-fn run(config: FrozenLakeConfig, base_seed: u64) -> BenchmarkReport {
+fn run(config: FrozenLakeConfig, base_seed: u64) -> SuiteSummary {
     run_as(ENV_ID, config, base_seed)
 }
 
-fn run_as(id: &str, config: FrozenLakeConfig, base_seed: u64) -> BenchmarkReport {
+fn run_as(id: &str, config: FrozenLakeConfig, base_seed: u64) -> SuiteSummary {
     let suite = Suite::new("fingerprint")
         .with_task(id, config, |c: &FrozenLakeConfig, seed| {
             FrozenLake::with_config(FrozenLakeConfig { seed, ..c.clone() })
@@ -62,13 +62,13 @@ fn run_as(id: &str, config: FrozenLakeConfig, base_seed: u64) -> BenchmarkReport
         num_threads: Some(1),
         ..EvaluatorConfig::default()
     };
-    Evaluator::new(cfg).run_suite(&suite, |_| Right, &mut LoggingReporter::new())
+    Evaluator::new(cfg).run_suite(&suite, |_| Right, &mut LoggingSink::new())
 }
 
-/// The report's one fingerprint; asserts every trial carries its hash.
-fn fingerprint(report: &BenchmarkReport) -> TaskFingerprint {
-    let task = report.tasks[0].clone().expect("the unit has a task");
-    for t in &report.trials {
+/// The summary's one fingerprint; asserts every trial carries its hash.
+fn fingerprint(summary: &SuiteSummary) -> TaskFingerprint {
+    let task = summary.tasks[0].clone().expect("the unit has a task");
+    for t in &summary.trials {
         assert_eq!(t.task_hash.as_deref(), Some(task.hash.as_str()), "{t:?}");
     }
     task

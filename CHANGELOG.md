@@ -56,7 +56,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   clock.
 - **`rlevo-rerun`, a recording sink for the evaluation harness.** A new
   crate, added to a manifest beside `rlevo` (`cargo add rlevo-rerun`).
-  `RerunSink` is a harness `Reporter`: hand it to `Evaluator::run_suite` or
+  `RerunSink` is a harness `RunSink`: hand it to `Evaluator::run_suite` or
   `run_trials` and the run is written as [rerun](https://rerun.io) `.rrd`
   files, one per trial, all under the run's ID so the viewer shows them as
   one recording and a resumed run adds to it. A file holds its trial's
@@ -64,14 +64,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the agent or generation loop reported at each point the harness read it,
   the trial's identity, task and build as properties, and a status entry when
   the trial errored. Values sit at
-  `/metrics/<metric>/<run label>/<environment>/<trial>`, each on its episode
+  `/metrics/<metric>/<environment>/<run label>/<trial>`, each on its episode
   or generation timeline and, for an episodic trial, on `step`; episode
   return and length have their phase (`train` or `eval`) after the metric.
   An environment ID a suite has more than once is `<environment index>-<ID>`
   there, so the two do not share a path.
   - **Where the files are.** `<output dir>/<run ID>/`, one directory per run,
     so one sink records run after run. The run ID is
-    `BenchmarkReport::run_id`, which is what joins a report's JSON to its
+    `SuiteSummary::run_id`, which is what joins a summary's JSON to its
     recordings.
   - **Per-update statistics.** `UpdateLayer` is a `tracing` layer for the
     process's global subscriber, installed once, whatever number of sinks
@@ -95,16 +95,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     is sent as the application's default layout, not
     made active, so a layout the researcher has changed in the viewer
     stands and the viewer's reset to default brings this one back. The
-    open command the sink prints pipes the trial files and the blueprint
-    to the viewer's standard input (`cat … | rerun --bind 127.0.0.1 -`):
+    open command the sink prints routes the trial files and the blueprint
+    to the viewer's standard input
+    (`rerun rrd route … | rerun --bind 127.0.0.1 -`):
     named as arguments they load through the viewer's catalog, where
     whether the layout applies is a matter of timing. No
     blueprint is written for a run in which no trial reached an episode or
     a generation, in which this process wrote no trial (a resumed run with
     nothing left to do keeps the earlier one), or whose trials logged no
-    metric. The viewer keeps one default per application ID, not per
-    recording, so of two labels on one run, or two runs opened together,
-    the blueprint loaded last is the one in effect.
+    metric. The viewer keeps one default per application ID, and the ID is
+    the trial kind and the suite's environments, sorted
+    (`rlevo-episodic:cartpole`): two runs over the same environments share
+    a layout whatever their labels and whatever order each suite lists
+    them in, and runs over different environments do not.
   - **Opening a run.** `RerunSink::viewer_instructions` names the viewer
     version that wrote the files and the command that opens them, with the
     run's blueprint when one was written. rerun promises that a recording
@@ -167,6 +170,58 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   generation's five.
 
 ### Breaking changes
+
+- **`rlevo-metrics-registry` is removed from the workspace, and
+  `rlevo_harness::metrics_registry` is deleted, with no successor.**
+  `rlevo-metrics-registry` stays published at `0.6.1` on crates.io, unyanked,
+  with no further releases. Metric names are declared beside the code that
+  emits them (`rlevo_core::fitness::UPDATE_TARGET`, `StrategyMetrics`,
+  `CoEAMetrics`), and `rlevo-rerun`'s `UpdateLayer` records every numeric
+  field of an update event without a central name table.
+- **Harness results are renamed to `*Summary` and event consumers to `*Sink`
+  (ADR 0104).** With no deprecation aliases:
+  - `rlevo_harness::report` → `rlevo_harness::summary` (`BenchmarkReport` →
+    `SuiteSummary`, `TrialReport` → `TrialSummary`; `EpisodeSummary`, `Phase`,
+    and `Provenance` keep their names under `summary`).
+  - `rlevo_harness::reporter` → `rlevo_harness::sink` (`Reporter` → `RunSink`,
+    `LoggingReporter` → `LoggingSink`, `JsonReporter` → `JsonSink` with
+    `JsonSink::summary(&self)` replacing `report(&self)`, `MultiReporter` →
+    `MultiSink`; `Boundary` and `Frame` keep their names under `sink`).
+  - Serialized JSON field names are unchanged, so 0.6.x checkpoints and JSON
+    documents remain readable.
+- **The legacy recording layer, static-HTML report stack, WASM report client,
+  payload traits, `AsciiRenderable`, and `PopulationObserver` are deleted,
+  with no aliases (ADR 0103).** Replace with `rlevo_core::render::{Scene,
+  SceneSource}` and the separate `rlevo-rerun` sink crate:
+  - **Features removed:** `rlevo/viz-report`, `rlevo-harness/report`,
+    `rlevo-harness/record`, and `rlevo-environments/record`.
+  - **Report stack & client removed:** `rlevo-benchmarks-report-client`, the
+    `export-report` binary, and `rlevo_harness::report::{html, replay}`
+    (`ClientAssets`, `EmitConfig`, `EmitError`, `EmitOutcome`,
+    `emit_static_html`, `EpisodeIndex`, `OpenError`, `OpenWarning`,
+    `RecordedRun`). The six `report_*_with_client` examples in
+    `rlevo-examples` are ported to `rerun_*` behind `--features rerun`.
+  - **On-disk `.rec` recording removed:** `rlevo_harness::record`
+    (`RecordingTap`, `RecordingReporter`, `PopulationReporter`,
+    `RecordingLayer`, `RecordSink`, `RecordWriter`, `EpisodeRecord`,
+    `FamilyPayload`, `RunManifest`, `RunId::new_now`, `CheckpointRef`,
+    `read_episode_record`) and `rlevo_environments::bench`
+    (`RecordedEnvFamily` and its 35 implementations). Existing `.rec`
+    (format 7) and `run.toml` files are no longer readable; there is no
+    `.rec`-to-`.rrd` converter.
+  - **Legacy render surface removed:** the five `*PayloadSource` traits and
+    their snapshot types (`Classic2D`, `Grid`, `Tabular`, `Box2d`,
+    `Locomotion2D`), `rlevo_core::render::{styled, palette, ascii}`,
+    `render_styled`, `AsciiRenderable`, and the `rlevo_environments::render`
+    re-export shim. `Point2` stays in `rlevo_core::render::scene`.
+  - **Evolution observer removed:** `rlevo_evolution::observer`
+    (`PopulationObserver`, `PopulationSnapshot`, `SharedPopulationObserver`)
+    and `EvolutionaryLoop::with_observer` (population spread reaches sinks via
+    `StrategyMetrics` and `GenerationProbe::emit_metrics`).
+  - **`PixelGridEnv::with_config` takes the configuration alone.** Its
+    second argument, `render: bool`, only ever built the ASCII frame and
+    dropped it; with `PixelGridState::render_ascii` gone it is removed too.
+    Delete the argument at each call.
 
 - **`EpisodicTrial` is `#[non_exhaustive]`.** Build one with
   `EpisodicTrial::new(env, agent, agent_seed)`, and give it a scene with

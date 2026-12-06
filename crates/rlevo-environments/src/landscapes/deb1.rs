@@ -16,7 +16,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Deb's function No.01 evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Deb1 {
     /// Number of input dimensions.
     dim: usize,
@@ -47,21 +47,6 @@ impl Deb1 {
     pub const fn bounds(&self) -> (f64, f64) {
         (-1.0, 1.0)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// Coordinates beyond the first two are fixed at `0.1`, one of the
-    /// per-dimension optima, so the rendered slice passes through a global minimum.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        let mut p = vec![0.1_f64; self.dim];
-        if !p.is_empty() {
-            p[0] = x;
-        }
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for Deb1 {
@@ -74,20 +59,6 @@ impl Landscape for Deb1 {
         assert_eq!(x.len(), self.dim, "input dimension mismatch");
         let sum: f64 = x.iter().map(|xi| (5.0 * PI * xi).sin().powi(6)).sum();
         -sum / self.dim as f64
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Deb1 {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(|x, y| self.evaluate_2d(x, y), self.bounds(), "Deb1")
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(|x, y| self.evaluate_2d(x, y), self.bounds(), "Deb1")
     }
 }
 
@@ -134,44 +105,5 @@ mod tests {
     fn local_minimum_shallower() {
         let d = Deb1::new(1).expect("dim >= 1");
         assert!(d.evaluate(&[0.15]) > -1.0);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let d = Deb1::new(2).expect("dim >= 1");
-        let plain_no_trailing: String = d.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(d.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let d = Deb1::new(2).expect("dim >= 1");
-        let styled = d.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Deb1")
-            .expect("Deb1 label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let d = Deb1::new(2).expect("dim >= 1");
-        for line in d.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

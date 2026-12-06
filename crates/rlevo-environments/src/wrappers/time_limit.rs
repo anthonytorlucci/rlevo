@@ -1,7 +1,4 @@
-use rlevo_core::{
-    environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot},
-    render::{AsciiRenderable, StyledFrame},
-};
+use rlevo_core::environment::{Environment, EnvironmentError, EpisodeStatus, Snapshot};
 
 use rlevo_core::episode::EpisodeGuard;
 
@@ -19,9 +16,9 @@ use rlevo_core::episode::EpisodeGuard;
 /// zero on every `reset` call.
 ///
 /// `TimeLimit` implements [`Environment`] for any inner env, since every
-/// environment returns a [`Snapshot`]; [`AsciiRenderable`] by forwarding to
-/// the wrapped env; and `Classic2DPayloadSource` for structured post-run
-/// playback.
+/// environment returns a [`Snapshot`], and
+/// [`SceneSource`](rlevo_core::render::SceneSource) by forwarding to the
+/// wrapped env.
 ///
 /// # Post-terminal steps
 ///
@@ -128,34 +125,6 @@ where
         // covers both an inner-env `Terminated` and a self-imposed `Truncated`.
         self.guard.record(snap.status);
         Ok(snap)
-    }
-}
-
-/// Forward [`AsciiRenderable`] through to the wrapped env so wrappers that
-/// require it (e.g. `rlevo_harness::record::RecordingTap`) can compose
-/// with `TimeLimit<E>` whenever `E` is itself renderable.
-impl<E> AsciiRenderable for TimeLimit<E>
-where
-    E: AsciiRenderable,
-{
-    fn render_ascii(&self) -> String {
-        self.inner.render_ascii()
-    }
-
-    fn render_styled(&self) -> StyledFrame {
-        self.inner.render_styled()
-    }
-}
-
-/// Forward the optional `Classic2DPayloadSource` through to the wrapped env,
-/// so a `TimeLimit` over a classic-control env stays structurally renderable
-/// (ADR-0013) — e.g. when a `RecordingTap` records a `TimeLimit`-wrapped env.
-impl<E> rlevo_core::render::payload::Classic2DPayloadSource for TimeLimit<E>
-where
-    E: rlevo_core::render::payload::Classic2DPayloadSource,
-{
-    fn classic2d_snapshot(&self) -> rlevo_core::render::payload::Classic2DSnapshot {
-        self.inner.classic2d_snapshot()
     }
 }
 

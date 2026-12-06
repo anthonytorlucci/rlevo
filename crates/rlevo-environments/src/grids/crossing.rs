@@ -697,16 +697,6 @@ impl CrossingEnv {
     }
 }
 
-impl crate::render::AsciiRenderable for CrossingEnv {
-    fn render_ascii(&self) -> String {
-        render_ascii(&self.state.grid, &self.state.agent)
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::core::render::render_styled(&self.state.grid, &self.state.agent)
-    }
-}
-
 impl Display for CrossingEnv {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -788,12 +778,6 @@ impl Environment for CrossingEnv {
         let snapshot = self.emit(observation, reward, status);
         self.guard.record(snapshot.status);
         Ok(snapshot)
-    }
-}
-
-impl rlevo_core::render::payload::GridPayloadSource for CrossingEnv {
-    fn grid_snapshot(&self) -> rlevo_core::render::payload::GridSnapshot {
-        crate::grids::core::render::grid_snapshot(&self.state.grid, &self.state.agent)
     }
 }
 

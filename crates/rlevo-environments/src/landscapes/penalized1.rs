@@ -39,7 +39,7 @@ fn penalty(x: f64) -> f64 {
 }
 
 /// Generalized Penalized Function No.01 evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Penalized1 {
     /// Number of input dimensions.
     dim: usize,
@@ -75,20 +75,6 @@ impl Penalized1 {
     pub const fn bounds(&self) -> (f64, f64) {
         (-50.0, 50.0)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// Coordinates beyond the first two are fixed at `$-1.0$` (the per-dimension optimum) so the
-    /// rendered slice passes through the global minimum.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        // `new` guarantees `dim >= 1`, so index 0 always exists.
-        let mut p = vec![-1.0_f64; self.dim];
-        p[0] = x;
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for Penalized1 {
@@ -109,28 +95,6 @@ impl Landscape for Penalized1 {
 
         let penalty_sum: f64 = x.iter().map(|&xi| penalty(xi)).sum();
         (PI / self.dim as f64) * body + penalty_sum
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Penalized1 {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Penalized1",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Penalized1",
-        )
     }
 }
 
@@ -220,44 +184,5 @@ mod tests {
         assert_relative_eq!(penalty(-5.0), 0.0, epsilon = 1e-12);
         // `$u(11.0) = 100 \cdot (1)^4 = 100$`.
         assert_relative_eq!(penalty(11.0), 100.0, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let p = Penalized1::new(2).expect("dim >= 1");
-        let plain_no_trailing: String = p.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(p.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let p = Penalized1::new(2).expect("dim >= 1");
-        let styled = p.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Penalized1")
-            .expect("Penalized1 label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let p = Penalized1::new(2).expect("dim >= 1");
-        for line in p.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

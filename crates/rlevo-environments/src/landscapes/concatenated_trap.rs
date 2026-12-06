@@ -68,7 +68,7 @@ use rlevo_core::fitness::Landscape;
 /// configurations (see its `# Errors` section); the fields are private so a
 /// constructed value always has a well-defined, non-zero
 /// [`dim`](Self::dim).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct ConcatenatedTrap {
     /// Number of contiguous, non-overlapping trap blocks. Always non-zero.
     num_blocks: usize,
@@ -130,42 +130,6 @@ impl ConcatenatedTrap {
     const fn block_cost(block_size: usize, u: usize) -> usize {
         if u == block_size { 0 } else { u + 1 }
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// `x` and `y` drive the fill fractions of the first two blocks; every
-    /// remaining block is held at all-ones (zero cost), so the rendered slice
-    /// passes through the global optimum at the `(1, 1)` corner. Each driven
-    /// block uses a continuous relaxation of the trap cost:
-    ///
-    /// ```math
-    /// \text{cost}(p) =
-    /// \begin{cases}
-    ///   1 + (k - 1) p & \text{for } p < 1 \text{ (deceptive ramp away from 1)} \\
-    ///   0             & \text{for } p \geq 1 \text{ (the rewarding all-ones state)}
-    /// \end{cases}
-    /// ```
-    ///
-    /// `x`/`y` are clamped to `[0, 1]`. When `num_blocks == 1` only `x` drives
-    /// the surface; `y` is ignored.
-    fn evaluate_2d(&self, x: f64, y: f64) -> f64 {
-        let k = self.block_size;
-        // Continuous relaxation of the per-block trap cost over a fill fraction.
-        #[allow(clippy::cast_precision_loss)]
-        let relaxed = |p: f64| -> f64 {
-            let p = p.clamp(0.0, 1.0);
-            if p >= 1.0 {
-                0.0
-            } else {
-                1.0 + (k.saturating_sub(1)) as f64 * p
-            }
-        };
-        let mut cost = relaxed(x);
-        if self.num_blocks >= 2 {
-            cost += relaxed(y);
-        }
-        cost
-    }
 }
 
 impl Landscape for ConcatenatedTrap {
@@ -193,28 +157,6 @@ impl Landscape for ConcatenatedTrap {
         #[allow(clippy::cast_precision_loss)]
         let cost = total as f64;
         cost
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for ConcatenatedTrap {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "ConcatenatedTrap",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "ConcatenatedTrap",
-        )
     }
 }
 
@@ -346,55 +288,5 @@ mod tests {
     fn evaluate_panics_on_dimension_mismatch() {
         let t = trap_5x4();
         let _ = t.evaluate(&[0.0; 19]);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let t = trap_5x4();
-        let plain_no_trailing: String = t.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(
-            t.render_styled().plain_text(),
-            plain_no_trailing,
-            "styled glyphs must match the plain ASCII render",
-        );
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let t = trap_5x4();
-        let styled = t.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "ConcatenatedTrap")
-            .expect("ConcatenatedTrap label span present");
-        assert_eq!(
-            label.style.fg,
-            Some(BEST_FG),
-            "label must carry the best-marker foreground colour",
-        );
-        assert!(
-            label.style.modifier.contains(BEST_MODIFIER),
-            "label must carry the best-marker modifier",
-        );
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let t = trap_5x4();
-        for line in t.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

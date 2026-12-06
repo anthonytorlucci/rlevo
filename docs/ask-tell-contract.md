@@ -355,9 +355,8 @@ while !evo_loop.is_done() {
   error for an invalid one, before any tensor is built.
 - **Replay** — `reset()` re-seeds from the loop's seed, so two runs of one loop
   are identical.
-- **Metrics and observers** — `latest_metrics()` after every step, a `tracing`
-  event per generation, and an optional `PopulationObserver` for per-individual
-  fitness.
+- **Metrics** — `latest_metrics()` after every step (including the population
+  fitness spread quartiles and whiskers) and a `tracing` event per generation.
 
 `EvolutionaryLoop` calls your `BatchFitnessFn` once per generation; it does not
 parallelize the population evaluation itself (the shipped `FromLandscape`
@@ -368,7 +367,7 @@ inside your `BatchFitnessFn`.
 
 ### Many runs: give the evaluation harness a loop per trial
 
-One run is `reset`, `step`, `is_done`. For many seeded runs with a report at
+One run is `reset`, `step`, `is_done`. For many seeded runs with a summary at
 the end, do not write that loop at all. The evaluation harness, `rlevo::harness`,
 runs the trials for you. You give it a closure that builds one loop from the
 seed it is handed; the harness calls the closure once per trial and drives each
@@ -382,7 +381,7 @@ use rlevo::evo::fitness::FromLandscape;
 use rlevo::evo::strategy::{EvolutionaryLoop, StrategyMetrics};
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo::harness::metrics;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 
 const GENERATIONS: usize = 300;
 
@@ -392,8 +391,8 @@ let config = EvaluatorConfig {
     max_generations: GENERATIONS, // at least the loop's budget; see below
     ..EvaluatorConfig::default()
 };
-let mut reporter = LoggingReporter::new();
-let report = Evaluator::new(config).run_trials(
+let mut sink = LoggingSink::new();
+let summary = Evaluator::new(config).run_trials(
     "sphere-ga",
     &["sphere-d8".into()],
     // Called once per trial with the seeds the harness derived for that trial.
@@ -409,10 +408,10 @@ let report = Evaluator::new(config).run_trials(
         )
         .expect("valid config"),
     },
-    &mut reporter,
+    &mut sink,
 );
 
-for trial in &report.trials {
+for trial in &summary.trials {
     // The last generation's metrics, in the objective's own direction.
     println!(
         "trial {:>2}: best cost {:.3e} after {} generations",
@@ -439,8 +438,8 @@ Three things decide whether such a run is the one you meant:
   as large as the loop's budget. `EvaluatorConfig::max_steps` is steps per
   episode, and a generation trial ignores it. If the cap ends a trial that had
   budget left, the harness logs a warning that names the trial and the cap, and
-  the `generations` scalar in that trial's report is the cap, not the budget.
-  The warning is a `tracing` event, as `LoggingReporter`'s own lines are: a
+  the `generations` scalar in that trial's summary is the cap, not the budget.
+  The warning is a `tracing` event, as `LoggingSink`'s own lines are: a
   program that installs no `tracing` subscriber sees neither, and has only the
   `generations` scalar to go by.
 - **Threads.** Trials run concurrently on a thread pool
@@ -451,7 +450,7 @@ The harness drives each loop through a trait, `GenerationProbe`, whose
 methods are built from the calls above: `begin` is `reset`, `advance` is "if
 `is_done`, stop; otherwise `step` and hand back the metrics", and
 `emit_metrics` is the latest generation's metrics as the `Metric` values the
-trial's report records. You never call them yourself. They are the harness's side of the seam, and
+trial's summary records. You never call them yourself. They are the harness's side of the seam, and
 `EvolutionaryLoop` already implements them. You would implement `GenerationProbe`
 only for a generation loop of your own that the harness should run.
 

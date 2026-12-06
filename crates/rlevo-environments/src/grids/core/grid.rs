@@ -495,9 +495,8 @@ pub(crate) fn process_vis(
 
     // Canonical erases masked cells with `self.set(i, j, None)`; rlevo models
     // that absence with `Option` rather than an `Entity::Unseen` variant, so
-    // the exhaustive `entity_to_tile` match in `render.rs` — which feeds the
-    // versioned `GridTile` wire type — stays untouched by a value that can
-    // never appear in a recorded world grid.
+    // exhaustive matches on `Entity` — such as `tile_part` in `render.rs` —
+    // stay untouched by a value that can never appear on a world grid.
     std::array::from_fn(|row| std::array::from_fn(|col| mask[row][col].then_some(view[row][col])))
 }
 

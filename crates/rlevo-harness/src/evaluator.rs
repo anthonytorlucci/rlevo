@@ -2,21 +2,21 @@
 //!
 //! The core entry point is [`Evaluator::run_suite`], which drives every
 //! `(env, seed)` trial in a [`Suite`] through an [`Agent`], training it first
-//! when [`EvaluatorConfig::train_steps`] asks, collects [`TrialReport`]s, and
-//! delivers them to a [`Reporter`]. [`train`] is the training loop on its own,
+//! when [`EvaluatorConfig::train_steps`] asks, collects [`TrialSummary`]s, and
+//! delivers them to a [`RunSink`]. [`train`] is the training loop on its own,
 //! for a caller that keeps the agent afterwards.
 //!
 //! Parallelism is controlled via [`EvaluatorConfig::num_threads`] (`None` reuses
 //! the global rayon pool). Panics inside a trial are caught with
 //! `catch_unwind` and recorded as errored trials rather than aborting the run.
 //! [`EvaluatorConfig::checkpoint_dir`] enables crash-recovery: the partial
-//! [`BenchmarkReport`] is atomically written after every trial so a resumed run
+//! [`SuiteSummary`] is atomically written after every trial so a resumed run
 //! can skip already-finished keys.
 //!
 //! Each trial runs inside a `trial` tracing span (target `rlevo_harness`) with
 //! fields `run`, `env`, `env_idx`, `trial` and `seed`, so a tracing layer can
 //! file an event under the trial whose work emitted it. `run` is the run's ID
-//! ([`BenchmarkReport::run_id`]): with two runs in one process, it says
+//! ([`SuiteSummary::run_id`]): with two runs in one process, it says
 //! whose trial `env_idx` and `trial` name. Work a trial hands to another
 //! thread runs outside the span.
 
@@ -40,9 +40,9 @@ use rlevo_core::util::seed::SeedStream;
 
 use crate::checkpoint;
 use crate::metrics::{GENERATIONS, RETURN_NON_FINITE_STEPS, WALL_CLOCK_SECONDS, core_metrics};
-use crate::report::{BenchmarkReport, EpisodeSummary, Phase, Provenance, TrialReport};
-use crate::reporter::{Boundary, Frame, Reporter};
+use crate::sink::{Boundary, Frame, RunSink};
 use crate::suite::{FrameSampling, SceneFn, Suite, SuiteInfo, TrialInfo, TrialKey, TrialUnit};
+use crate::summary::{EpisodeSummary, Phase, Provenance, SuiteSummary, TrialSummary};
 
 /// Parameters governing how the evaluator runs a suite.
 #[derive(Debug, Clone)]
@@ -90,15 +90,8 @@ pub struct EvaluatorConfig {
     /// run the same trials; trial 0 and trial 1 of one suite do not.
     pub base_seed: u64,
     /// Fixed rayon thread count; `None` uses the global pool.
-    ///
-    /// Recording runs require `Some(1)`: a single `RecordWriter` is
-    /// single-stream (it holds one open episode file), so a recording sink
-    /// driven from multiple worker threads is rejected at runtime with
-    /// `RecordError::ConcurrentUse` rather than being allowed to truncate
-    /// the in-flight episode. See the `record` module's `RecordSink` docs
-    /// for the full single-stream constraint.
     pub num_threads: Option<usize>,
-    /// If set, the partial [`BenchmarkReport`] is checkpointed here after every
+    /// If set, the partial [`SuiteSummary`] is checkpointed here after every
     /// trial so a crashed run can be resumed.
     pub checkpoint_dir: Option<PathBuf>,
     /// Abort the suite after the first errored trial.
@@ -152,9 +145,9 @@ impl Evaluator {
     /// run under the same configuration spends the same training steps
     /// learning nothing. See [`EpisodicTrial`] for what the agent is shown.
     ///
-    /// Returns a [`BenchmarkReport`] containing every trial result. The function
+    /// Returns a [`SuiteSummary`] containing every trial result. The function
     /// never returns an `Err`: environment panics and step/reset errors are caught
-    /// and folded into the corresponding [`TrialReport`] via `errored`/`error_message`
+    /// and folded into the corresponding [`TrialSummary`] via `errored`/`error_message`
     /// rather than aborting the run.
     ///
     /// This is a thin wrapper: it builds one [`EpisodicTrial`] per key and hands
@@ -163,16 +156,16 @@ impl Evaluator {
     ///
     /// # Panics
     /// Panics if the rayon thread pool cannot be built.
-    pub fn run_suite<E, A, R, FA>(
+    pub fn run_suite<E, A, S, FA>(
         &self,
         suite: &Suite<E>,
         agent_factory: FA,
-        reporter: &mut R,
-    ) -> BenchmarkReport
+        sink: &mut S,
+    ) -> SuiteSummary
     where
         E: Environment + Send,
         A: Agent<E::ObservationType, E::ActionType> + Send,
-        R: Reporter,
+        S: RunSink,
         FA: Fn(u64) -> A + Sync + Send,
     {
         let units: Vec<TrialUnit> = suite.envs.iter().map(|e| e.unit.clone()).collect();
@@ -195,7 +188,7 @@ impl Evaluator {
                 }
                 trial
             },
-            reporter,
+            sink,
         )
     }
 
@@ -203,13 +196,13 @@ impl Evaluator {
     ///
     /// This is the shape-agnostic half of the evaluator: rayon fan-out,
     /// per-trial `catch_unwind`, checkpoint load/skip/save, fail-fast, and the
-    /// reporter lifecycle. Nothing here knows whether a trial is an episodic
+    /// sink lifecycle. Nothing here knows whether a trial is an episodic
     /// environment rollout or something else — that lives entirely behind
     /// [`Trial::run`].
     ///
     /// `units[i]` names what the trials with `key.env_idx == i` run: every
-    /// one of their reports carries the unit's id as `env_id` and its task's
-    /// hash, if it has one, as `task_hash`; the report keeps each unit's full
+    /// one of their summaries carries the unit's id as `env_id` and its task's
+    /// hash, if it has one, as `task_hash`; the summary keeps each unit's full
     /// fingerprint once, in `tasks`. A checkpointed trial is skipped only when
     /// its id and task still match its unit's; one that does not is run
     /// again. A unit is built from an id
@@ -222,36 +215,36 @@ impl Evaluator {
     /// # Panics
     /// Panics if the rayon thread pool cannot be built.
     #[allow(clippy::too_many_lines)]
-    pub fn run_trials<T, MK, R>(
+    pub fn run_trials<T, MK, S>(
         &self,
         suite_name: &str,
         units: &[TrialUnit],
         make_trial: MK,
-        reporter: &mut R,
-    ) -> BenchmarkReport
+        sink: &mut S,
+    ) -> SuiteSummary
     where
         T: Trial + Send,
         MK: Fn(TrialKey, u64, u64) -> T + Sync + Send,
-        R: Reporter,
+        S: RunSink,
     {
         let cfg = &self.cfg;
         let seeds = SeedStream::new(cfg.base_seed);
 
-        // Load checkpoint (if any) and start report.
-        let mut report = cfg
+        // Load checkpoint (if any) and start summary.
+        let mut summary = cfg
             .checkpoint_dir
             .as_ref()
             .and_then(|dir| {
                 let path = checkpoint::checkpoint_path(dir, suite_name);
                 checkpoint::load(&path).ok().flatten()
             })
-            .unwrap_or_else(|| BenchmarkReport::new(suite_name.to_string(), cfg.base_seed));
+            .unwrap_or_else(|| SuiteSummary::new(suite_name.to_string(), cfg.base_seed));
         // A resumed run is the run it resumes: it keeps the checkpoint's ID,
         // so a sink that names its output by the ID adds to what is there. A
         // checkpoint from before 0.7.0 has none and is given one.
-        let run_id = report
+        let run_id = summary
             .run_id
-            .get_or_insert_with(crate::report::new_run_id)
+            .get_or_insert_with(crate::summary::new_run_id)
             .clone();
         let suite_info = SuiteInfo::new(
             suite_name.to_string(),
@@ -260,11 +253,11 @@ impl Evaluator {
             cfg.success_threshold,
             run_id.clone(),
         );
-        // A resumed run reports the build that finishes it, and says so when
+        // A resumed run records the build that finishes it, and says so when
         // the checkpoint's trials came from another; each finished trial keeps
         // the provenance of the build that ran it.
         let this_build = Provenance::this_build();
-        if let Some(earlier) = &report.provenance
+        if let Some(earlier) = &summary.provenance
             && *earlier != this_build
         {
             tracing::warn!(
@@ -275,21 +268,21 @@ impl Evaluator {
                 "resuming a checkpoint written by another build; each trial keeps the build that ran it"
             );
         }
-        report.provenance = Some(this_build.clone());
+        summary.provenance = Some(this_build.clone());
         // A checkpointed trial counts as done only for the same unit and task:
         // one whose environment id, task or task hash no longer matches is
-        // dropped and run again, so a report never mixes two tasks under one
+        // dropped and run again, so a summary never mixes two tasks under one
         // unit.
-        let checkpoint_tasks = std::mem::take(&mut report.tasks);
-        let before = report.trials.len();
-        report.trials.retain(|t| {
+        let checkpoint_tasks = std::mem::take(&mut summary.tasks);
+        let before = summary.trials.len();
+        summary.trials.retain(|t| {
             units.get(t.key.env_idx).is_none_or(|unit| {
                 t.env_id == unit.id
                     && checkpoint_tasks.get(t.key.env_idx).cloned().flatten() == unit.task
                     && t.task_hash.as_deref() == unit.task.as_ref().map(|f| f.hash.as_str())
             })
         });
-        let dropped = before - report.trials.len();
+        let dropped = before - summary.trials.len();
         if dropped > 0 {
             tracing::warn!(
                 target: "rlevo_harness",
@@ -298,10 +291,10 @@ impl Evaluator {
                 "checkpointed trials were of another unit or task and are run again"
             );
         }
-        report.tasks = units.iter().map(|u| u.task.clone()).collect();
-        let skip = checkpoint::completed_keys(&report);
+        summary.tasks = units.iter().map(|u| u.task.clone()).collect();
+        let skip = checkpoint::completed_keys(&summary);
 
-        reporter.on_suite_start(&suite_info);
+        sink.on_suite_start(&suite_info);
 
         // Enumerate trial keys, filtering already-completed.
         let mut pending: Vec<TrialKey> = Vec::new();
@@ -314,9 +307,9 @@ impl Evaluator {
             }
         }
 
-        let dyn_reporter: &mut dyn Reporter = reporter;
-        let reporter_lock: Mutex<&mut dyn Reporter> = Mutex::new(dyn_reporter);
-        let report_lock: Mutex<&mut BenchmarkReport> = Mutex::new(&mut report);
+        let dyn_sink: &mut dyn RunSink = sink;
+        let sink_lock: Mutex<&mut dyn RunSink> = Mutex::new(dyn_sink);
+        let summary_lock: Mutex<&mut SuiteSummary> = Mutex::new(&mut summary);
         let aborted = AtomicBool::new(false);
 
         let pool = cfg.num_threads.map(|n| {
@@ -339,7 +332,7 @@ impl Evaluator {
                 let agent_seed = seeds.agent_seed(trial_seed);
 
                 let info = TrialInfo::new(key, env_id.clone(), trial_seed);
-                // Everything the trial does on this thread, its reporter
+                // Everything the trial does on this thread, its sink
                 // callbacks included, is inside the span. A root span, with no
                 // parent: when the trial's own parallel work lets rayon run
                 // another trial's job on this thread, that trial's span must
@@ -355,17 +348,17 @@ impl Evaluator {
                     seed = trial_seed,
                 );
                 let _in_trial = span.enter();
-                lock_reporter(&reporter_lock).on_trial_start(&info);
+                lock_sink(&sink_lock).on_trial_start(&info);
 
-                let trial_report = catch_unwind(AssertUnwindSafe(|| {
-                    make_trial(key, env_seed, agent_seed).run(cfg, &info, &reporter_lock)
+                let trial_summary = catch_unwind(AssertUnwindSafe(|| {
+                    make_trial(key, env_seed, agent_seed).run(cfg, &info, &sink_lock)
                 }));
 
-                let tr = match trial_report {
+                let tr = match trial_summary {
                     Ok(tr) => tr,
                     Err(payload) => {
                         let msg = panic_message(&*payload);
-                        let mut err = TrialReport::new(key, env_id.clone(), trial_seed);
+                        let mut err = TrialSummary::new(key, env_id.clone(), trial_seed);
                         err.errored = true;
                         err.error_message = Some(msg);
                         err
@@ -380,13 +373,13 @@ impl Evaluator {
                     aborted.store(true, Ordering::Relaxed);
                 }
 
-                lock_reporter(&reporter_lock).on_trial_end(&info, &tr);
+                lock_sink(&sink_lock).on_trial_end(&info, &tr);
 
-                let mut rep = report_lock.lock().unwrap_or_else(PoisonError::into_inner);
-                rep.trials.push(tr);
+                let mut sum = summary_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                sum.trials.push(tr);
                 if let Some(dir) = &cfg.checkpoint_dir {
                     let path = checkpoint::checkpoint_path(dir, suite_name);
-                    if let Err(e) = checkpoint::save(&path, &rep) {
+                    if let Err(e) = checkpoint::save(&path, &sum) {
                         tracing::warn!(
                             target: "rlevo_harness",
                             path = %path.display(),
@@ -404,15 +397,15 @@ impl Evaluator {
             run_all();
         }
 
-        report
+        summary
             .trials
             .sort_by_key(|t| (t.key.env_idx, t.key.trial_idx));
-        report.finalize();
-        reporter.on_suite_end(&report);
+        summary.finalize();
+        sink.on_suite_end(&summary);
 
         if let Some(dir) = &cfg.checkpoint_dir {
             let path = checkpoint::checkpoint_path(dir, suite_name);
-            if let Err(e) = checkpoint::save(&path, &report) {
+            if let Err(e) = checkpoint::save(&path, &summary) {
                 tracing::warn!(
                     target: "rlevo_harness",
                     path = %path.display(),
@@ -422,16 +415,16 @@ impl Evaluator {
             }
         }
 
-        report
+        summary
     }
 }
 
 /// One unit of benchmarked work: something the evaluator runs once, under a
-/// derived seed, to produce a [`TrialReport`].
+/// derived seed, to produce a [`TrialSummary`].
 ///
 /// This is the seam that lets [`Evaluator::run_trials`] own everything
 /// expensive and easy to get wrong — rayon fan-out, `catch_unwind`,
-/// checkpointing, fail-fast, reporter lifecycle — while the shape of the work
+/// checkpointing, fail-fast, sink lifecycle — while the shape of the work
 /// varies. An episodic environment rollout ([`EpisodicTrial`]) is one shape; an
 /// evolutionary generation loop, which has no episode axis at all, is another.
 ///
@@ -439,25 +432,25 @@ impl Evaluator {
 ///
 /// - `run` consumes the trial: one trial value drives one trial.
 /// - `run` MUST NOT catch its own panics. `run_trials` wraps every call in
-///   `catch_unwind` and folds the payload into an errored [`TrialReport`];
-///   swallowing a panic here hides a genuine bug behind a passing report.
-/// - Recoverable failures belong in [`TrialReport::errored`] /
+///   `catch_unwind` and folds the payload into an errored [`TrialSummary`];
+///   swallowing a panic here hides a genuine bug behind a passing summary.
+/// - Recoverable failures belong in [`TrialSummary::errored`] /
 ///   `error_message`, not in a panic.
 pub trait Trial {
     /// Run this trial to completion and summarize it.
     ///
-    /// `reporter` is shared across rayon workers; hold the lock only for the
+    /// `sink` is shared across rayon workers; hold the lock only for the
     /// duration of a single callback. `run_trials` calls
-    /// [`on_trial_start`](Reporter::on_trial_start) and
-    /// [`on_trial_end`](Reporter::on_trial_end) around it; what happens
-    /// between, [`on_episode`](Reporter::on_episode) and
-    /// [`on_metrics`](Reporter::on_metrics), is the trial's to call.
+    /// [`on_trial_start`](RunSink::on_trial_start) and
+    /// [`on_trial_end`](RunSink::on_trial_end) around it; what happens
+    /// between, [`on_episode`](RunSink::on_episode) and
+    /// [`on_metrics`](RunSink::on_metrics), is the trial's to call.
     fn run(
         self,
         cfg: &EvaluatorConfig,
         info: &TrialInfo,
-        reporter: &Mutex<&mut dyn Reporter>,
-    ) -> TrialReport;
+        sink: &Mutex<&mut dyn RunSink>,
+    ) -> TrialSummary;
 }
 
 /// A [`Trial`] that trains an [`Agent`] in an [`Environment`] for
@@ -480,28 +473,28 @@ pub trait Trial {
 /// last transition whose status is still `Running`, since the environment did
 /// not end it. One RNG, seeded from `agent_seed`, serves both phases.
 ///
-/// The report holds the evaluation episodes only, so its returns, and every
+/// The summary holds the evaluation episodes only, so its returns, and every
 /// metric computed from them, measure the trained agent. Wall-clock covers
-/// both phases, less the time spent reading metrics for the reporter and in
-/// its callbacks, so a sink does not slow the throughput the report states.
+/// both phases, less the time spent reading metrics for the sink and in
+/// its callbacks, so a sink does not slow the throughput the summary states.
 /// An environment error in either phase marks the trial errored.
 ///
-/// # What the reporter is shown
+/// # What the sink is shown
 ///
 /// After every episode that ends, in both phases, the trial calls
-/// [`on_episode`](Reporter::on_episode) with its summary, then reads the
+/// [`on_episode`](RunSink::on_episode) with its summary, then reads the
 /// agent's [`emit_metrics`](Agent::emit_metrics) and calls
-/// [`on_metrics`](Reporter::on_metrics) with them at a
+/// [`on_metrics`](RunSink::on_metrics) with them at a
 /// [`Boundary::TrainingEpisode`] or [`Boundary::EvaluationEpisode`], whose
 /// `step` counts the trial's environment steps across both phases. When no
-/// sink [wants metrics](Reporter::wants_metrics), the read and the
+/// sink [wants metrics](RunSink::wants_metrics), the read and the
 /// `on_metrics` call are skipped. A training episode the step budget leaves
-/// open is not reported. The report's own metrics are read once more, at the
+/// open is not reported. The summary's own metrics are read once more, at the
 /// end.
 ///
 /// A trial given a scene ([`with_scene`](Self::with_scene)) also delivers
-/// [`Frame`]s to [`on_frame`](Reporter::on_frame), when a sink
-/// [wants frames](Reporter::wants_frames): one after the `reset` of each
+/// [`Frame`]s to [`on_frame`](RunSink::on_frame), when a sink
+/// [wants frames](RunSink::wants_frames): one after the `reset` of each
 /// sampled episode and one after each of its steps, the scene drawn after
 /// `reset` and at the stride. Drawing and delivering them is left out of the
 /// wall clock too.
@@ -533,7 +526,7 @@ impl<E, A> EpisodicTrial<E, A> {
     }
 
     /// Draws the environment with `scene` on the episodes `sampling`
-    /// selects, for a sink that [wants frames](Reporter::wants_frames).
+    /// selects, for a sink that [wants frames](RunSink::wants_frames).
     /// [`Evaluator::run_suite`] calls it for each environment's first trial
     /// when the suite has a scene
     /// ([`Suite::with_scene`](crate::suite::Suite::with_scene)).
@@ -566,10 +559,10 @@ where
         mut self,
         cfg: &EvaluatorConfig,
         info: &TrialInfo,
-        reporter: &Mutex<&mut dyn Reporter>,
-    ) -> TrialReport {
+        sink: &Mutex<&mut dyn RunSink>,
+    ) -> TrialSummary {
         let mut rng = StdRng::seed_from_u64(self.agent_seed);
-        let mut report = TrialReport::new(info.key, info.env_id.clone(), info.trial_seed);
+        let mut summary = TrialSummary::new(info.key, info.env_id.clone(), info.trial_seed);
         let mut returns: Vec<f64> = Vec::with_capacity(cfg.num_episodes);
         let mut lengths: Vec<usize> = Vec::with_capacity(cfg.num_episodes);
         // Evaluation steps (not episodes) whose reward was not finite, over
@@ -577,7 +570,7 @@ where
         let mut non_finite_steps: u64 = 0;
 
         let start = Instant::now();
-        let mut port = TrialPort::new(reporter, info);
+        let mut port = TrialPort::new(sink, info);
         let mut frames = port.frames(self.scene.as_ref());
 
         // Environment steps the trial has taken, training and evaluation
@@ -604,8 +597,8 @@ where
             Ok(())
         };
         if let Err(e) = trained {
-            report.errored = true;
-            report.error_message = Some(e.to_string());
+            summary.errored = true;
+            summary.error_message = Some(e.to_string());
         } else {
             self.agent.set_training(false);
             // Evaluation episodes end by the environment or by `max_steps`,
@@ -623,7 +616,7 @@ where
                 // harness's *output* a function of `cfg(debug_assertions)`: in
                 // release the trial completed with a poisoned return, while in
                 // debug it panicked into `run_trials`' `catch_unwind`, which
-                // replaces the trial with a fresh errored `TrialReport` —
+                // replaces the trial with a fresh errored `TrialSummary` —
                 // discarding every episode already completed — and under
                 // `fail_fast` killed the whole suite. A measurement harness
                 // whose artefact shape depends on the build profile is broken
@@ -646,8 +639,8 @@ where
                     Ok(Some(episode)) => episode,
                     Ok(None) => unreachable!("an evaluation episode has no step budget"),
                     Err(e) => {
-                        report.errored = true;
-                        report.error_message = Some(e.to_string());
+                        summary.errored = true;
+                        summary.error_message = Some(e.to_string());
                         break;
                     }
                 };
@@ -667,7 +660,7 @@ where
                     step,
                 };
                 port.episode(&rec, at, || self.agent.emit_metrics());
-                report.episodes.push(rec);
+                summary.episodes.push(rec);
             }
         }
 
@@ -691,18 +684,18 @@ where
         // Harness measurements take the privileged path; the agent's take the
         // checked one, so an agent that names a harness key is re-homed under
         // `agent/` instead of replacing the value this loop just measured.
-        report.absorb_harness_metrics(core_metrics(
+        summary.absorb_harness_metrics(core_metrics(
             &returns,
             &lengths,
             wall,
             cfg.success_threshold,
         ));
-        report.absorb_harness_metrics(vec![Metric::Counter {
+        summary.absorb_harness_metrics(vec![Metric::Counter {
             name: RETURN_NON_FINITE_STEPS.to_string(),
             count: non_finite_steps,
         }]);
-        report.absorb_metrics(self.agent.emit_metrics());
-        report
+        summary.absorb_metrics(self.agent.emit_metrics());
+        summary
     }
 }
 
@@ -803,25 +796,23 @@ where
     Ok((steps - budget) as u64)
 }
 
-/// Locks the shared reporter, taking it even when poisoned.
+/// Locks the shared sink, taking it even when poisoned.
 ///
-/// A reporter that panics inside a trial poisons the lock; `run_trials`
+/// A sink that panics inside a trial poisons the lock; `run_trials`
 /// records that trial as errored, and the other trials, and the callbacks
-/// `run_trials` makes outside `catch_unwind`, must still reach the reporter
+/// `run_trials` makes outside `catch_unwind`, must still reach the sink
 /// rather than abort the suite.
-fn lock_reporter<'a, 'r>(
-    reporter: &'a Mutex<&'r mut dyn Reporter>,
-) -> MutexGuard<'a, &'r mut dyn Reporter> {
-    reporter.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock_sink<'a, 'r>(sink: &'a Mutex<&'r mut dyn RunSink>) -> MutexGuard<'a, &'r mut dyn RunSink> {
+    sink.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A trial's side of the shared reporter.
+/// A trial's side of the shared sink.
 ///
 /// Reads the trial's metrics only when a sink wants them (asked once, when
-/// the trial starts), and adds up the time it spends reading and in reporter
+/// the trial starts), and adds up the time it spends reading and in sink
 /// callbacks, which the trial leaves out of its wall clock.
 struct TrialPort<'a, 'r> {
-    reporter: &'a Mutex<&'r mut dyn Reporter>,
+    sink: &'a Mutex<&'r mut dyn RunSink>,
     info: &'a TrialInfo,
     wants_metrics: bool,
     wants_frames: bool,
@@ -829,13 +820,13 @@ struct TrialPort<'a, 'r> {
 }
 
 impl<'a, 'r> TrialPort<'a, 'r> {
-    fn new(reporter: &'a Mutex<&'r mut dyn Reporter>, info: &'a TrialInfo) -> Self {
+    fn new(sink: &'a Mutex<&'r mut dyn RunSink>, info: &'a TrialInfo) -> Self {
         let (wants_metrics, wants_frames) = {
-            let r = lock_reporter(reporter);
+            let r = lock_sink(sink);
             (r.wants_metrics(), r.wants_frames())
         };
         Self {
-            reporter,
+            sink,
             info,
             wants_metrics,
             wants_frames,
@@ -852,7 +843,7 @@ impl<'a, 'r> TrialPort<'a, 'r> {
             Vec::new()
         };
         {
-            let mut r = lock_reporter(self.reporter);
+            let mut r = lock_sink(self.sink);
             r.on_episode(self.info, ep);
             if self.wants_metrics {
                 r.on_metrics(self.info, at, &metrics);
@@ -868,7 +859,7 @@ impl<'a, 'r> TrialPort<'a, 'r> {
         }
         let started = Instant::now();
         let metrics = read();
-        lock_reporter(self.reporter).on_metrics(self.info, at, &metrics);
+        lock_sink(self.sink).on_metrics(self.info, at, &metrics);
         self.spent += started.elapsed();
     }
 
@@ -880,21 +871,21 @@ impl<'a, 'r> TrialPort<'a, 'r> {
     ) -> Option<FrameRecorder<'a, 'r, E>> {
         let (scene, sampling) = scene.filter(|_| self.wants_frames)?;
         Some(FrameRecorder::new(
-            self.reporter,
+            self.sink,
             self.info,
             scene.as_ref(),
             *sampling,
         ))
     }
 
-    /// Counts the frames' time as reporting time.
+    /// Counts the frames' time as sink time.
     fn absorb<E>(&mut self, frames: Option<FrameRecorder<'_, '_, E>>) {
         if let Some(frames) = frames {
             self.spent += frames.spent;
         }
     }
 
-    /// Seconds since `start`, less the time spent reporting.
+    /// Seconds since `start`, less the time spent in sink callbacks.
     fn wall_clock(&self, start: Instant) -> f64 {
         start.elapsed().saturating_sub(self.spent).as_secs_f64()
     }
@@ -915,14 +906,14 @@ struct Seen<'s> {
     components: &'s BTreeMap<&'static str, f32>,
 }
 
-/// Turns what [`play_episode`] sees into [`Frame`]s for the reporter.
+/// Turns what [`play_episode`] sees into [`Frame`]s for the sink.
 ///
-/// Holds its own reference to the shared reporter, beside the trial's
+/// Holds its own reference to the shared sink, beside the trial's
 /// [`TrialPort`], so the episode loop can hand it steps while the port
 /// reports episodes. Its time, drawing included, is added to the port's at
 /// the end and left out of the wall clock.
 struct FrameRecorder<'a, 'r, E> {
-    reporter: &'a Mutex<&'r mut dyn Reporter>,
+    sink: &'a Mutex<&'r mut dyn RunSink>,
     info: &'a TrialInfo,
     scene: &'a (dyn Fn(&E) -> Scene + Send + Sync),
     sampling: FrameSampling,
@@ -931,13 +922,13 @@ struct FrameRecorder<'a, 'r, E> {
 
 impl<'a, 'r, E> FrameRecorder<'a, 'r, E> {
     fn new(
-        reporter: &'a Mutex<&'r mut dyn Reporter>,
+        sink: &'a Mutex<&'r mut dyn RunSink>,
         info: &'a TrialInfo,
         scene: &'a (dyn Fn(&E) -> Scene + Send + Sync),
         sampling: FrameSampling,
     ) -> Self {
         Self {
-            reporter,
+            sink,
             info,
             scene,
             sampling,
@@ -966,7 +957,7 @@ impl<'a, 'r, E> FrameRecorder<'a, 'r, E> {
             seen.components,
             scene.as_ref(),
         );
-        lock_reporter(self.reporter).on_frame(self.info, &frame);
+        lock_sink(self.sink).on_frame(self.info, &frame);
         self.spent += started.elapsed();
     }
 }
@@ -1071,9 +1062,9 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// calls `begin` once, then `advance` until the probe reports exhaustion,
 /// and reports the probe's [`emit_metrics`](GenerationProbe::emit_metrics),
 /// read once after the last generation, plus a generation count. After every
-/// generation it also reads them and hands them to the reporter's
-/// [`on_metrics`](Reporter::on_metrics) at a [`Boundary::Generation`], unless
-/// no sink [wants metrics](Reporter::wants_metrics); that time is left out of
+/// generation it also reads them and hands them to the sink's
+/// [`on_metrics`](RunSink::on_metrics) at a [`Boundary::Generation`], unless
+/// no sink [wants metrics](RunSink::wants_metrics); that time is left out of
 /// the trial's wall clock.
 ///
 /// # The cap
@@ -1108,7 +1099,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// # Why no episodes
 ///
-/// [`TrialReport::episodes`] is left **empty**, deliberately. A probe re-seeds
+/// [`TrialSummary::episodes`] is left **empty**, deliberately. A probe re-seeds
 /// on `begin`, so a second pass would be a byte-identical replay — duplicated
 /// compute carrying zero information. Rather than fabricate one synthetic
 /// `EpisodeSummary` per run — which would make `num_episodes > 1` silently
@@ -1134,11 +1125,11 @@ where
         mut self,
         cfg: &EvaluatorConfig,
         info: &TrialInfo,
-        reporter: &Mutex<&mut dyn Reporter>,
-    ) -> TrialReport {
-        let mut report = TrialReport::new(info.key, info.env_id.clone(), info.trial_seed);
+        sink: &Mutex<&mut dyn RunSink>,
+    ) -> TrialSummary {
+        let mut summary = TrialSummary::new(info.key, info.env_id.clone(), info.trial_seed);
         let start = Instant::now();
-        let mut port = TrialPort::new(reporter, info);
+        let mut port = TrialPort::new(sink, info);
 
         self.probe.begin();
 
@@ -1155,7 +1146,7 @@ where
 
         let wall = port.wall_clock(start);
         // Read before the cap check below, which may run one more generation
-        // that this report must not describe.
+        // that this summary must not describe.
         let probe_metrics = self.probe.emit_metrics();
 
         // The loop above ends at the cap exactly when `units == cfg.max_generations`:
@@ -1182,7 +1173,7 @@ where
         // Same provenance split as `EpisodicTrial::run`: the two scalars below
         // are this trial's own measurements, while the probe's metrics are
         // checked against the harness-owned namespace.
-        report.absorb_harness_metrics(vec![
+        summary.absorb_harness_metrics(vec![
             Metric::Scalar {
                 name: GENERATIONS.to_string(),
                 #[allow(clippy::cast_precision_loss)]
@@ -1193,8 +1184,8 @@ where
                 value: wall,
             },
         ]);
-        report.absorb_metrics(probe_metrics);
-        report
+        summary.absorb_metrics(probe_metrics);
+        summary
     }
 }
 
@@ -1225,9 +1216,9 @@ mod tests {
 
     use super::{EpisodicTrial, Evaluator, EvaluatorConfig, Trial};
     use crate::metrics::{RETURN_MEAN, RETURN_NON_FINITE_STEPS};
-    use crate::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-    use crate::reporter::{Boundary, Reporter};
+    use crate::sink::{Boundary, RunSink};
     use crate::suite::{Suite, SuiteInfo, TrialInfo, TrialKey};
+    use crate::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 
     // ── Stub env ─────────────────────────────────────────────────────────────
 
@@ -1328,7 +1319,7 @@ mod tests {
         }
     }
 
-    // ── Spy reporter ─────────────────────────────────────────────────────────
+    // ── Spy sink ─────────────────────────────────────────────────────────────
 
     #[derive(Debug, Clone, PartialEq)]
     enum Event {
@@ -1342,11 +1333,11 @@ mod tests {
         SuiteEnd,
     }
 
-    struct SpyReporter {
+    struct SpySink {
         log: Arc<Mutex<Vec<Event>>>,
     }
 
-    impl SpyReporter {
+    impl SpySink {
         fn new() -> (Self, Arc<Mutex<Vec<Event>>>) {
             let log = Arc::new(Mutex::new(Vec::new()));
             (
@@ -1358,7 +1349,7 @@ mod tests {
         }
     }
 
-    impl Reporter for SpyReporter {
+    impl RunSink for SpySink {
         fn on_suite_start(&mut self, _: &SuiteInfo) {
             self.log.lock().unwrap().push(Event::SuiteStart);
         }
@@ -1377,10 +1368,10 @@ mod tests {
                 .unwrap()
                 .push(Event::Metrics(at, metrics.len()));
         }
-        fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialReport) {
+        fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialSummary) {
             self.log.lock().unwrap().push(Event::TrialEnd);
         }
-        fn on_suite_end(&mut self, _: &BenchmarkReport) {
+        fn on_suite_end(&mut self, _: &SuiteSummary) {
             self.log.lock().unwrap().push(Event::SuiteEnd);
         }
     }
@@ -1391,7 +1382,7 @@ mod tests {
     ///
     /// `env` and `non_finite_steps` are the two fields the trial-summary
     /// `warn!` carries; `key` is the colliding metric name carried by the
-    /// displacement `warn!` in `TrialReport::absorb_metrics`; `max_generations` is
+    /// displacement `warn!` in `TrialSummary::absorb_metrics`; `max_generations` is
     /// the cap carried by the `warn!` a cut-short `GenerationTrial` emits,
     /// beside `env`. All four are `Option` because no event carries all of
     /// them.
@@ -1640,7 +1631,7 @@ mod tests {
         agent: A,
         cfg: &EvaluatorConfig,
         env_id: &str,
-    ) -> (TrialReport, Vec<CapturedEvent>)
+    ) -> (TrialSummary, Vec<CapturedEvent>)
     where
         E: Environment<ObservationType = StubObs, ActionType = StubAction>,
         A: Agent<StubObs, StubAction>,
@@ -1653,9 +1644,9 @@ mod tests {
             env_id: env_id.to_string(),
             trial_seed: 0,
         };
-        let (mut reporter, _) = SpyReporter::new();
-        let dyn_reporter: &mut dyn Reporter = &mut reporter;
-        let lock = Mutex::new(dyn_reporter);
+        let (mut sink, _) = SpySink::new();
+        let dyn_sink: &mut dyn RunSink = &mut sink;
+        let lock = Mutex::new(dyn_sink);
         let trial = EpisodicTrial::new(env, agent, 0);
 
         capturing(|| trial.run(cfg, &info, &lock))
@@ -1694,7 +1685,7 @@ mod tests {
             .with_env("e1", |_| StubEnv::new(3))
             .with_env("e2", |_| StubEnv::new(3));
 
-        let (mut reporter, _log) = SpyReporter::new();
+        let (mut reporter, _log) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         assert_eq!(report.trials.len(), 2);
@@ -1705,7 +1696,7 @@ mod tests {
         let cfg = single_thread_cfg(1, 5);
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(2));
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         assert!(!report.in_progress);
@@ -1716,7 +1707,7 @@ mod tests {
         let cfg = single_thread_cfg(2, 10);
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(3));
 
-        let (mut reporter, log) = SpyReporter::new();
+        let (mut reporter, log) = SpySink::new();
         Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         let events = log.lock().unwrap().clone();
@@ -1733,7 +1724,7 @@ mod tests {
         let cfg = single_thread_cfg(3, 20);
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(5));
 
-        let (mut reporter, log) = SpyReporter::new();
+        let (mut reporter, log) = SpySink::new();
         Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         let episode_count = log
@@ -1762,7 +1753,7 @@ mod tests {
             value: 1.0,
         };
 
-        let (mut reporter, log) = SpyReporter::new();
+        let (mut reporter, log) = SpySink::new();
         Evaluator::new(cfg).run_suite(
             &suite,
             |_| EmittingAgent {
@@ -1801,7 +1792,7 @@ mod tests {
     #[cfg(feature = "json")]
     #[test]
     fn trials_carry_their_task_and_build() {
-        use crate::report::Provenance;
+        use crate::summary::Provenance;
 
         #[derive(serde::Serialize)]
         struct Config {
@@ -1835,7 +1826,7 @@ mod tests {
             )
             .unwrap();
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         let task = |steps| crate::task::task_fingerprint(&Config { steps, seed: 1 }).unwrap();
@@ -1872,7 +1863,7 @@ mod tests {
     #[cfg(feature = "json")]
     #[test]
     fn a_resumed_run_keeps_each_trials_build() {
-        use crate::report::Provenance;
+        use crate::summary::Provenance;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::copy(
@@ -1889,7 +1880,7 @@ mod tests {
             ..single_thread_cfg(1, 10)
         };
         let suite = Suite::new("fixture-suite").with_env("cartpole", |_| StubEnv::new(3));
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         assert_eq!(report.provenance, Some(Provenance::this_build()));
@@ -1930,7 +1921,7 @@ mod tests {
             let suite = Suite::new("resume")
                 .with_task("e", Config { steps }, |c: &Config, _| StubEnv::new(c.steps))
                 .unwrap();
-            let (mut reporter, log) = SpyReporter::new();
+            let (mut reporter, log) = SpySink::new();
             let report =
                 Evaluator::new(cfg.clone()).run_suite(&suite, |_| StubAgent, &mut reporter);
             let started = log
@@ -1989,7 +1980,7 @@ mod tests {
             num_trials_per_env: 2,
             ..single_thread_cfg(1, 10)
         };
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_trials(
             "s",
             &["plain".into(), tasked.clone()],
@@ -2023,7 +2014,7 @@ mod tests {
             .with_env("ends", |_| StubEnv::new(3))
             .with_env("cut", |_| StubEnv::new(100));
 
-        let (mut reporter, log) = SpyReporter::new();
+        let (mut reporter, log) = SpySink::new();
         let report =
             Evaluator::new(single_thread_cfg(1, 4)).run_suite(&suite, |_| StubAgent, &mut reporter);
 
@@ -2080,7 +2071,7 @@ mod tests {
         let cfg = single_thread_cfg(4, 100);
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(7));
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         let trial = &report.trials[0];
@@ -2146,7 +2137,7 @@ mod tests {
         CLONES.store(0, AtomicOrdering::Relaxed);
         let cfg = single_thread_cfg(2, 50);
         let suite = Suite::new("s").with_env("e", |_| CountingEnv { steps: 0 });
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| CountingAgent, &mut reporter);
 
         assert!(!report.trials[0].errored);
@@ -2185,7 +2176,7 @@ mod tests {
             env
         });
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
         let trial = &report.trials[0];
 
@@ -2227,7 +2218,7 @@ mod tests {
         let cfg = single_thread_cfg(2, 10);
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(3));
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         assert_eq!(
@@ -2243,7 +2234,7 @@ mod tests {
 
     /// Runs one poisoned trial (`+inf` every step) against an agent that emits
     /// `metrics` from `emit_metrics`, and returns its report.
-    fn poisoned_trial_with_agent_metrics(metrics: &[Metric]) -> TrialReport {
+    fn poisoned_trial_with_agent_metrics(metrics: &[Metric]) -> TrialSummary {
         // This trial emits the non-finite `warn!` from a rayon worker; see
         // `install_capture_subscriber` for why every such test must call it.
         install_capture_subscriber();
@@ -2254,7 +2245,7 @@ mod tests {
             env
         });
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let mut report = Evaluator::new(cfg).run_suite(
             &suite,
             |_| EmittingAgent {
@@ -2413,9 +2404,9 @@ mod tests {
             env_id: "probe".to_string(),
             trial_seed: 0,
         };
-        let (mut reporter, _) = SpyReporter::new();
-        let dyn_reporter: &mut dyn Reporter = &mut reporter;
-        let lock = Mutex::new(dyn_reporter);
+        let (mut sink, _) = SpySink::new();
+        let dyn_sink: &mut dyn RunSink = &mut sink;
+        let lock = Mutex::new(dyn_sink);
         // `max_generations` bounds the loop, so a broken exhaustion check fails the
         // count assertion instead of hanging.
         let cfg = generation_cfg(50);
@@ -2458,7 +2449,7 @@ mod tests {
     /// site.
     ///
     /// Enumerated, not hand-listed. The probe below emits **no** metrics, so
-    /// every key the finished `TrialReport` carries came from
+    /// every key the finished `TrialSummary` carries came from
     /// `absorb_harness_metrics` inside `GenerationTrial::run`. A third harness
     /// scalar added there without a matching reservation therefore fails here
     /// the moment it is written; a hand-written list would keep passing while
@@ -2505,9 +2496,9 @@ mod tests {
             env_id: "probe".to_string(),
             trial_seed: 0,
         };
-        let (mut reporter, _) = SpyReporter::new();
-        let dyn_reporter: &mut dyn Reporter = &mut reporter;
-        let lock = Mutex::new(dyn_reporter);
+        let (mut sink, _) = SpySink::new();
+        let dyn_sink: &mut dyn RunSink = &mut sink;
+        let lock = Mutex::new(dyn_sink);
         // `max_generations` bounds the loop, so a broken exhaustion check fails the
         // assertions instead of hanging.
         let cfg = generation_cfg(50);
@@ -2563,7 +2554,7 @@ mod tests {
             e
         });
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         let spans = take_spanned(env);
@@ -2609,7 +2600,7 @@ mod tests {
         pool.install(|| {
             let outer = tracing::info_span!("outer");
             let _in_outer = outer.enter();
-            let (mut reporter, _) = SpyReporter::new();
+            let (mut reporter, _) = SpySink::new();
             Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
         });
 
@@ -2630,7 +2621,7 @@ mod tests {
             panicked: bool,
             suite_ended: Arc<Mutex<bool>>,
         }
-        impl Reporter for PanicsOnce {
+        impl RunSink for PanicsOnce {
             fn on_suite_start(&mut self, _: &SuiteInfo) {}
             fn on_trial_start(&mut self, _: &TrialInfo) {}
             fn on_episode(&mut self, _: &TrialInfo, _: &EpisodeSummary) {}
@@ -2640,8 +2631,8 @@ mod tests {
                     panic!("a sink defect");
                 }
             }
-            fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialReport) {}
-            fn on_suite_end(&mut self, _: &BenchmarkReport) {
+            fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialSummary) {}
+            fn on_suite_end(&mut self, _: &SuiteSummary) {
                 *self.suite_ended.lock().unwrap() = true;
             }
         }
@@ -2681,8 +2672,8 @@ mod tests {
                 Vec::new()
             }
         }
-        struct NoMetrics(SpyReporter);
-        impl Reporter for NoMetrics {
+        struct NoMetrics(SpySink);
+        impl RunSink for NoMetrics {
             fn on_suite_start(&mut self, s: &SuiteInfo) {
                 self.0.on_suite_start(s);
             }
@@ -2698,10 +2689,10 @@ mod tests {
             fn wants_metrics(&self) -> bool {
                 false
             }
-            fn on_trial_end(&mut self, t: &TrialInfo, r: &TrialReport) {
+            fn on_trial_end(&mut self, t: &TrialInfo, r: &TrialSummary) {
                 self.0.on_trial_end(t, r);
             }
-            fn on_suite_end(&mut self, r: &BenchmarkReport) {
+            fn on_suite_end(&mut self, r: &SuiteSummary) {
                 self.0.on_suite_end(r);
             }
         }
@@ -2712,7 +2703,7 @@ mod tests {
         };
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(3));
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (spy, log) = SpyReporter::new();
+        let (spy, log) = SpySink::new();
         let mut reporter = NoMetrics(spy);
         Evaluator::new(cfg).run_suite(
             &suite,
@@ -2746,14 +2737,14 @@ mod tests {
         use crate::metrics::WALL_CLOCK_SECONDS;
 
         struct Slow;
-        impl Reporter for Slow {
+        impl RunSink for Slow {
             fn on_suite_start(&mut self, _: &SuiteInfo) {}
             fn on_trial_start(&mut self, _: &TrialInfo) {}
             fn on_episode(&mut self, _: &TrialInfo, _: &EpisodeSummary) {
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
-            fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialReport) {}
-            fn on_suite_end(&mut self, _: &BenchmarkReport) {}
+            fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialSummary) {}
+            fn on_suite_end(&mut self, _: &SuiteSummary) {}
         }
 
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(3));
@@ -2815,9 +2806,9 @@ mod tests {
         };
         // (budget, cap, reads expected): exhausted before the cap, and cut at it.
         for (budget, cap, reads) in [(4, 10, 4), (10, 3, 3)] {
-            let (mut reporter, log) = SpyReporter::new();
-            let dyn_reporter: &mut dyn Reporter = &mut reporter;
-            let lock = Mutex::new(dyn_reporter);
+            let (mut sink, log) = SpySink::new();
+            let dyn_sink: &mut dyn RunSink = &mut sink;
+            let lock = Mutex::new(dyn_sink);
             GenerationTrial {
                 probe: Probe { budget, done: 0 },
             }
@@ -2833,15 +2824,15 @@ mod tests {
     /// Runs a [`GenerationTrial`](super::GenerationTrial) over a probe with
     /// `budget` generations under a cap of `max_generations`.
     ///
-    /// Returns the report, every `tracing` event the trial emitted, and the
+    /// Returns the summary, every `tracing` event the trial emitted, and the
     /// number of times the trial called `advance`. The probe's metric is the
-    /// number of generations it has run when it is read, so a report shows
+    /// number of generations it has run when it is read, so a summary shows
     /// which generation it was read after.
     fn run_generation_trial_capturing_events(
         budget: usize,
         max_generations: usize,
         env_id: &str,
-    ) -> (TrialReport, Vec<CapturedEvent>, usize) {
+    ) -> (TrialSummary, Vec<CapturedEvent>, usize) {
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -2888,9 +2879,9 @@ mod tests {
             env_id: env_id.to_string(),
             trial_seed: 0,
         };
-        let (mut reporter, _) = SpyReporter::new();
-        let dyn_reporter: &mut dyn Reporter = &mut reporter;
-        let lock = Mutex::new(dyn_reporter);
+        let (mut sink, _) = SpySink::new();
+        let dyn_sink: &mut dyn RunSink = &mut sink;
+        let lock = Mutex::new(dyn_sink);
         let cfg = generation_cfg(max_generations);
         let advances = Rc::new(Cell::new(0));
         let trial = GenerationTrial {
@@ -3057,7 +3048,7 @@ mod tests {
     /// The rename is otherwise silent at runtime: `displaced_metrics` is only
     /// visible to whoever reads the finished report, so this line is the sole
     /// live signal that an agent is fighting the harness for a name. Deleting
-    /// the `warn!` block in `TrialReport::absorb` leaves every other test in
+    /// the `warn!` block in `TrialSummary::absorb` leaves every other test in
     /// this crate green, which is why the assertion exists here.
     ///
     /// Bounds the count from both sides. Two of the three emitted metrics are
@@ -3164,7 +3155,7 @@ mod tests {
         // done triggers at step 1000 — the evaluator must stop at max_steps=4.
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(1000));
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         let ep = &report.trials[0].episodes[0];
@@ -3181,7 +3172,7 @@ mod tests {
             env
         });
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         assert!(report.trials[0].errored);
@@ -3197,7 +3188,7 @@ mod tests {
             env
         });
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         assert!(report.trials[0].errored);
@@ -3223,7 +3214,7 @@ mod tests {
         let cfg = single_thread_cfg(1, 10);
         let suite = Suite::new("s").with_env("e", |_| PanickingEnv);
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         assert!(report.trials[0].errored);
@@ -3254,7 +3245,7 @@ mod tests {
             .with_env("e0", |_| StubEnv::new(3))
             .with_env("e1", |_| StubEnv::new(3));
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         let keys: Vec<(usize, usize)> = report
@@ -3283,7 +3274,7 @@ mod tests {
         };
         let suite = Suite::new("s").with_env("e", |_| StubEnv::new(5));
 
-        let (mut reporter, _) = SpyReporter::new();
+        let (mut reporter, _) = SpySink::new();
         let report = Evaluator::new(cfg).run_suite(&suite, |_| StubAgent, &mut reporter);
 
         // core_metrics emits "success_rate" when a threshold is set.
@@ -3369,7 +3360,7 @@ mod tests {
         }
     }
 
-    fn run_recorded(env: ScheduleEnv, cfg: &EvaluatorConfig) -> (TrialReport, Vec<Told>, usize) {
+    fn run_recorded(env: ScheduleEnv, cfg: &EvaluatorConfig) -> (TrialSummary, Vec<Told>, usize) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (report, _) =
             run_trial_capturing_events(env, Recorder(Arc::clone(&log)), cfg, "schedule");
@@ -3507,7 +3498,7 @@ mod tests {
         }
     }
 
-    impl Reporter for KeepsRunId {
+    impl RunSink for KeepsRunId {
         fn on_suite_start(&mut self, suite: &SuiteInfo) {
             self.told.lock().unwrap().run_id = Some(suite.run_id.clone());
         }
@@ -3516,10 +3507,10 @@ mod tests {
         fn wants_metrics(&self) -> bool {
             false
         }
-        fn on_trial_end(&mut self, trial: &TrialInfo, _: &TrialReport) {
+        fn on_trial_end(&mut self, trial: &TrialInfo, _: &TrialSummary) {
             self.told.lock().unwrap().ended.push(trial.key);
         }
-        fn on_suite_end(&mut self, _: &BenchmarkReport) {}
+        fn on_suite_end(&mut self, _: &SuiteSummary) {}
     }
 
     fn is_run_id(id: &str) -> bool {
@@ -3623,7 +3614,7 @@ mod tests {
     use rlevo_core::environment::SnapshotMetadata;
     use rlevo_core::render::{Primitive, Scene};
 
-    use crate::reporter::{Frame, MultiReporter};
+    use crate::sink::{Frame, MultiSink};
     use crate::suite::FrameSampling;
 
     /// One frame as a sink saw it.
@@ -3669,7 +3660,7 @@ mod tests {
         })
     }
 
-    impl Reporter for FrameSpy {
+    impl RunSink for FrameSpy {
         fn on_suite_start(&mut self, _: &SuiteInfo) {}
         fn on_trial_start(&mut self, _: &TrialInfo) {}
         fn on_episode(&mut self, _: &TrialInfo, _: &EpisodeSummary) {}
@@ -3693,8 +3684,8 @@ mod tests {
         fn wants_frames(&self) -> bool {
             self.wants
         }
-        fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialReport) {}
-        fn on_suite_end(&mut self, _: &BenchmarkReport) {}
+        fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialSummary) {}
+        fn on_suite_end(&mut self, _: &SuiteSummary) {}
     }
 
     fn small(n: usize) -> f64 {
@@ -3720,7 +3711,7 @@ mod tests {
         suite: &Suite<StubEnv>,
         cfg: EvaluatorConfig,
         wants: bool,
-    ) -> (BenchmarkReport, Vec<SeenFrame>) {
+    ) -> (SuiteSummary, Vec<SeenFrame>) {
         let (mut spy, frames) = FrameSpy::new(wants);
         let report = Evaluator::new(cfg).run_suite(suite, |_| StubAgent, &mut spy);
         let frames = frames.lock().unwrap().clone();
@@ -3861,16 +3852,16 @@ mod tests {
         assert_eq!(frames, Vec::<SeenFrame>::new(), "no scene, no frames");
     }
 
-    /// `MultiReporter` wants frames when one of its sinks does, and hands
+    /// `MultiSink` wants frames when one of its sinks does, and hands
     /// them only to that one.
     #[test]
-    fn a_multi_reporter_forwards_frames_to_the_sinks_that_want_them() {
+    fn a_multi_sink_forwards_frames_to_the_sinks_that_want_them() {
         let suite = Suite::new("s")
             .with_env("e", |_| StubEnv::new(2))
             .with_scene(stub_scene);
         let (keen, keen_log) = FrameSpy::new(true);
         let (indifferent, indifferent_log) = FrameSpy::new(false);
-        let mut multi = MultiReporter::new(vec![Box::new(indifferent), Box::new(keen)]);
+        let mut multi = MultiSink::new(vec![Box::new(indifferent), Box::new(keen)]);
         assert!(multi.wants_frames());
         Evaluator::new(frames_cfg(1, 0, 1)).run_suite(&suite, |_| StubAgent, &mut multi);
         assert_eq!(keen_log.lock().unwrap().len(), 3);
@@ -3878,7 +3869,7 @@ mod tests {
 
         let (a, _) = FrameSpy::new(false);
         let (b, _) = FrameSpy::new(false);
-        assert!(!MultiReporter::new(vec![Box::new(a), Box::new(b)]).wants_frames());
+        assert!(!MultiSink::new(vec![Box::new(a), Box::new(b)]).wants_frames());
     }
 
     /// Frames change nothing the trial reports.
@@ -3889,7 +3880,7 @@ mod tests {
             .with_env("e", |_| StubEnv::new(4))
             .with_scene(stub_scene)
             .with_frames(FrameSampling::default().with_training());
-        let summary = |report: &BenchmarkReport| {
+        let summary = |report: &SuiteSummary| {
             report
                 .trials
                 .iter()

@@ -6,7 +6,7 @@ use rlevo_core::base::{Action, Observation};
 use rlevo_core::environment::{Environment, EnvironmentError, Snapshot};
 use rlevo_core::reward::ScalarReward;
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo_harness::reporter::logging::LoggingReporter;
+use rlevo_harness::sink::logging::LoggingSink;
 use rlevo_harness::suite::Suite;
 
 /// Deterministic toy env: reward = action + offset, terminates after 3 steps.
@@ -104,18 +104,18 @@ fn runs_suite_and_collects_trials() {
         .with_env("toy-a", ToyEnv::with_seed)
         .with_env("toy-b", ToyEnv::with_seed);
     let evaluator = Evaluator::new(cfg);
-    let mut reporter = LoggingReporter::new();
-    let report = evaluator.run_suite(&suite, |_seed| ConstAgent { value: 1.0 }, &mut reporter);
+    let mut sink = LoggingSink::new();
+    let summary = evaluator.run_suite(&suite, |_seed| ConstAgent { value: 1.0 }, &mut sink);
 
-    assert_eq!(report.trials.len(), 4); // 2 envs * 2 trials
-    assert!(report.trials.iter().all(|t| !t.errored));
+    assert_eq!(summary.trials.len(), 4); // 2 envs * 2 trials
+    assert!(summary.trials.iter().all(|t| !t.errored));
     // Each trial ran 4 episodes * 3 steps = 12 steps.
-    for t in &report.trials {
+    for t in &summary.trials {
         assert_eq!(t.episodes.len(), 4);
         assert!(t.scalars.contains_key("return/mean"));
         assert!(t.scalars.contains_key("success_rate"));
     }
-    assert!(!report.in_progress);
+    assert!(!summary.in_progress);
 }
 
 /// Confirms two runs with identical seeds produce bit-equal scalars, excluding wall-clock metrics.
@@ -125,10 +125,10 @@ fn determinism_same_seed_same_metrics() {
     let suite: Suite<ToyEnv> = Suite::new("toy").with_env("toy", ToyEnv::with_seed);
     let evaluator = Evaluator::new(cfg);
 
-    let mut r1 = LoggingReporter::new();
-    let mut r2 = LoggingReporter::new();
-    let a = evaluator.run_suite(&suite, |_s| ConstAgent { value: 2.0 }, &mut r1);
-    let b = evaluator.run_suite(&suite, |_s| ConstAgent { value: 2.0 }, &mut r2);
+    let mut s1 = LoggingSink::new();
+    let mut s2 = LoggingSink::new();
+    let a = evaluator.run_suite(&suite, |_s| ConstAgent { value: 2.0 }, &mut s1);
+    let b = evaluator.run_suite(&suite, |_s| ConstAgent { value: 2.0 }, &mut s2);
 
     assert_eq!(a.trials.len(), b.trials.len());
     for (ta, tb) in a.trials.iter().zip(&b.trials) {
@@ -164,13 +164,13 @@ fn panicking_trial_does_not_abort_suite() {
     };
     let suite: Suite<ToyEnv> = Suite::new("panic").with_env("toy", ToyEnv::with_seed);
     let evaluator = Evaluator::new(cfg);
-    let mut reporter = LoggingReporter::new();
-    let report = evaluator.run_suite(&suite, |_s| PanicAgent, &mut reporter);
+    let mut sink = LoggingSink::new();
+    let summary = evaluator.run_suite(&suite, |_s| PanicAgent, &mut sink);
 
-    assert_eq!(report.trials.len(), 1);
-    assert!(report.trials[0].errored);
+    assert_eq!(summary.trials.len(), 1);
+    assert!(summary.trials[0].errored);
     assert!(
-        report.trials[0]
+        summary.trials[0]
             .error_message
             .as_deref()
             .unwrap()

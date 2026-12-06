@@ -21,8 +21,8 @@ use rlevo_evolution::{
 };
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo_harness::metrics::{GENERATIONS, WALL_CLOCK_SECONDS};
-use rlevo_harness::report::BenchmarkReport;
-use rlevo_harness::reporter::logging::LoggingReporter;
+use rlevo_harness::sink::logging::LoggingSink;
+use rlevo_harness::summary::SuiteSummary;
 
 const GENS: usize = 12;
 const XOR_INPUTS: [f32; 8] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
@@ -157,8 +157,8 @@ fn nas_loop(seed: u64) -> EvolutionaryLoop<ArchNasStrategy, ArchNasFitnessFn> {
 }
 
 /// Each trial's scalars, the wall clock aside, for a bit-for-bit comparison.
-fn scalars(report: &BenchmarkReport) -> Vec<BTreeMap<String, u64>> {
-    report
+fn scalars(summary: &SuiteSummary) -> Vec<BTreeMap<String, u64>> {
+    summary
         .trials
         .iter()
         .map(|t| {
@@ -188,7 +188,7 @@ fn neat_runs_through_run_trials_and_repeats() {
             |_key, seed, _agent_seed| GenerationTrial {
                 probe: neat_loop(seed),
             },
-            &mut LoggingReporter::new(),
+            &mut LoggingSink::new(),
         )
     };
     let first = suite();
@@ -214,7 +214,7 @@ fn arch_nas_runs_through_run_trials_as_a_cost_and_repeats() {
             |_key, seed, _agent_seed| GenerationTrial {
                 probe: nas_loop(seed),
             },
-            &mut LoggingReporter::new(),
+            &mut LoggingSink::new(),
         )
     };
     let first = suite();

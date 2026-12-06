@@ -5,10 +5,9 @@
 //! `PixelGridState::project`. This example walks the optimal 8-step path to the goal and, at each step,
 //! prints:
 //!
-//! - the latent `(agent, goal)` indices (the rank-1 state),
-//! - the projected image's rank and shape (the rank-3 observation), and
-//! - a glyph-redundant ASCII frame (`@` agent, `*` goal) — legible without
-//!   color, so the agent/goal distinction never relies on hue alone.
+//! - the latent `(agent, goal)` cell indices and `(row, col)` coordinates (the rank-1 state),
+//! - the projected image's rank, shape, and pixel count (the rank-3 observation), and
+//! - the termination reward once the agent reaches the goal.
 //!
 //! Run with:
 //!
@@ -19,7 +18,7 @@
 use rlevo_core::base::Observation;
 use rlevo_core::environment::Environment;
 use rlevo_environments::pixel_grid::{
-    PixelGridAction, PixelGridConfig, PixelGridEnv, PixelObservation,
+    GRID_SIDE, PixelGridAction, PixelGridConfig, PixelGridEnv, PixelObservation,
 };
 
 /// Optimal path for the default fixed layout: agent at cell 0 (top-left),
@@ -35,6 +34,11 @@ const SCRIPT: [PixelGridAction; 8] = [
     PixelGridAction::Right,
 ];
 
+const fn coords(cell: u32) -> (usize, usize) {
+    let idx = cell as usize;
+    (idx / GRID_SIDE, idx % GRID_SIDE)
+}
+
 fn main() {
     let shape = <PixelObservation as Observation>::SHAPE;
     println!(
@@ -43,32 +47,35 @@ fn main() {
         shape,
     );
 
-    let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false), false)
-        .expect("valid config");
+    let mut env =
+        PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false)).expect("valid config");
     let snap = env.reset().expect("reset");
 
+    let agent = env.state().agent();
+    let goal = env.state().goal();
     println!(
-        "\ninitial state — latent (agent={}, goal={})",
-        env.state().agent(),
-        env.state().goal()
+        "\ninitial state — latent (agent={agent} {:?}, goal={goal} {:?})",
+        coords(agent),
+        coords(goal),
     );
     println!(
         "projected image: {} pixels (= {:?})",
         snap.observation.pixels().len(),
         shape
     );
-    println!("{}", env.state().render_ascii());
 
     for (i, action) in SCRIPT.iter().enumerate() {
         let snap = env.step(*action).expect("step");
+        let agent = env.state().agent();
+        let goal = env.state().goal();
         println!(
-            "step {:>2} action={action:?} — latent (agent={}, goal={}), image {} pixels",
+            "step {:>2} action={action:?} — latent (agent={agent} {:?}, goal={goal} {:?}), image {} pixels (= {:?})",
             i + 1,
-            env.state().agent(),
-            env.state().goal(),
+            coords(agent),
+            coords(goal),
             snap.observation.pixels().len(),
+            shape,
         );
-        println!("{}", env.state().render_ascii());
         if snap.status.is_done() {
             let reward = f32::from(snap.reward);
             println!("terminated after {} steps with reward = {reward:.4}", i + 1);

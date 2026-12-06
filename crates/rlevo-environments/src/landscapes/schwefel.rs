@@ -19,6 +19,7 @@
 // The certified literature value carries more decimal digits than f64 stores;
 // we keep the published constant verbatim (spec principle: precise constants,
 // not rounded approximations) and silence the precision lint accordingly.
+#[cfg(test)]
 #[allow(clippy::excessive_precision)]
 const X_OPT: f64 = 420.968_746_359_982_025;
 /// Per-dimension contribution to the optimum, `$|f(x^*)| / n$`, at full precision.
@@ -31,7 +32,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Schwefel function evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Schwefel {
     /// Number of input dimensions.
     dim: usize,
@@ -63,22 +64,6 @@ impl Schwefel {
     pub const fn bounds(&self) -> (f64, f64) {
         (-500.0, 500.0)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// Coordinates beyond the first two are fixed at the per-dimension optimum
-    /// `$x_i^* = 420.9687\ldots$`, not `0.0`, so the rendered slice shows the global
-    /// basin rather than a cross-section through the deceptive near-zero region.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        let mut p = vec![X_OPT; self.dim];
-        if !p.is_empty() {
-            p[0] = x;
-        }
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for Schwefel {
@@ -91,28 +76,6 @@ impl Landscape for Schwefel {
         assert_eq!(x.len(), self.dim, "input dimension mismatch");
         // `x_i.abs().sqrt()` is well-defined for all finite x_i.
         -x.iter().map(|xi| xi * xi.abs().sqrt().sin()).sum::<f64>()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Schwefel {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Schwefel",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Schwefel",
-        )
     }
 }
 
@@ -158,44 +121,5 @@ mod tests {
         let s = Schwefel::new(2).expect("dim >= 1");
         assert_relative_eq!(s.evaluate(&[0.0, 0.0]), 0.0, epsilon = 1e-12);
         assert!(s.evaluate(&[0.0, 0.0]) > s.evaluate(&[X_OPT, X_OPT]));
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let s = Schwefel::new(2).expect("dim >= 1");
-        let plain_no_trailing: String = s.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(s.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let s = Schwefel::new(2).expect("dim >= 1");
-        let styled = s.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Schwefel")
-            .expect("Schwefel label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let s = Schwefel::new(2).expect("dim >= 1");
-        for line in s.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

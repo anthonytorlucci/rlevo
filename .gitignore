@@ -19,6 +19,7 @@ target
 .scratchpad
 .env
 .claude
+.agents
 # CLAUDE.md is committed (public guidance); local-only overrides are not:
 CLAUDE.local.md
 
@@ -30,6 +31,3 @@ docs/.private/
 
 # personal DRY scripts
 scripts/
-
-# graphify
-graphify-out

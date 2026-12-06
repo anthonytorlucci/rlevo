@@ -40,7 +40,7 @@ rand_distr = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 tempfile = "3"
-# The harness examples install a subscriber so `LoggingReporter`'s `tracing`
+# The harness examples install a subscriber so `LoggingSink`'s `tracing`
 # events reach the terminal.
 tracing-subscriber = { workspace = true }
 
@@ -58,12 +58,6 @@ wgpu = ["burn/default", "burn/wgpu", "burn/autodiff"]
 box2d = ["rlevo-environments/box2d"]
 # MuJoCo-inspired locomotion environments via Rapier3D
 locomotion = ["rlevo-environments/locomotion"]
-# Post-run product (ADR-0013): recording + static-HTML report. `report` pulls
-# `record` transitively in rlevo-harness; `rlevo-environments/record` adds
-# the per-family `RecordedEnvFamily` impls. No separate `viz-record` — the
-# umbrella forwards products, not their parts (ADR-0013, Decision 5), and
-# this is the one product since the live TUI was deleted (ADR 0096).
-viz-report = ["rlevo-harness/report", "rlevo-environments/record"]
 
 [lints]
 workspace = true
@@ -233,13 +227,6 @@ name = "pendulum_rl"
 path = "benches/pendulum_rl.rs"
 harness = false
 
-# End-to-end record → report pipeline smoke test (formerly the
-# `report_cartpole*` random-policy examples). Gated on the report stack.
-[[test]]
-name = "cartpole_report_smoke"
-path = "tests/cartpole_report_smoke.rs"
-required-features = ["viz-report"]
-
 [[test]]
 name = "c51_integration"
 path = "tests/c51_integration.rs"
@@ -277,9 +264,8 @@ name = "rastrigin_run_suite"
 path = "tests/rastrigin_run_suite.rs"
 
 [[test]]
-name = "recording_episode_count"
-path = "tests/recording_episode_count.rs"
-required-features = ["viz-report"]
+name = "sink_episode_count"
+path = "tests/sink_episode_count.rs"
 
 [[test]]
 name = "sac_integration"

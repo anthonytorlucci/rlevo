@@ -113,35 +113,12 @@ Every random draw an agent makes comes from the `rng` the driver passes, so a se
 
 ### `render` — Rendering Abstractions
 
-The rendering surface feeds the post-run visualisation product (ADRs 0013, 0096): a static-HTML report that replays env state from structured payloads. `rlevo-core` ships zero terminal-side dependencies — the rendering of frames and payloads into HTML lives downstream in `rlevo-benchmarks-report-client`.
-
-**`ascii` — optional text rendering**
+The rendering surface defines pure-data scene abstractions with zero visualisation dependencies — drawing and viewer integration live downstream (for example in `rlevo-rerun`).
 
 | Item | Description |
 |---|---|
-| `AsciiRenderable` | Optional debug helper (not a library invariant, per ADR 0013): a grep-friendly text dump for logs, snapshot tests, and the report's legacy `<pre>` fallback |
-
-**`styled` — colour-aware projection** (the report tier renders `StyledFrame`s)
-
-| Item | Description |
-|---|---|
-| `StyledFrame` / `StyledLine` / `StyledSpan` | A small, terminal-shaped vocabulary for styled text output |
-| `SpanStyle` | Foreground/background `Color` plus a `Modifier` set |
-| `Color` | ANSI colour enum: the 16-colour palette plus `Indexed(u8)` 256-colour entries |
-| `Modifier` | Bitset of `BOLD` / `REVERSED` / `UNDERLINED` / … hints |
-
-**`palette` — semantic colours.** Project-wide named colour constants, each paired with a `*_MODIFIER` companion so meaning is never carried by hue alone (accessibility contract — see the `palette` module docs on hue-redundant signalling).
-
-**`payload` — per-family structured snapshots** (the report tier's rich view). Pure-data snapshot types plus an opt-in `*PayloadSource` trait per family; envs that don't implement one fall back to the ASCII payload.
-
-| Family | Snapshot type | Opt-in source trait |
-|---|---|---|
-| Landscapes | `Landscape2DSnapshot` (`Point2`) | none: a landscape is not an environment |
-| Box2D | `Box2dSnapshot` (`RigidBody2D`, `BodyKind`) | `Box2dPayloadSource` |
-| Locomotion | `Locomotion2DSnapshot` | `Locomotion2DPayloadSource` |
-| Grid | `GridSnapshot` (`GridTile`, `GridDir`, `GridColor`, `GridDoorState`, `GridAgentMarker`) | `GridPayloadSource` |
-| Tabular | `TabularSnapshot` (`TabularGrid`, `TabularCell`, `TabularMarker`, `TabularLayout`, `CardTable`) | `TabularPayloadSource` |
-| Classic 2D | `Classic2DSnapshot` (`Classic2DBody`, `Classic2DRole`) | `Classic2DPayloadSource` |
+| `Scene` | A frame as named parts of 2-D geometry (`Point2`, `Rect`, line strips, `Image`, and named scalars), `+y` up, with no colour or styling |
+| `SceneSource` | Opt-in trait an environment implements via `&self` so a harness `Suite::with_scene` can sample frames |
 
 ## Design Principles
 

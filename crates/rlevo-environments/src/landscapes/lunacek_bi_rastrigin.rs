@@ -36,7 +36,7 @@ const D: f64 = 1.0;
 /// `const fn` constructor. Both are total only because [`new`](Self::new) rejects `dim < 2`: `s` is
 /// non-positive below `n = 2`, which would send `$\mu_2$` through the square root of a negative
 /// number.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct LunacekBiRastrigin {
     /// Number of input dimensions. Always `$\geq 2$` — enforced by [`LunacekBiRastrigin::new`].
     dim: usize,
@@ -93,21 +93,6 @@ impl LunacekBiRastrigin {
     pub const fn bounds(&self) -> (f64, f64) {
         (-5.12, 5.12)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// Coordinates beyond the first two are fixed at `$\mu_1 = 2.5$` (the optimum) so
-    /// the rendered slice passes through the global funnel.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        let mut p = vec![MU1; self.dim];
-        if !p.is_empty() {
-            p[0] = x;
-        }
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for LunacekBiRastrigin {
@@ -131,28 +116,6 @@ impl Landscape for LunacekBiRastrigin {
             .sum::<f64>();
 
         funnel1.min(funnel2) + 10.0 * rastrigin
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for LunacekBiRastrigin {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "LunacekBiRastrigin",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "LunacekBiRastrigin",
-        )
     }
 }
 
@@ -228,44 +191,5 @@ mod tests {
     #[test]
     fn dim_accessor_reports_configured_dim() {
         assert_eq!(LunacekBiRastrigin::new(7).expect("dim >= 2").dim(), 7);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let f = LunacekBiRastrigin::new(2).expect("dim >= 2");
-        let plain_no_trailing: String = f.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(f.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let f = LunacekBiRastrigin::new(2).expect("dim >= 2");
-        let styled = f.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "LunacekBiRastrigin")
-            .expect("LunacekBiRastrigin label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let f = LunacekBiRastrigin::new(2).expect("dim >= 2");
-        for line in f.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

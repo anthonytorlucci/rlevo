@@ -100,7 +100,7 @@ fn scalar(name: &str, value: f64) -> Metric {
 ///
 /// Each name is the [`StrategyMetrics`] constant beside the value's accessor.
 /// The `ea/` prefix keeps a generation trial's scalars apart from the episodic
-/// names (`return/mean`, `episode_length/mean`, …) in the same `TrialReport`
+/// names (`return/mean`, `episode_length/mean`, …) in the same `TrialSummary`
 /// metric maps.
 #[allow(clippy::cast_precision_loss)]
 fn strategy_metrics(m: &StrategyMetrics) -> Vec<Metric> {

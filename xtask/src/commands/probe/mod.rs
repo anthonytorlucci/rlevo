@@ -170,22 +170,9 @@ struct ContractFile {
     file: &'static str,
 }
 
-/// What a green BYOE-1 walk does not yet show.
-const BYOE1_NOTE: &str = "BYOE-1 does not end at the harness run: recording the run and \
-                          rendering a report are not walked yet";
-
 /// What a green BYOE-2 walk does not yet show.
-const BYOE2_NOTE: &str = "BYOE-2 does not end at the harness run: recording the population \
-                          and drawing the landscape are not walked yet";
-
-/// What a green BYOA-1a walk does not yet show.
-const BYOA1A_NOTE: &str = "BYOA-1a does not end at the baseline: recording the run, the \
-                           learner's own metrics in the record, and showing that two \
-                           submissions faced one task are not walked yet";
-
-/// What a green BYOA-1b walk does not yet show.
-const BYOA1B_NOTE: &str = "BYOA-1b does not end at the determinism check: recording the run \
-                           and showing that two submissions faced one task are not walked yet";
+const BYOE2_NOTE: &str = "BYOE-2 step 7 streams the generation run and population fan to Rerun; \
+                          drawing the 2-D landscape as a 3-D heightfield Scene is not walked yet";
 
 /// What a green template walk does not yet show.
 const TEMPLATE_NOTE: &str = "the seam is rendered by xtask, not by cargo-generate itself, and its \
@@ -206,7 +193,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOE1,
             contract: Some("src/thermostat.rs"),
         },
-        note: Some(BYOE1_NOTE),
+        note: None,
     },
     // The same walk over what the thermostat does not cover: a rank-2
     // observation, a bounded continuous action, and an
@@ -218,7 +205,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOE1,
             contract: Some("src/tank_farm.rs"),
         },
-        note: Some(BYOE1_NOTE),
+        note: None,
     },
     // A landscape author: a cost surface of their own, run through a shipped
     // strategy. Like an environment, the landscape needs the contract crate
@@ -241,7 +228,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOA1A,
             contract: None,
         },
-        note: Some(BYOA1A_NOTE),
+        note: None,
     },
     // An optimiser author: a strategy of their own, and a control that never
     // moves, on a shipped landscape.
@@ -252,7 +239,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOA1B,
             contract: None,
         },
-        note: Some(BYOA1B_NOTE),
+        note: None,
     },
     // A learner: the README's Quick Start, pasted into a new crate. The
     // README's and the crate docs' `rlevo` lines must name this release.
@@ -542,7 +529,12 @@ fn attempt(
         Kind::Listing { listing, .. } => Some(listing::read(&workspace.root, listing)?),
         _ => None,
     };
+    let decoy_head = stage::init_decoy_repo(run_dir)?;
     let stage = stage::stage(workspace, run_dir)?;
+    let probe_env = stage::ProbeEnv {
+        decoy_head,
+        packaged_vcs: stage::packaged_harness_vcs(&stage)?,
+    };
     let probe_dir = run_dir.join("probe");
     let target_dir = run_dir.join("target");
 
@@ -564,7 +556,7 @@ fn attempt(
             &templates.join(probe.name),
             &probe_dir,
             &stage,
-            &workspace.version,
+            workspace.versions(),
             &sources,
         )?;
     }
@@ -585,6 +577,8 @@ fn attempt(
             resolved.unreached.join(", "),
         ));
     }
+    facts.push(("decoy HEAD", probe_env.decoy_head.clone()));
+    facts.push(("packaged harness VCS", probe_env.packaged_vcs_fact()));
     facts.push(("toolchain", stage::toolchain(&probe_dir)));
 
     let (walk, contract, sentinel) = match &probe.kind {
@@ -608,6 +602,7 @@ fn attempt(
         &target_dir,
         probe.name,
         &resolved,
+        &probe_env,
         contract,
         sentinel,
     )?;
@@ -800,7 +795,13 @@ mod tests {
         steps[1].1 = fail();
         steps[3].1 = fail();
         let (lines, verdict) = walk_report(&walk::BYOE1, &outcomes(&steps));
-        assert_eq!(verdict, Verdict::FailsAt { step: 4, of: 6 });
+        assert_eq!(
+            verdict,
+            Verdict::FailsAt {
+                step: 4,
+                of: walk::BYOE1.steps.len()
+            }
+        );
         assert_eq!(lines.len(), 4);
         assert!(!verdict.is_green());
     }
@@ -810,7 +811,13 @@ mod tests {
         let mut steps = all_pass();
         steps.truncate(4);
         let (lines, verdict) = walk_report(&walk::BYOE1, &outcomes(&steps));
-        assert_eq!(verdict, Verdict::FailsAt { step: 5, of: 6 });
+        assert_eq!(
+            verdict,
+            Verdict::FailsAt {
+                step: 5,
+                of: walk::BYOE1.steps.len()
+            }
+        );
         assert_eq!(
             lines.last().map(String::as_str),
             Some("BYOE-STEP 5 FAIL implement-agent :: the walk did not reach this step")
@@ -840,10 +847,14 @@ mod tests {
             };
             let labels: Vec<&str> = walk.steps.iter().map(|step| step.label).collect();
             assert_eq!(labels[..2], ["scaffold", "add-deps"], "{}", probe.name);
+            assert_eq!(walk.allowed_deps.first(), Some(&"rlevo"), "{}", probe.name);
             assert_eq!(walk.levels[0].feature, None, "{}", probe.name);
             for level in walk.levels {
                 assert!(labels.contains(&level.step), "{}", probe.name);
                 for label in level.reports {
+                    assert!(labels.contains(label), "{}", probe.name);
+                }
+                for label in level.verifies {
                     assert!(labels.contains(label), "{}", probe.name);
                 }
             }

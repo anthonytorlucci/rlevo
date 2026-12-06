@@ -18,11 +18,6 @@
 //!   a rank-3 RGB image
 //! - [`toy_text`]: Tabular RL environments (Blackjack, Taxi, `CliffWalking`, `FrozenLake`)
 //! - [`wrappers`]: Environment wrappers (`TimeLimit`)
-//! - [`render`]: Re-exports of the render surface defined in `rlevo-core`.
-//!   Every environment with a picture implements
-//!   [`SceneSource`](rlevo_core::render::SceneSource), so a harness suite can
-//!   draw it; only `InvertedDoublePendulum`, `Swimmer`, `Reacher` and `PixelGridEnv`
-//!   do not
 //! - [`box2d`]: Box2D-style physics environments (`BipedalWalker`,
 //!   `LunarLanderDiscrete`, `LunarLanderContinuous`, `CarRacing`)
 //! - [`locomotion`]: MuJoCo-inspired locomotion environments via `Rapier3D`
@@ -63,7 +58,6 @@
 pub mod landscapes {
     pub mod ackley;
     pub mod rastrigin;
-    pub mod render;
     pub mod sphere;
 
     // Tier 1 — scalable n-D landscapes.
@@ -92,8 +86,6 @@ pub mod landscapes {
     pub mod rosenbrock_flat;
     pub mod trefethen;
 }
-#[cfg(feature = "record")]
-pub mod bench;
 pub mod box2d;
 pub mod classic;
 pub mod direction;
@@ -116,6 +108,5 @@ pub mod games {
 pub mod grids;
 pub mod locomotion;
 pub mod pixel_grid;
-pub mod render;
 pub mod toy_text;
 pub mod wrappers;

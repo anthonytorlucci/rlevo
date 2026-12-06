@@ -11,7 +11,7 @@
 use burn::tensor::Device;
 use rlevo_core::evaluation::GenerationProbe;
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
-use rlevo_harness::reporter::logging::LoggingReporter;
+use rlevo_harness::sink::logging::LoggingSink;
 
 use rlevo_core::objective::ObjectiveSense;
 use rlevo_environments::landscapes::ackley::Ackley;
@@ -81,16 +81,16 @@ where
 {
     let cfg = cfg();
     let evaluator = Evaluator::new(cfg);
-    let mut reporter = LoggingReporter::new();
-    let report = evaluator.run_trials(
+    let mut sink = LoggingSink::new();
+    let summary = evaluator.run_trials(
         suite_name,
         &[env_name.into()],
         |_key, env_seed, _agent_seed| GenerationTrial {
             probe: factory(env_seed),
         },
-        &mut reporter,
+        &mut sink,
     );
-    let bests: Vec<f64> = report
+    let bests: Vec<f64> = summary
         .trials
         .iter()
         .map(|t| {

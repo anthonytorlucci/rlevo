@@ -28,7 +28,7 @@ use rlevo_core::fitness::Landscape;
 // non-differentiable at zero crossings of sin(x1)*sin(x2) (the cross ridges)
 
 /// Cross-in-Tray function (strictly 2-D).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct CrossInTray;
 
 impl CrossInTray {
@@ -43,11 +43,6 @@ impl CrossInTray {
     #[must_use]
     pub const fn bounds(&self) -> (f64, f64) {
         (-15.0, 15.0)
-    }
-
-    /// 2D projection used by the renderer — the exact surface for a 2-D function.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        self.evaluate(&[x, y])
     }
 }
 
@@ -69,28 +64,6 @@ impl Landscape for CrossInTray {
 impl Default for CrossInTray {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for CrossInTray {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "CrossInTray",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "CrossInTray",
-        )
     }
 }
 
@@ -206,44 +179,5 @@ mod tests {
             v.is_finite(),
             "value must be finite at the domain corner, got {v}"
         );
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let c = CrossInTray::new();
-        let plain_no_trailing: String = c.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(c.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let c = CrossInTray::new();
-        let styled = c.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "CrossInTray")
-            .expect("CrossInTray label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let c = CrossInTray::new();
-        for line in c.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

@@ -7,7 +7,7 @@
 //! - [`rl`] — deep RL algorithms: DQN, C51, QR-DQN, PPO, PPG, DDPG, TD3, SAC (and the replay and metrics modules they consume)
 //! - [`evo`] — evolutionary algorithms: GA, ES, CMA-ES, DE, EP, GP, swarm metaheuristics, EDAs, memetic, neuroevolution, co-evolution
 //! - [`hybrid`] — combined evolutionary + RL strategies
-//! - [`harness`] — the evaluation harness: `Suite`, `Evaluator`, metrics and reporters
+//! - [`harness`] — the evaluation harness: `Suite`, `Evaluator`, metrics and sinks
 //!
 //! # Quick Start
 //!
@@ -125,7 +125,8 @@ pub use rlevo_evolution as evo;
 /// [`Evaluator::run_suite`](harness::evaluator::Evaluator::run_suite).
 ///
 /// Always present. It is the harness at its default features, which link no
-/// report dependency; this crate's `viz-report` feature turns it on.
+/// visualization dependency; add `rlevo-rerun` alongside `rlevo` for `.rrd`
+/// recordings.
 pub use rlevo_harness as harness;
 pub use rlevo_hybrid as hybrid;
 pub use rlevo_reinforcement_learning as rl;

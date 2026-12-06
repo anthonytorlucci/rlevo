@@ -65,7 +65,6 @@ use rlevo_core::config::{ConfigError, Validate};
 use rlevo_core::objective::ObjectiveSense;
 
 use crate::fitness::BatchFitnessFn;
-use crate::observer::{PopulationSnapshot, SharedPopulationObserver};
 
 /// Central evolutionary-strategy abstraction.
 ///
@@ -590,43 +589,6 @@ fn five_numbers(sorted: &[f32]) -> [f32; 5] {
     [whisker_lo, q25, median, q75, whisker_hi].map(|v| v as f32)
 }
 
-/// Builds a per-generation [`PopulationSnapshot`] from a host-side fitness
-/// vector, or `None` when the vector is empty.
-///
-/// `fitnesses` is in **natural (user-sense)** space: the best individual is the
-/// smallest value for a [`Minimize`](ObjectiveSense::Minimize) objective and the
-/// largest for [`Maximize`](ObjectiveSense::Maximize). Returning `None` on an
-/// empty vector guards against emitting an out-of-range `best_index` (the fold
-/// would otherwise default to `0`, indexing into a zero-length slice).
-fn build_population_snapshot(
-    generation: u32,
-    fitnesses: Vec<f32>,
-    sense: ObjectiveSense,
-) -> Option<PopulationSnapshot> {
-    if fitnesses.is_empty() {
-        return None;
-    }
-    let best_index = fitnesses
-        .iter()
-        .enumerate()
-        .reduce(|best, cur| {
-            let better = match sense {
-                ObjectiveSense::Minimize => cur.1 < best.1,
-                ObjectiveSense::Maximize => cur.1 > best.1,
-            };
-            if better { cur } else { best }
-        })
-        .map_or(0, |(i, _)| u32::try_from(i).unwrap_or(0));
-    Some(PopulationSnapshot {
-        generation,
-        fitnesses,
-        diversity: None,
-        best_index,
-        best_genome_digest: None,
-        parents_of_best: Vec::new(),
-    })
-}
-
 /// Runs a [`Strategy`] against a [`BatchFitnessFn`], one generation per call.
 ///
 /// A [`Strategy`] is stateless. It proposes a population
@@ -785,7 +747,6 @@ where
     generation: usize,
     max_generations: usize,
     latest_metrics: Option<StrategyMetrics>,
-    observer: Option<SharedPopulationObserver>,
 }
 
 impl<S, F> Debug for EvolutionaryLoop<S, F>
@@ -853,27 +814,7 @@ where
             generation: 0,
             max_generations,
             latest_metrics: None,
-            observer: None,
         })
-    }
-
-    /// Attach a per-generation [`PopulationObserver`].
-    ///
-    /// The observer is called once per [`step`](Self::step) call, after the
-    /// canonical `tracing::info!("evolution generation", …)` event. It
-    /// receives a [`PopulationSnapshot`]
-    /// carrying the full per-individual fitness vector for the completed
-    /// generation. The intended consumer is a benchmark-tier recording sink
-    /// that persists population-level data alongside the scalar metric stream.
-    ///
-    /// Attaching an observer adds one device→host transfer of the fitness
-    /// tensor per generation; runs without an observer pay nothing.
-    ///
-    /// [`PopulationObserver`]: crate::observer::PopulationObserver
-    #[must_use]
-    pub fn with_observer(mut self, observer: SharedPopulationObserver) -> Self {
-        self.observer = Some(observer);
-        self
     }
 
     /// Snapshot of the most recent generation's metrics, if any.
@@ -1002,16 +943,6 @@ where
         // fitness fn, so the ctor and the adapter can never disagree).
         let sense = self.fitness_fn.sense();
         let fitness_natural = self.fitness_fn.evaluate_batch(&population, &self.device);
-        // Mirror the NATURAL fitness tensor to host only if someone's actually
-        // listening — the device→host transfer is the expensive part. The
-        // observer records natural (user-sense) per-individual fitness.
-        let snapshot_fitness: Option<Vec<f32>> = self.observer.as_ref().map(|_| {
-            fitness_natural
-                .clone()
-                .into_data()
-                .try_into_vec::<f32>()
-                .expect("fitness tensor must be readable as f32")
-        });
         // Canonicalise into the engine's maximise-native space: a `Minimize`
         // objective is negated (one device op), a `Maximize` one passes through.
         let fitness_canon = match sense {
@@ -1040,12 +971,8 @@ where
         // user space — a `Minimize` landscape's `best_fitness` is its natural
         // cost (Sphere → 0).
         let metrics = metrics_canon.in_sense(sense);
-        // Structured per-generation event. Picked up by the
-        // canonical-metric registry (`rlevo-metrics-registry`'s
-        // `CANONICAL_METRICS`) so the recording layer stores the fitness
-        // curve without coupling this crate to the harness. Field names
-        // match the registry verbatim; renaming any of them requires a
-        // paired update on the registry side.
+        // Structured per-generation progress event for tracing subscribers.
+        // Formal metrics reach sinks through `GenerationProbe::emit_metrics`.
         tracing::info!(
             generation = metrics.generation,
             population_size = metrics.population_size,
@@ -1056,38 +983,6 @@ where
             broken_count = metrics.broken_count,
             "evolution generation",
         );
-        if let (Some(observer), Some(fitnesses)) = (self.observer.as_ref(), snapshot_fitness) {
-            let generation = u32::try_from(metrics.generation).unwrap_or(u32::MAX);
-            match build_population_snapshot(generation, fitnesses, sense) {
-                Some(snapshot) => {
-                    // Isolate the observer: a panicking third-party sink drops
-                    // this snapshot but must not abort an otherwise-healthy
-                    // optimization run. `SharedPopulationObserver` is backed by a
-                    // `parking_lot::Mutex` (no poisoning), so the guard drops
-                    // during unwind and the next generation re-locks cleanly.
-                    let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        observer.lock().on_population(snapshot);
-                    }));
-                    if dispatched.is_err() {
-                        tracing::warn!(
-                            generation,
-                            "population observer panicked; dropping snapshot and continuing",
-                        );
-                    }
-                }
-                None => {
-                    // An empty fitness vector means the device→host transfer at
-                    // `snapshot_fitness` yielded nothing (a masked conversion
-                    // failure). Surface it rather than emitting an out-of-range
-                    // `best_index` into a zero-length vector.
-                    tracing::warn!(
-                        generation,
-                        "empty population fitness vector; skipping observer snapshot \
-                         (device→host transfer likely failed)",
-                    );
-                }
-            }
-        }
         self.latest_metrics = Some(metrics);
     }
 }
@@ -1508,160 +1403,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_population_snapshot_empty_returns_none() {
-        assert!(build_population_snapshot(0, Vec::new(), ObjectiveSense::Minimize).is_none());
-    }
-
-    #[test]
-    fn build_population_snapshot_picks_best_for_sense() {
-        // Values: [0.3, 0.1, 0.9]. Minimize → best is the smallest (index 1);
-        // Maximize → best is the largest (index 2).
-        let min = build_population_snapshot(7, vec![0.3, 0.1, 0.9], ObjectiveSense::Minimize)
-            .expect("non-empty");
-        assert_eq!(min.best_index, 1);
-        assert_eq!(min.generation, 7);
-        let max = build_population_snapshot(7, vec![0.3, 0.1, 0.9], ObjectiveSense::Maximize)
-            .expect("non-empty");
-        assert_eq!(max.best_index, 2);
-    }
-
-    /// Per-individual fitness = `1.0 / (i + 1)` so the best (smallest)
-    /// is always at index `pop_size - 1` — a deterministic shape the
-    /// observer test can pin against.
-    struct RankedFitness;
-    impl BatchFitnessFn<Tensor<2>> for RankedFitness {
-        fn evaluate_batch(&mut self, population: &Tensor<2>, device: &Device) -> Tensor<1> {
-            let n = population.dims()[0];
-            #[allow(clippy::cast_precision_loss)]
-            let values: Vec<f32> = (0..n).map(|i| 1.0 / (i as f32 + 1.0)).collect();
-            let data = TensorData::new(values, [n]);
-            Tensor::<1>::from_data(data, device)
-        }
-
-        fn sense(&self) -> ObjectiveSense {
-            // Cost: the best (smallest) is the last index, which the observer
-            // test pins via the sense-aware `best_index`.
-            ObjectiveSense::Minimize
-        }
-    }
-
-    #[derive(Debug, Default)]
-    struct CountingObserver {
-        snapshots: Vec<PopulationSnapshot>,
-    }
-
-    impl crate::observer::PopulationObserver for CountingObserver {
-        fn on_population(&mut self, snapshot: PopulationSnapshot) {
-            self.snapshots.push(snapshot);
-        }
-    }
-
-    #[test]
-    fn loop_fires_observer_per_generation() {
-        use std::sync::Arc;
-
-        use parking_lot::Mutex;
-        let device = Device::flex();
-        let observer = Arc::new(Mutex::new(CountingObserver::default()));
-        let mut evo_loop = EvolutionaryLoop::new(
-            Constant,
-            Params {
-                pop_size: 5,
-                dim: 2,
-            },
-            RankedFitness,
-            1,
-            device,
-            3,
-        )
-        .expect("valid params")
-        .with_observer(observer.clone() as SharedPopulationObserver);
-        evo_loop.reset();
-        for _ in 0..3 {
-            evo_loop.step();
-        }
-        let guard = observer.lock();
-        assert_eq!(guard.snapshots.len(), 3);
-        // pop_size = 5, ranked fitness = [1/1, 1/2, 1/3, 1/4, 1/5]; best
-        // (smallest) is the last element.
-        assert_eq!(guard.snapshots[0].fitnesses.len(), 5);
-        assert_eq!(guard.snapshots[0].best_index, 4);
-        assert_eq!(guard.snapshots[2].generation, 3);
-        // M8.1 leaves these fields empty / None — see observer.rs docs.
-        assert!(guard.snapshots[0].diversity.is_none());
-        assert!(guard.snapshots[0].best_genome_digest.is_none());
-        assert!(
-            guard.snapshots[0].parents_of_best.is_empty(),
-            "guard.snapshots[0].parents_of_best must be empty, got {:?}",
-            guard.snapshots[0].parents_of_best
-        );
-    }
-
-    /// Observer whose callback always panics — used to prove the loop
-    /// isolates a misbehaving sink instead of aborting the run.
-    #[derive(Debug, Default)]
-    struct PanicObserver;
-
-    impl crate::observer::PopulationObserver for PanicObserver {
-        fn on_population(&mut self, _snapshot: PopulationSnapshot) {
-            panic!("observer intentionally panics");
-        }
-    }
-
-    #[test]
-    fn loop_survives_panicking_observer() {
-        use std::sync::Arc;
-
-        use parking_lot::Mutex;
-        let device = Device::flex();
-        let observer = Arc::new(Mutex::new(PanicObserver));
-        let mut evo_loop = EvolutionaryLoop::new(
-            Constant,
-            Params {
-                pop_size: 4,
-                dim: 2,
-            },
-            RankedFitness,
-            1,
-            device,
-            2,
-        )
-        .expect("valid params")
-        .with_observer(observer.clone() as SharedPopulationObserver);
-        evo_loop.reset();
-        // Each step's observer dispatch panics; the loop must swallow it and
-        // keep advancing generations to completion.
-        evo_loop.step();
-        assert!(!evo_loop.is_done());
-        evo_loop.step();
-        assert!(evo_loop.is_done());
-        assert_eq!(evo_loop.generation(), 2);
-    }
-
-    #[test]
-    fn loop_without_observer_skips_host_transfer() {
-        // Smoke: no observer attached → step() still works, no panic,
-        // no transfer cost. Observability is verified above; here we
-        // just want the no-observer path to remain functional.
-        let device = Device::flex();
-        let mut evo_loop = EvolutionaryLoop::new(
-            Constant,
-            Params {
-                pop_size: 3,
-                dim: 1,
-            },
-            RankedFitness,
-            1,
-            device,
-            1,
-        )
-        .expect("valid params");
-        evo_loop.reset();
-        evo_loop.step();
-        assert!(evo_loop.is_done());
-    }
-
     // ------------------------------------------------------------------
     // The population's spread: the five numbers of a box plot.
     // ------------------------------------------------------------------
@@ -1841,18 +1582,14 @@ mod tests {
         [lo, a, m, b, hi].map(|x| x as f32)
     }
 
-    /// Telemetry row 30, through a real loop in both senses: the five numbers
-    /// the loop reports equal those of the natural fitness vector the
-    /// observer was handed, an outlier beyond the upper fence included. And
-    /// row 31: best is the smallest member under `Minimize`, the largest
-    /// under `Maximize`, outlier or not.
+    /// Through a real loop in both senses: the five spread numbers the loop
+    /// reports equal those of the evaluated natural fitness vector, an outlier
+    /// beyond the upper fence included, and best is the smallest member under
+    /// `Minimize` and the largest under `Maximize`, outlier or not.
     #[test]
     fn the_loop_reports_the_spread_of_what_it_evaluated() {
-        use std::sync::Arc;
-
-        use parking_lot::Mutex;
+        let natural_values = [3.0_f32, 100.0, 1.0, 7.0, 2.0, 6.0, 4.0, 5.0];
         for sense in [ObjectiveSense::Minimize, ObjectiveSense::Maximize] {
-            let observer = Arc::new(Mutex::new(CountingObserver::default()));
             let mut evo_loop = EvolutionaryLoop::new(
                 Constant,
                 Params {
@@ -1864,23 +1601,16 @@ mod tests {
                 Device::flex(),
                 2,
             )
-            .expect("valid params")
-            .with_observer(observer.clone() as SharedPopulationObserver);
+            .expect("valid params");
             evo_loop.reset();
             evo_loop.step();
             evo_loop.step();
             let metrics = evo_loop.latest_metrics().expect("two generations");
-            let guard = observer.lock();
-            let snapshot = guard.snapshots.last().expect("a snapshot");
             // To within rounding: under `Minimize` the loop negates the
             // canonical quartiles, and an interpolated quartile of the negated
             // values can differ from the negated quartile by one ulp.
-            let what = format!("{sense:?}: the loop's five against the snapshot's");
-            assert_spread(
-                spread(metrics),
-                reference_spread(&snapshot.fitnesses),
-                &what,
-            );
+            let what = format!("{sense:?}: the loop's five against the evaluated population");
+            assert_spread(spread(metrics), reference_spread(&natural_values), &what);
             assert_spread(spread(metrics), [1.0, 2.75, 4.5, 6.25, 7.0], &what);
             let (best, worst) = match sense {
                 ObjectiveSense::Minimize => (1.0, 100.0),

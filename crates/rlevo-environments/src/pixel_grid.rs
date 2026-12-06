@@ -48,7 +48,7 @@
 //! use rlevo_environments::pixel_grid::{PixelGridConfig, PixelGridEnv};
 //! use rlevo_core::environment::Environment;
 //!
-//! let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false), false)
+//! let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false))
 //!     .expect("valid config");
 //! let snapshot = env.reset().unwrap();
 //! # let _ = snapshot;
@@ -214,38 +214,6 @@ impl PixelGridState {
         }
         let cell = row * GRID_SIDE + col;
         self.agent = u32::try_from(cell).expect("cell index fits in u32");
-    }
-
-    /// Render this state to a `$\text{GRID\_SIDE} \times \text{GRID\_SIDE}$` ASCII frame.
-    ///
-    /// Agent and goal are distinguished by **glyph** (`@` / `*`) as well as
-    /// color in the pixel projection — never color alone — so the frame is
-    /// legible without color perception. Agent-on-goal renders `@`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a cell index exceeds `u32::MAX`. `CELL_COUNT` is a compile-time
-    /// constant far below that bound, so this is unreachable in practice.
-    #[must_use]
-    pub fn render_ascii(&self) -> String {
-        let mut out = String::with_capacity(CELL_COUNT * 2);
-        for cell in 0..CELL_COUNT {
-            let cell = u32::try_from(cell).expect("cell index fits in u32");
-            let glyph = if cell == self.agent {
-                '@'
-            } else if cell == self.goal {
-                '*'
-            } else {
-                '.'
-            };
-            out.push(glyph);
-            if (cell as usize) % GRID_SIDE == GRID_SIDE - 1 {
-                out.push('\n');
-            } else {
-                out.push(' ');
-            }
-        }
-        out
     }
 }
 
@@ -541,7 +509,7 @@ impl Validate for PixelGridConfig {
 /// use rlevo_environments::pixel_grid::{PixelGridConfig, PixelGridEnv};
 /// use rlevo_core::environment::Environment;
 ///
-/// let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false), false)
+/// let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false))
 ///     .expect("valid config");
 /// env.reset().unwrap();
 /// ```
@@ -550,7 +518,6 @@ pub struct PixelGridEnv {
     state: PixelGridState,
     config: PixelGridConfig,
     steps: usize,
-    render: bool,
     rng: StdRng,
     /// Rejects a `step()` taken after the episode ended. Neither ending is
     /// self-limiting: an agent standing on the goal keeps satisfying
@@ -575,7 +542,7 @@ impl PixelGridEnv {
     /// ```rust
     /// use rlevo_environments::pixel_grid::{PixelGridConfig, PixelGridEnv};
     ///
-    /// let env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false), false)
+    /// let env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false))
     ///     .expect("valid config");
     /// assert_eq!(env.steps(), 0);
     /// ```
@@ -584,7 +551,7 @@ impl PixelGridEnv {
     ///
     /// Returns a [`ConfigError`] if `config` fails [`Validate`] (zero
     /// `max_steps`).
-    pub fn with_config(config: PixelGridConfig, render: bool) -> Result<Self, ConfigError> {
+    pub fn with_config(config: PixelGridConfig) -> Result<Self, ConfigError> {
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
         let state = Self::initial_state(config, &mut rng);
@@ -592,7 +559,6 @@ impl PixelGridEnv {
             state,
             config,
             steps: 0,
-            render,
             rng,
             guard: EpisodeGuard::new(),
         })
@@ -667,21 +633,15 @@ impl PixelGridEnv {
         }
     }
 
-    /// Build a snapshot from a pre-computed `observation`, emitting an optional
-    /// ASCII debug frame when `render` is set.
+    /// Build a snapshot from a pre-computed `observation`.
     ///
     /// The caller supplies the observation, which `reset` and `step` build
     /// with [`PixelGridState::project`].
     fn snapshot(
-        &self,
         observation: PixelObservation,
         reward: f32,
         status: SnapshotStatus,
     ) -> Snapshot<PixelObservation> {
-        if self.render {
-            // Render is a debug side effect; drop the string when internal.
-            let _ = self.state.render_ascii();
-        }
         let reward = ScalarReward::new(reward);
         match status {
             SnapshotStatus::Running => Snapshot::running(observation, reward),
@@ -711,7 +671,7 @@ impl Display for PixelGridEnv {
 
 impl Default for PixelGridEnv {
     fn default() -> Self {
-        Self::with_config(PixelGridConfig::default(), false).expect("default config must validate")
+        Self::with_config(PixelGridConfig::default()).expect("default config must validate")
     }
 }
 
@@ -747,7 +707,7 @@ impl Environment for PixelGridEnv {
             self.state.goal
         );
         let observation = self.state.project();
-        Ok(self.snapshot(observation, 0.0, SnapshotStatus::Running))
+        Ok(Self::snapshot(observation, 0.0, SnapshotStatus::Running))
     }
 
     /// Applies a 4-way move, then emits the resulting rank-3 pixel snapshot.
@@ -785,15 +745,15 @@ impl Environment for PixelGridEnv {
         let observation = self.state.project();
 
         let snap = if self.state.at_goal() {
-            self.snapshot(
+            Self::snapshot(
                 observation,
                 success_reward(self.steps, self.config.max_steps),
                 SnapshotStatus::Terminated,
             )
         } else if self.steps >= self.config.max_steps {
-            self.snapshot(observation, 0.0, SnapshotStatus::Truncated)
+            Self::snapshot(observation, 0.0, SnapshotStatus::Truncated)
         } else {
-            self.snapshot(observation, 0.0, SnapshotStatus::Running)
+            Self::snapshot(observation, 0.0, SnapshotStatus::Running)
         };
         // Single exit: the guard is fed the emitted snapshot's *own*
         // `EpisodeStatus` — the single source of truth for done-ness — not the
@@ -835,7 +795,7 @@ mod tests {
 
     /// Environment with fixed placement and a [`GUARD_MAX_STEPS`] budget.
     fn guard_env() -> PixelGridEnv {
-        PixelGridEnv::with_config(PixelGridConfig::new(GUARD_MAX_STEPS, 0, false), false)
+        PixelGridEnv::with_config(PixelGridConfig::new(GUARD_MAX_STEPS, 0, false))
             .expect("valid config")
     }
 
@@ -1045,7 +1005,7 @@ mod tests {
             max_steps: 0,
             ..Default::default()
         };
-        assert!(PixelGridEnv::with_config(bad, false).is_err());
+        assert!(PixelGridEnv::with_config(bad).is_err());
     }
 
     // ── cell-index range invariant ───────────────────────────────────────────
@@ -1321,7 +1281,7 @@ mod tests {
     #[test]
     fn reset_is_deterministic_for_fixed_placement() {
         let cfg = PixelGridConfig::new(100, 0, false);
-        let mut env = PixelGridEnv::with_config(cfg, false).expect("valid config");
+        let mut env = PixelGridEnv::with_config(cfg).expect("valid config");
         let snap = env.reset().unwrap();
         assert_eq!(snap.status, EpisodeStatus::Running);
         assert_eq!(env.state().agent(), 0);
@@ -1331,8 +1291,8 @@ mod tests {
     #[test]
     fn random_placement_is_distinct_and_seeded() {
         let cfg = PixelGridConfig::new(100, 42, true);
-        let mut a = PixelGridEnv::with_config(cfg, false).expect("valid config");
-        let mut b = PixelGridEnv::with_config(cfg, false).expect("valid config");
+        let mut a = PixelGridEnv::with_config(cfg).expect("valid config");
+        let mut b = PixelGridEnv::with_config(cfg).expect("valid config");
         a.reset().unwrap();
         b.reset().unwrap();
         assert_ne!(a.state().agent(), a.state().goal());
@@ -1368,7 +1328,7 @@ mod tests {
     fn reaching_goal_terminates_with_positive_reward() {
         // Place agent adjacent to goal: agent cell 23, goal cell 24 → one Right.
         let cfg = PixelGridConfig::new(100, 0, false);
-        let mut env = PixelGridEnv::with_config(cfg, false).expect("valid config");
+        let mut env = PixelGridEnv::with_config(cfg).expect("valid config");
         env.reset().unwrap();
         // Override placement for a one-step solve.
         env.state = PixelGridState::new(23, 24).expect("valid cell indices");
@@ -1385,7 +1345,7 @@ mod tests {
     fn step_limit_truncates_with_zero_reward() {
         // Goal unreachable in 3 steps from a fixed corner if we move away/idle.
         let cfg = PixelGridConfig::new(3, 0, false);
-        let mut env = PixelGridEnv::with_config(cfg, false).expect("valid config");
+        let mut env = PixelGridEnv::with_config(cfg).expect("valid config");
         env.reset().unwrap();
         // Bump the top-left corner: Up is a no-op, never reaching the goal.
         env.step(PixelGridAction::Up).unwrap();
@@ -1400,7 +1360,7 @@ mod tests {
     #[test]
     fn snapshot_observation_is_rank3() {
         let cfg = PixelGridConfig::new(100, 0, false);
-        let mut env = PixelGridEnv::with_config(cfg, false).expect("valid config");
+        let mut env = PixelGridEnv::with_config(cfg).expect("valid config");
         let snap = env.reset().unwrap();
         assert_eq!(snap.observation.pixels().len(), PIXEL_COUNT);
         assert_eq!(<PixelObservation as Observation>::SHAPE, &[20, 20, 3]);
@@ -1408,8 +1368,8 @@ mod tests {
 
     #[test]
     fn display_contains_step_budget() {
-        let env = PixelGridEnv::with_config(PixelGridConfig::new(50, 0, false), false)
-            .expect("valid config");
+        let env =
+            PixelGridEnv::with_config(PixelGridConfig::new(50, 0, false)).expect("valid config");
         let s = env.to_string();
         assert!(s.contains("PixelGridEnv"));
         assert!(s.contains("50"));
@@ -1421,8 +1381,8 @@ mod tests {
         // successive episodes must place the agent/goal on varying cells.
         // The grid is discrete, so a single pair could coincide by chance;
         // assert that many resets yield more than one distinct placement.
-        let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 7, true), false)
-            .expect("valid config");
+        let mut env =
+            PixelGridEnv::with_config(PixelGridConfig::new(100, 7, true)).expect("valid config");
         let mut placements = std::collections::HashSet::new();
         for _ in 0..20 {
             env.reset().unwrap();
@@ -1436,8 +1396,8 @@ mod tests {
 
     #[test]
     fn reset_with_seed_is_reproducible() {
-        let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 7, true), false)
-            .expect("valid config");
+        let mut env =
+            PixelGridEnv::with_config(PixelGridConfig::new(100, 7, true)).expect("valid config");
         env.reset_with_seed(999).unwrap();
         let a = (env.state().agent(), env.state().goal());
         // Advance the stream with an ordinary reset, then re-seed identically.

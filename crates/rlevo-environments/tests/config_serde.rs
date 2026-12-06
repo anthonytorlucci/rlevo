@@ -89,3 +89,50 @@ fn a_gear_is_a_list_of_its_ratios() {
     assert!(serde_json::from_str::<Gear<2>>("[1.0]").is_err());
     assert!(serde_json::from_str::<Gear<2>>("[1.0,2.0,3.0]").is_err());
 }
+
+/// Every shipped landscape serializes cleanly so it can be passed directly
+/// to `TrialUnit::with_task` / `task_fingerprint`, and differing parameters
+/// produce distinct JSON.
+#[test]
+fn shipped_landscapes_serialize() {
+    use rlevo_environments::landscapes::{
+        ackley::Ackley, alpine1::Alpine1, branin::Branin, bukin6::Bukin6,
+        concatenated_trap::ConcatenatedTrap, cross_in_tray::CrossInTray, deb1::Deb1, easom::Easom,
+        eggholder::Eggholder, goldstein_price::GoldsteinPrice, griewank::Griewank,
+        himmelblau::Himmelblau, lunacek_bi_rastrigin::LunacekBiRastrigin, michalewicz::Michalewicz,
+        needle_eye::Needle, penalized1::Penalized1, rastrigin::Rastrigin, rosenbrock::Rosenbrock,
+        rosenbrock_flat::RosenbrockFlat, schwefel::Schwefel, six_hump_camel::SixHumpCamel,
+        sphere::Sphere, trefethen::Trefethen,
+    };
+
+    fn to_json<T: Serialize>(name: &str, value: &T) -> String {
+        serde_json::to_string(value).unwrap_or_else(|e| panic!("{name} to JSON: {e}"))
+    }
+
+    let _ = to_json("Ackley", &Ackley::new(4).unwrap());
+    let _ = to_json("Alpine1", &Alpine1::new(4).unwrap());
+    let _ = to_json("Branin", &Branin::new());
+    let _ = to_json("Bukin6", &Bukin6::new());
+    let _ = to_json("ConcatenatedTrap", &ConcatenatedTrap::new(2, 4).unwrap());
+    let _ = to_json("CrossInTray", &CrossInTray::new());
+    let _ = to_json("Deb1", &Deb1::new(4).unwrap());
+    let _ = to_json("Easom", &Easom::new());
+    let _ = to_json("Eggholder", &Eggholder::new(4).unwrap());
+    let _ = to_json("GoldsteinPrice", &GoldsteinPrice::new());
+    let _ = to_json("Griewank", &Griewank::new(4).unwrap());
+    let _ = to_json("Himmelblau", &Himmelblau::new());
+    let _ = to_json("LunacekBiRastrigin", &LunacekBiRastrigin::new(4).unwrap());
+    let _ = to_json("Michalewicz", &Michalewicz::new(4).unwrap());
+    let _ = to_json("Needle", &Needle::new(4).unwrap());
+    let _ = to_json("Penalized1", &Penalized1::new(4).unwrap());
+    let _ = to_json("Rastrigin", &Rastrigin::new(4).unwrap());
+    let _ = to_json("Rosenbrock", &Rosenbrock::new(4).unwrap());
+    let _ = to_json("RosenbrockFlat", &RosenbrockFlat::new(4).unwrap());
+    let _ = to_json("Schwefel", &Schwefel::new(4).unwrap());
+    let _ = to_json("SixHumpCamel", &SixHumpCamel::new());
+    let _ = to_json("Trefethen", &Trefethen::new());
+
+    let sphere_4 = to_json("Sphere(4)", &Sphere::new(4).unwrap());
+    let sphere_8 = to_json("Sphere(8)", &Sphere::new(8).unwrap());
+    assert_ne!(sphere_4, sphere_8);
+}

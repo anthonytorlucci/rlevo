@@ -52,7 +52,7 @@ pub const RETURN_MAX: &str = "return/max";
 /// Counts individual `env.step` results, **not** episodes: one episode can
 /// contribute several, and a `$+\infty$` step plus a `$-\infty$` step in the same episode
 /// yield a `NaN` return from two non-finite steps. It is therefore *not*
-/// derivable from [`crate::report::TrialReport::episodes`] — a poisoned return
+/// derivable from [`crate::summary::TrialSummary::episodes`] — a poisoned return
 /// records only that the episode was affected, never how many steps did it —
 /// which is exactly why the count is stored.
 ///
@@ -60,7 +60,7 @@ pub const RETURN_MAX: &str = "return/max";
 /// [`core_metrics`], which sees only per-episode aggregates: the evaluator's
 /// step loop counts it and emits a [`Metric::Counter`](crate::metrics::Metric)
 /// immediately after the `core_metrics` call, through the privileged
-/// [`absorb_harness_metrics`](crate::report::TrialReport::absorb_harness_metrics)
+/// [`absorb_harness_metrics`](crate::summary::TrialSummary::absorb_harness_metrics)
 /// path. The `return/` prefix carries the *ownership* claim: it puts the key
 /// inside the reserved `return/` namespace (see [`is_harness_reserved`]), so an
 /// agent that emits this exact name is renamed to `agent/return/non_finite_steps`
@@ -103,7 +103,7 @@ const RESERVED_PREFIXES: &[&str] = &["return/", "episode_length/", "throughput/"
 ///   [`Agent::emit_metrics`](rlevo_core::agent::Agent::emit_metrics) or
 ///   [`GenerationProbe::emit_metrics`](rlevo_core::evaluation::GenerationProbe::emit_metrics))
 ///   must never emit a name for which this returns `true`. If it does,
-///   [`TrialReport::absorb_metrics`](crate::report::TrialReport::absorb_metrics)
+///   [`TrialSummary::absorb_metrics`](crate::summary::TrialSummary::absorb_metrics)
 ///   re-homes the value under `agent/<name>` and records the displacement — the
 ///   harness's own measurement is never overwritten.
 /// - The **harness** must never emit under the `agent/` prefix. That namespace
@@ -127,7 +127,7 @@ const RESERVED_PREFIXES: &[&str] = &["return/", "episode_length/", "throughput/"
 ///
 /// Adding a key or prefix here is safe: at worst a previously-recorded agent
 /// name moves to `agent/<name>` and shows up in
-/// [`TrialReport::displaced_metrics`](crate::report::TrialReport::displaced_metrics).
+/// [`TrialSummary::displaced_metrics`](crate::summary::TrialSummary::displaced_metrics).
 /// *Removing* one silently re-admits the clobber this function exists to
 /// prevent, with no error and no record. Treat the reserved set as a
 /// one-way-ish door and grow it deliberately.
@@ -271,13 +271,13 @@ pub fn max(xs: &[f64]) -> f64 {
 /// This is the single source of truth for the standard benchmark metric set.
 /// The evaluator calls it exactly once per trial — after the episode loop
 /// finishes — and passes the result into the privileged
-/// [`crate::report::TrialReport::absorb_harness_metrics`], because these are
+/// [`crate::summary::TrialSummary::absorb_harness_metrics`], because these are
 /// measurements the trial itself made:
 ///
 /// ```text
 /// // inside EpisodicTrial::run
-/// report.absorb_harness_metrics(core_metrics(&returns, &lengths, wall, cfg.success_threshold));
-/// report.absorb_metrics(agent.emit_metrics());   // agent metrics take the checked path
+/// summary.absorb_harness_metrics(core_metrics(&returns, &lengths, wall, cfg.success_threshold));
+/// summary.absorb_metrics(agent.emit_metrics());   // agent metrics take the checked path
 /// ```
 ///
 /// Keeping this logic here rather than in the evaluator means every caller
@@ -303,7 +303,7 @@ pub fn max(xs: &[f64]) -> f64 {
 /// the function's actual output. An agent metric absorbed afterwards therefore
 /// cannot replace any of these values; a colliding one is re-homed under
 /// `agent/<name>` and recorded in
-/// [`TrialReport::displaced_metrics`](crate::report::TrialReport::displaced_metrics).
+/// [`TrialSummary::displaced_metrics`](crate::summary::TrialSummary::displaced_metrics).
 ///
 /// # Examples
 ///

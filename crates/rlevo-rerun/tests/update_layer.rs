@@ -22,9 +22,9 @@ use rlevo_environments::classic::cartpole::{
     CartPole, CartPoleAction, CartPoleConfig, CartPoleObservation,
 };
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo_harness::report::{BenchmarkReport, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{Suite, SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink, UpdateLayer};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -118,7 +118,7 @@ fn config(trials: usize) -> EvaluatorConfig {
 }
 
 /// The file of trial `idx` of `report`'s run, written into `dir` as `label`.
-fn file(dir: &Path, report: &BenchmarkReport, label: &str, idx: usize) -> PathBuf {
+fn file(dir: &Path, report: &SuiteSummary, label: &str, idx: usize) -> PathBuf {
     let run_id = report.run_id.as_deref().expect("a run has an ID");
     trial_file(dir, run_id, label, 0, "cartpole", idx)
 }
@@ -129,7 +129,7 @@ fn sink(dir: &tempfile::TempDir, label: &str) -> RerunSink {
 
 /// Runs the suite into `sink`, whose layer is installed, and returns the
 /// report and what each agent logged.
-fn run(sink: &mut RerunSink, trials: usize, names_step: bool) -> (BenchmarkReport, Logged) {
+fn run(sink: &mut RerunSink, trials: usize, names_step: bool) -> (SuiteSummary, Logged) {
     let logged = Logged::default();
     let report = Evaluator::new(config(trials)).run_suite(
         &suite(),
@@ -185,7 +185,7 @@ fn each_trials_updates_are_filed_under_that_trial(sink: &mut RerunSink, dir: &Pa
     for trial in &report.trials {
         let idx = trial.key.trial_idx;
         let rec = read(&file(dir, &report, "attrib", idx));
-        let loss = path(&format!("/metrics/test/loss/attrib/cartpole/{idx}"));
+        let loss = path(&format!("/metrics/test/loss/cartpole/attrib/{idx}"));
 
         let on_step = rec.series(&loss, "step");
         let (tag, expected) = logged
@@ -213,7 +213,7 @@ fn each_trials_updates_are_filed_under_that_trial(sink: &mut RerunSink, dir: &Pa
         );
 
         // Present on updates 0, 2 and 4.
-        let sometimes = path(&format!("/metrics/test/sometimes/attrib/cartpole/{idx}"));
+        let sometimes = path(&format!("/metrics/test/sometimes/cartpole/attrib/{idx}"));
         let updates: Vec<i64> = rec
             .series(&sometimes, "update")
             .into_iter()
@@ -246,7 +246,7 @@ fn an_update_with_no_step_is_stamped_with_the_last_boundary(sink: &mut RerunSink
     assert_eq!(sink.unattributed_updates(), 0);
 
     let rec = read(&file(dir, &report, "nostep", 0));
-    let loss = path("/metrics/test/loss/nostep/cartpole/0");
+    let loss = path("/metrics/test/loss/cartpole/nostep/0");
     let steps: Vec<i64> = rec
         .series(&loss, "step")
         .into_iter()
@@ -294,13 +294,13 @@ fn another_runs_updates_are_not_filed(
     );
     let busy = read(&file(busy_dir, &report, "busy", 0));
     assert_eq!(
-        busy.series(&path("/metrics/test/loss/busy/cartpole/0"), "update")
+        busy.series(&path("/metrics/test/loss/cartpole/busy/0"), "update")
             .len(),
         6
     );
 
-    idle.on_trial_end(&info, &TrialReport::new(key, "cartpole".to_string(), 7));
-    idle.on_suite_end(&BenchmarkReport::new("idle-suite".to_string(), 0));
+    idle.on_trial_end(&info, &TrialSummary::new(key, "cartpole".to_string(), 7));
+    idle.on_suite_end(&SuiteSummary::new("idle-suite".to_string(), 0));
     let rec = read(&trial_file(
         idle_dir,
         "00000000000001d1",
@@ -362,13 +362,13 @@ fn an_update_before_the_first_boundary_waits_for_the_trials_kind(sink: &mut Reru
         sink.on_metrics(&info, Boundary::Generation { generation: 1 }, &[]);
         tracing::info!(target: UPDATE_TARGET, step = 11_u64, "test/loss" = 0.75_f64, "inner step");
     }
-    sink.on_trial_end(&info, &TrialReport::new(key, "sphere".to_string(), 3));
-    sink.on_suite_end(&BenchmarkReport::new("early-suite".to_string(), 0));
+    sink.on_trial_end(&info, &TrialSummary::new(key, "sphere".to_string(), 3));
+    sink.on_suite_end(&SuiteSummary::new("early-suite".to_string(), 0));
     assert_eq!(sink.unattributed_updates(), 0);
 
     let rec = read(&file);
-    assert_eq!(rec.application_id, "rlevo-generation");
-    let loss = path("/metrics/test/loss/early/sphere/0");
+    assert_eq!(rec.application_id, "rlevo-generation:sphere");
+    let loss = path("/metrics/test/loss/sphere/early/0");
     assert_eq!(
         rec.series(&loss, "update"),
         [(0, 0.25), (1, 0.5), (2, 0.75)]
@@ -376,7 +376,7 @@ fn an_update_before_the_first_boundary_waits_for_the_trials_kind(sink: &mut Reru
     assert_eq!(rec.series(&loss, "step"), [(7, 0.25), (9, 0.5), (11, 0.75)]);
 }
 
-/// Two sinks recording one run, as two in a `MultiReporter` do: each files
+/// Two sinks recording one run, as two in a `MultiSink` do: each files
 /// the run's updates in its own directory. An update that comes after its
 /// trial has ended is of this run and of no open trial: each sink counts it.
 fn two_sinks_on_one_run_both_record_it(
@@ -416,15 +416,15 @@ fn two_sinks_on_one_run_both_record_it(
     }
     tracing::info!(target: UPDATE_TARGET, step = 6_u64, "test/loss" = 2.5_f64, "update");
     for sink in [&mut *left, &mut *right] {
-        sink.on_trial_end(&info, &TrialReport::new(key, "cartpole".to_string(), 5));
+        sink.on_trial_end(&info, &TrialSummary::new(key, "cartpole".to_string(), 5));
         assert_eq!(sink.unattributed_updates(), 0);
     }
     tracing::info!(target: UPDATE_TARGET, step = 8_u64, "test/loss" = 9.0_f64, "too late");
     for (sink, dir, label) in [(left, left_dir, "left"), (right, right_dir, "right")] {
         assert_eq!(sink.unattributed_updates(), 1, "{label}");
-        sink.on_suite_end(&BenchmarkReport::new("both-suite".to_string(), 0));
+        sink.on_suite_end(&SuiteSummary::new("both-suite".to_string(), 0));
         let rec = read(&trial_file(dir, RUN, label, 0, "cartpole", 0));
-        let loss = path(&format!("/metrics/test/loss/{label}/cartpole/0"));
+        let loss = path(&format!("/metrics/test/loss/cartpole/{label}/0"));
         assert_eq!(rec.series(&loss, "step"), [(6, 2.5)], "{label}");
     }
 }

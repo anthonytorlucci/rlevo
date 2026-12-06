@@ -384,10 +384,10 @@ pub fn trial_files(run_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The parent of every entity under `/metrics/` in the run's files, as
-/// text: where a view must be rooted to show it. A band's lines
-/// (`<origin>/band/<line>`) are one level further down, so theirs is the
-/// grandparent.
+/// The view origin of every entity under `/metrics/` in the run's files, as
+/// text: where a time-series view must be rooted to show it. A trial logs at
+/// `<origin>/<label>/<trial>`, so its origin is its grandparent; a band logs
+/// at `<origin>/<label>/band/<line>`, so its origin is one level further up.
 pub fn metric_parents(run_dir: &Path) -> Vec<(EntityPath, String)> {
     let files = trial_files(run_dir);
     assert!(
@@ -409,9 +409,13 @@ pub fn metric_parents(run_dir: &Path) -> Vec<(EntityPath, String)> {
                         .last()
                         .is_some_and(|part| part.unescaped_str() == "band")
                     {
-                        parent = parent.parent().expect("a band has an origin");
+                        parent = parent.parent().expect("a band has a label parent");
                     }
-                    (e, parent.to_string())
+                    // Strip `<label>` to reach `/metrics/<metric>[/<phase>]/<env>`.
+                    let origin = parent
+                        .parent()
+                        .expect("a metric label sits below its environment origin");
+                    (e, origin.to_string())
                 })
                 .collect::<Vec<_>>()
         })
@@ -481,7 +485,7 @@ pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
 }
 
 /// A trial's frame view held to the data: rooted at a frame root
-/// (`/env/<label>/<env>/<trial>`) that some trial file draws below, showing
+/// (`/env/<env>/<label>/<trial>`) that some trial file draws below, showing
 /// all of it.
 fn assert_frame_view(view: &View, run_dir: &Path) {
     assert!(view.origin.starts_with("/env/"), "{view:?}");

@@ -496,85 +496,12 @@ impl Environment for Pendulum {
 }
 
 // ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Pendulum {
-    fn render_ascii(&self) -> String {
-        let angle_deg = self.state.theta.to_degrees();
-        format!(
-            "Pendulum  θ={:.1}°  θ̇={:.2} rad/s  step={}",
-            angle_deg, self.state.theta_dot, self.steps
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        let line = self.render_ascii();
-        crate::render::StyledFrame {
-            lines: vec![style_pendulum_line(&line)],
-        }
-    }
-}
-
-/// Style one `render_ascii` line for [`Pendulum`].
-///
-/// The leading "Pendulum" label is treated as the agent (no bob glyph is
-/// rendered today) and carries [`AGENT_FG`] with [`AGENT_MODIFIER`]. The
-/// numeric annotations remain unstyled.
-fn style_pendulum_line(line: &str) -> crate::render::StyledLine {
-    use crate::render::palette::{AGENT_FG, AGENT_MODIFIER};
-    use crate::render::{SpanStyle, StyledLine, StyledSpan};
-
-    const LABEL: &str = "Pendulum";
-    let agent_style = SpanStyle::default()
-        .fg(AGENT_FG)
-        .with_modifier(AGENT_MODIFIER);
-
-    if let Some(rest) = line.strip_prefix(LABEL) {
-        StyledLine::from_spans(vec![
-            StyledSpan::new(LABEL, agent_style),
-            StyledSpan::raw(rest.to_string()),
-        ])
-    } else {
-        StyledLine::unstyled(line)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Host rows
 // ---------------------------------------------------------------------------
 
 impl HostRow for PendulumObservation {
     fn write_host_row(&self, buf: &mut Vec<f32>) {
         buf.extend_from_slice(&self.to_array());
-    }
-}
-
-impl rlevo_core::render::payload::Classic2DPayloadSource for Pendulum {
-    fn classic2d_snapshot(&self) -> rlevo_core::render::payload::Classic2DSnapshot {
-        use rlevo_core::render::payload::{
-            Classic2DBody, Classic2DRole, Classic2DSnapshot, Point2,
-        };
-        let l = self.config.l;
-        let theta = self.state.theta; // 0 = upright, measured from up vertical
-        // Tip: upright (+y) at theta=0; +theta rotates clockwise.
-        let tip = Point2::new(l * theta.sin(), l * theta.cos());
-        let m = l + 0.2;
-        Classic2DSnapshot {
-            bodies: vec![
-                Classic2DBody {
-                    points: vec![Point2::new(0.0, 0.0), tip],
-                    role: Classic2DRole::Pole,
-                    closed: false,
-                },
-                Classic2DBody {
-                    points: vec![Point2::new(0.0, 0.0)],
-                    role: Classic2DRole::Hinge,
-                    closed: false,
-                },
-            ],
-            bounds: (Point2::new(-m, -m), Point2::new(m, m)),
-        }
     }
 }
 
@@ -778,48 +705,6 @@ mod tests {
             let sa = a.step(action).unwrap();
             let sb = b.step(action).unwrap();
             assert_eq!(sa.observation.to_array(), sb.observation.to_array());
-        }
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let env = Pendulum::default();
-        let plain = env.render_ascii();
-        let styled = env.render_styled();
-        assert_eq!(styled.lines.len(), 1);
-        assert_eq!(styled.plain_text(), plain);
-    }
-
-    #[test]
-    fn render_styled_uses_palette_consts() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{AGENT_FG, AGENT_MODIFIER};
-
-        let env = Pendulum::default();
-        let styled = env.render_styled();
-        let line = &styled.lines[0];
-        let label = line
-            .spans
-            .iter()
-            .find(|s| s.text == "Pendulum")
-            .expect("Pendulum label span present");
-        assert_eq!(label.style.fg, Some(AGENT_FG));
-        assert!(label.style.modifier.contains(AGENT_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let env = Pendulum::default();
-        for line in env.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
         }
     }
 

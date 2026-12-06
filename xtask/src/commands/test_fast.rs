@@ -48,18 +48,8 @@ const FAST_CRATES: &[FastCrate] = &[
         name: "rlevo-core",
         features: &[],
     },
-    // The `record` module and its unit tests are behind `record`, which is
-    // not among this crate's defaults (`json` only). Without the override
-    // they compile to nothing and never run.
     FastCrate {
         name: "rlevo-harness",
-        features: &["record"],
-    },
-    // `tests/wire_format_compat.rs` (native `EpisodeRecord` vs. the client's
-    // wire-format mirror) needs no feature here: the client's dev-dependency
-    // on `rlevo-harness` turns `record` on.
-    FastCrate {
-        name: "rlevo-benchmarks-report-client",
         features: &[],
     },
     FastCrate {
@@ -70,20 +60,15 @@ const FAST_CRATES: &[FastCrate] = &[
         name: "rlevo-evolution",
         features: &[],
     },
-    // The `report_*_with_client` examples carry `required-features` that this
-    // tier does not enable, so `cargo test` compiles none of them. Widening the
-    // tier to cover them is a deliberate open question, not an oversight — the
-    // pre-existing CI matrix has the same gap.
+    // The `rerun_*` examples carry `required-features` (`rerun`, plus `box2d`
+    // or `locomotion`) that this tier does not enable; `.github/workflows/viz-examples.yml`
+    // builds and lints all of them with `--features rerun,box2d,locomotion`.
     FastCrate {
         name: "rlevo-examples",
         features: &[],
     },
     FastCrate {
         name: "rlevo-hybrid",
-        features: &[],
-    },
-    FastCrate {
-        name: "rlevo-metrics-registry",
         features: &[],
     },
     FastCrate {
@@ -98,12 +83,9 @@ const FAST_CRATES: &[FastCrate] = &[
         name: "rlevo-test-support",
         features: &[],
     },
-    // `tests/cartpole_report_smoke.rs` and `tests/recording_episode_count.rs`
-    // are gated behind `required-features = ["viz-report"]`, which is not among
-    // `rlevo`'s defaults. A bare `cargo test -p rlevo` skips both binaries.
     FastCrate {
         name: "rlevo",
-        features: &["viz-report"],
+        features: &[],
     },
     // The probe runner's own logic: what counts as a hand-added crate, which
     // paths leave the contract crate, how step lines become a verdict. A

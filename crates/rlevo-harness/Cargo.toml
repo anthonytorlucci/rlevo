@@ -13,24 +13,12 @@ build = "build.rs"
 
 [dependencies]
 rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
-# Shared single-source-of-truth metric registry (ADR-0015). Tiny no_std
-# leaf crate, also depended on by the WASM report client.
-rlevo-metrics-registry = { path = "../rlevo-metrics-registry", version = "0.6.1" }
-# Population observer trait — only pulled in with the `record` feature
-# so non-recording builds do not link burn through this crate.
-rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1", optional = true, default-features = false }
 rayon = "1"
 rand = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
-tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["registry", "std"] }
-bincode = { version = "2", optional = true, features = ["serde"] }
-parking_lot = { workspace = true, optional = true }
-toml = { version = "1.1", optional = true }
-time = { version = "0.3", optional = true, features = ["formatting", "macros"] }
-base64 = { version = "0.23", optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }
@@ -41,18 +29,11 @@ tempfile = "3"
 # `FieldCapture` is the workspace helper for this, but it drags in `burn` and
 # `rlevo-environments`, which this crate's test module deliberately avoids, and
 # it collects one integer field so it cannot assert the `env` name.
-# Same narrowed feature set as the optional `[dependencies]` entry above, so a
-# test build adds no crate the `record` build does not already link.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [features]
 default = ["json"]
 json = ["dep:serde", "dep:serde_json"]
-record = ["dep:bincode", "dep:parking_lot", "dep:toml", "dep:time", "dep:serde", "dep:tracing-subscriber", "dep:rlevo-evolution"]
-# Static-HTML report emitter: random-access loader + single-file inliner.
-# Builds on `record`; adds `base64` for payload inlining and `serde_json`
-# for the manifest JSON payload.
-report = ["record", "dep:base64", "dep:serde_json"]
 
 # Render LaTeX in docs (e.g. the cartpole physics) via KaTeX on docs.rs.
 # The header must live inside this crate's own directory — docs.rs builds
@@ -61,11 +42,6 @@ report = ["record", "dep:base64", "dep:serde_json"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--html-in-header", "katex-header.html"]
-
-[[bin]]
-name = "export-report"
-path = "src/bin/export_report.rs"
-required-features = ["report"]
 
 [lints]
 workspace = true

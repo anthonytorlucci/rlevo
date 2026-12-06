@@ -16,8 +16,8 @@ frames of the sampled episodes, with each step's reward. It writes a default
 layout: a view of each drawn trial's frames, and a view per metric.
 
 `rlevo-rerun` is the one crate in the workspace that depends on rerun. The
-harness (`rlevo-harness`) reports a run through its `Reporter` trait and
-knows nothing about rerun; this crate turns those reports into `.rrd`
+harness (`rlevo-harness`) reports a run through its `RunSink` trait and
+knows nothing about rerun; this crate turns those events into `.rrd`
 recordings that the rerun viewer opens. No rerun type appears in its API.
 
 ## Use
@@ -49,23 +49,52 @@ if let Some(how) = sink.viewer_instructions() {
 
 A run writes one file per trial into `runs/<run ID>/`, all under one
 recording ID, so the viewer shows them as one recording. The run ID is in the
-harness's report (`BenchmarkReport::run_id`). Beside the trial files, at the
+harness's summary (`SuiteSummary::run_id`). Beside the trial files, at the
 suite's end, it writes the run's blueprint, `runs/<run ID>/ppo.rbl`: a tab per
 environment, with a view of each drawn trial's frames and a view per metric,
-every seed overlaid. One sink records
-run after run, each in its own directory. `viewer_instructions` names the
-viewer version that wrote the files and the command that opens them. With
-a blueprint, that command pipes the files to the viewer's standard input,
-which is what makes the layout apply every time:
+every seed overlaid. One sink records run after run, each in its own directory. 
+`viewer_instructions` names the viewer version that wrote the files and the 
+command that opens them. With a blueprint, that command routes the files and 
+blueprint to the viewer's standard input via `rerun rrd route`, which makes 
+the layout apply every time while preserving the blueprint's default-not-active 
+activation command:
 
 ```text
-cat runs/<run ID>/*.rrd runs/<run ID>/ppo.rbl | rerun --bind 127.0.0.1 -
+rerun rrd route runs/<run ID>/*.rrd runs/<run ID>/ppo.rbl | rerun --bind 127.0.0.1 -
 ```
+
+Each recording's application ID is scoped by trial kind and environment set
+(e.g. `rlevo-episodic:cartpole`), so layout edits persist per task and never
+bleed into other environments. If you switch to an algorithm that logs
+different custom metrics on the same environment, click **Reset to default
+blueprint** in the viewer to refresh the cached layout.
 
 With two or more seeds of an environment, the run also gets that
 environment's cross-seed band, `runs/<run ID>/ppo.<env index>-<env>.band.rrd`:
-the seeds' mean and one standard deviation either side, drawn in grey over
-the seeds in each metric's view. The open command's `*.rrd` takes it in.
+the seeds' mean and one standard deviation either side, drawn in a
+deterministic hue per run label (`ppo mean (<n> seeds)`, `ppo − sd`,
+`ppo + sd`) over the seeds in each metric's view. The open command's `*.rrd`
+takes it in.
+
+### Comparing runs
+
+Two runs on the same environment with distinct `run_label`s share the same
+application ID and metric view origins (`/metrics/<metric>[/<phase>]/<env>`),
+so they overlay automatically once routed into one recording ID:
+
+```sh
+rerun rrd route --recording-id compare runs/<run A>/*.rrd runs/<run B>/*.rrd -o compare.rrd
+rerun rrd route compare.rrd runs/<run A>/ppo.rbl | rerun --bind 127.0.0.1 -
+```
+
+Append the `.rbl` in the second step: `rerun rrd route --recording-id` drops
+blueprint activation commands when combining multiple inputs, whereas
+`rerun rrd route` without `--recording-id` forwards them verbatim. Caveats:
+(1) give the two runs distinct `run_label`s so their paths do not collide;
+(2) metrics logged only by run B are not pre-placed in run A's blueprint (add
+them in the viewer or attach run B's `.rbl`); (3) frame and fan views in run
+A's blueprint follow run A's label (run B's frames and fans remain in the
+recording under its label).
 
 A generation run also gets a fan per trial: each generation's fitness as
 its whiskers, quartiles and median, which `EvolutionaryLoop` reports as

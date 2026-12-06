@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use rlevo::evo::strategy::StrategyMetrics;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo::harness::metrics::GENERATIONS;
-use rlevo::harness::report::BenchmarkReport;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
+use rlevo::harness::summary::SuiteSummary;
 
 use crate::strategy::evo_loop;
 use crate::well_siting::WellSiting;
@@ -19,7 +19,7 @@ const BUDGET: usize = 30;
 const BASE_SEED: u64 = 2026;
 
 /// Run the suite with the loop's budget at `generations`.
-fn run_suite(generations: usize) -> BenchmarkReport {
+fn run_suite(generations: usize) -> SuiteSummary {
     let config = EvaluatorConfig {
         num_trials_per_env: TRIALS,
         // The cap must not cut a trial short of the loop's own budget.
@@ -28,30 +28,30 @@ fn run_suite(generations: usize) -> BenchmarkReport {
         num_threads: Some(2),
         ..EvaluatorConfig::default()
     };
-    let mut reporter = LoggingReporter::new();
+    let mut sink = LoggingSink::new();
     Evaluator::new(config).run_trials(
         "byoe-2",
         &["well-siting".into()],
         |_key, seed, _agent_seed| GenerationTrial {
             probe: evo_loop(seed, generations).expect("checked at build-loop"),
         },
-        &mut reporter,
+        &mut sink,
     )
 }
 
 /// Each trial's best-ever cost, by trial index, after checking the trial.
 fn best_ever_by_trial(
-    report: &BenchmarkReport,
+    summary: &SuiteSummary,
     generations: usize,
 ) -> Result<BTreeMap<usize, f64>, String> {
-    if report.trials.len() != TRIALS {
+    if summary.trials.len() != TRIALS {
         return Err(format!(
-            "expected {TRIALS} trials, the report holds {}",
-            report.trials.len()
+            "expected {TRIALS} trials, the summary holds {}",
+            summary.trials.len()
         ));
     }
     let mut best = BTreeMap::new();
-    for trial in &report.trials {
+    for trial in &summary.trials {
         if trial.errored {
             return Err(format!(
                 "a trial errored: {}",

@@ -1,13 +1,13 @@
-//! Reserved for durable storage of benchmark reports.
+//! Reserved for durable storage of suite summaries.
 //!
 //! This module is a placeholder for a future queryable backing store that
-//! will persist [`BenchmarkReport`]s (e.g. an append-only log, an embedded
+//! will persist [`SuiteSummary`]s (e.g. an append-only log, an embedded
 //! database, or a cloud object-store adapter) beyond the single-file output
-//! produced by `reporter::json::JsonReporter` (feature `json`).
+//! produced by `sink::json::JsonSink` (feature `json`).
 //!
 //! No contract exists in 0.1.0 and no public items should be added until
-//! one is specified. Consumers should use `JsonReporter` and [`checkpoint`]
-//! for the report-persistence paths that ship today.
+//! one is specified. Consumers should use `JsonSink` and [`checkpoint`]
+//! for the summary-persistence paths that ship today.
 //!
-//! [`BenchmarkReport`]: crate::report::BenchmarkReport
+//! [`SuiteSummary`]: crate::summary::SuiteSummary
 //! [`checkpoint`]: crate::checkpoint

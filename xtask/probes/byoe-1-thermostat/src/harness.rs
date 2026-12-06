@@ -3,7 +3,7 @@
 
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo::harness::metrics::RETURN_MEAN;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
 
 use crate::policy::BangBang;
@@ -29,17 +29,17 @@ pub fn run() -> Result<String, String> {
         ..EvaluatorConfig::default()
     };
     let suite = Suite::new("byoe-1").with_env(ENV_ID, Thermostat::with_seed);
-    let mut reporter = LoggingReporter::default();
-    let report = Evaluator::new(config).run_suite(&suite, |_seed| BangBang, &mut reporter);
+    let mut sink = LoggingSink::default();
+    let summary = Evaluator::new(config).run_suite(&suite, |_seed| BangBang, &mut sink);
 
-    if report.trials.len() != TRIALS {
+    if summary.trials.len() != TRIALS {
         return Err(format!(
-            "expected {TRIALS} trials, the report holds {}",
-            report.trials.len()
+            "expected {TRIALS} trials, the summary holds {}",
+            summary.trials.len()
         ));
     }
     let mut returns = Vec::with_capacity(TRIALS);
-    for trial in &report.trials {
+    for trial in &summary.trials {
         if trial.errored {
             return Err(format!(
                 "a trial on `{}` errored: {}",

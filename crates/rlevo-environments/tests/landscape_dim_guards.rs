@@ -129,7 +129,7 @@ static FIXED_2D_LANDSCAPES: &[&str] = &[
 ];
 
 /// Modules under `src/landscapes/` that do not define a landscape.
-static NON_LANDSCAPE_MODULES: &[&str] = &["render"];
+static NON_LANDSCAPE_MODULES: &[&str] = &[];
 
 /// `dim == 0` is never a legal landscape: constructing one either produces
 /// `NaN` outright or silently evaluates to the optimum value, and both

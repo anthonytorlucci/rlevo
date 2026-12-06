@@ -44,7 +44,7 @@ pub mod entity;
 pub mod grid;
 pub mod observation;
 pub mod placement;
-pub mod render;
+pub(crate) mod render;
 pub mod reward;
 pub mod state;
 
@@ -66,7 +66,6 @@ pub use observation::{GridObservation, OBS_CHANNELS, UNSEEN_TYPE, VIEW_SIZE};
 pub use placement::{
     PlacementError, Rect, is_free, no_reject, place_agent, place_obj, random_direction, sample_pos,
 };
-pub use render::render_ascii;
 pub use reward::success_reward;
 pub use state::GridState;
 

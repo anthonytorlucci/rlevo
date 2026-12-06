@@ -17,9 +17,9 @@ use rlevo_evolution::fitness::FromLandscape;
 use rlevo_evolution::strategy::{EvolutionaryLoop, StrategyMetrics};
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{
@@ -47,7 +47,7 @@ fn run(dir: &Path, env: &str, trials: usize, names: &[&str], generations: bool) 
         None,
         RUN_ID.to_string(),
     ));
-    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    let mut report = SuiteSummary::new("fan".to_string(), 0);
     for idx in 0..trials {
         let key = TrialKey {
             env_idx: 0,
@@ -78,7 +78,7 @@ fn run(dir: &Path, env: &str, trials: usize, names: &[&str], generations: bool) 
                 .collect();
             sink.on_metrics(&info, boundary, &metrics);
         }
-        let trial = TrialReport::new(key, env.to_string(), idx as u64);
+        let trial = TrialSummary::new(key, env.to_string(), idx as u64);
         sink.on_trial_end(&info, &trial);
         report.trials.push(trial);
     }
@@ -110,7 +110,7 @@ fn each_trial_gets_a_fan_and_a_member_no_view_or_band() {
         assert_eq!(views.len(), 1, "{layout:#?}");
         let expected: Vec<String> = MEMBERS
             .iter()
-            .map(|m| format!("+ /metrics/ea/fitness/{m}/ppo/sphere/{idx}"))
+            .map(|m| format!("+ /metrics/ea/fitness/{m}/sphere/ppo/{idx}"))
             .collect();
         assert_eq!(views[0].contents, expected);
         assert_eq!(views[0].origin, "/metrics/ea/fitness");
@@ -126,7 +126,7 @@ fn each_trial_gets_a_fan_and_a_member_no_view_or_band() {
 
     let band = read(&dir.path().join(RUN_ID).join("ppo.0-sphere.band.rrd"));
     let entities = band.entities();
-    assert!(entities.contains("/metrics/ea/best_fitness/ppo/sphere/band/mean"));
+    assert!(entities.contains("/metrics/ea/best_fitness/sphere/ppo/band/mean"));
     assert!(
         !entities
             .iter()
@@ -148,9 +148,9 @@ fn a_partial_family_lists_what_it_logged() {
     assert_eq!(
         views[0].contents,
         [
-            "+ /metrics/x/q25/ppo/env/0",
-            "+ /metrics/x/median/ppo/env/0",
-            "+ /metrics/x/q75/ppo/env/0",
+            "+ /metrics/x/q25/env/ppo/0",
+            "+ /metrics/x/median/env/ppo/0",
+            "+ /metrics/x/q75/env/ppo/0",
         ]
     );
 }
@@ -190,7 +190,7 @@ fn a_fans_members_are_styled_as_one() {
         ("q75", "q75", 1.5),
         ("whisker_hi", "whisker", 1.0),
     ] {
-        let entity = path(&format!("/metrics/ea/fitness/{m}/ppo/env/1"));
+        let entity = path(&format!("/metrics/ea/fitness/{m}/env/ppo/1"));
         let names = common::frame_strings(
             &rec,
             &entity,
@@ -205,7 +205,7 @@ fn a_fans_members_are_styled_as_one() {
     assert_eq!(seen.len(), 5);
     assert!(seen.iter().all(|c| *c == seen[0]), "one colour: {seen:?}");
     let other = read(&trial_file(dir.path(), RUN_ID, "ppo", 0, "env", 0));
-    let first = colours(&other, &path("/metrics/ea/fitness/median/ppo/env/0"));
+    let first = colours(&other, &path("/metrics/ea/fitness/median/env/ppo/0"));
     assert_ne!(first, [seen[0]], "another trial, another colour");
 }
 
@@ -298,7 +298,7 @@ fn a_real_generation_run_draws_its_fans() {
         .iter()
         .map(|m| {
             rec.series(
-                &path(&format!("/metrics/ea/fitness/{m}/ga/sphere/0")),
+                &path(&format!("/metrics/ea/fitness/{m}/sphere/ga/0")),
                 "generation",
             )
         })
@@ -336,7 +336,7 @@ fn sink_on(dir: &Path, env: &str, trials: usize) -> RerunSink {
 
 /// Runs trial `idx` of `env` on `sink`, logging `names` at two generations,
 /// and returns its report.
-fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String]) -> TrialReport {
+fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String]) -> TrialSummary {
     let key = TrialKey {
         env_idx: 0,
         trial_idx: idx,
@@ -347,7 +347,7 @@ fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String
         let metrics: Vec<Metric> = names.iter().map(|n| scalar(n, 1.0)).collect();
         sink.on_metrics(&info, Boundary::Generation { generation }, &metrics);
     }
-    let report = TrialReport::new(key, env.to_string(), idx as u64);
+    let report = TrialSummary::new(key, env.to_string(), idx as u64);
     sink.on_trial_end(&info, &report);
     report
 }
@@ -386,7 +386,7 @@ fn a_resumed_run_keeps_the_earlier_trials_fans() {
     drop(first);
     let mut resumed = sink_on(dir.path(), "sphere", 2);
     let later = generation_trial(&mut resumed, "sphere", 1, &names);
-    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    let mut report = SuiteSummary::new("fan".to_string(), 0);
     report.trials.extend([earlier, later]);
     resumed.on_suite_end(&report);
 
@@ -411,7 +411,7 @@ fn fans_are_in_family_then_trial_order() {
     let mut names = fan_names("ea/fitness");
     names.extend(fan_names("ea/novelty"));
     let mut sink = sink_on(dir.path(), "env", 3);
-    let mut report = BenchmarkReport::new("fan".to_string(), 0);
+    let mut report = SuiteSummary::new("fan".to_string(), 0);
     for idx in [2, 0, 1] {
         report
             .trials
@@ -454,8 +454,8 @@ fn a_scene_scalar_called_median_is_not_a_fan() {
     let scene = rlevo_core::render::Scene::new().with_scalar("median", 2.0);
     let none = std::collections::BTreeMap::new();
     for step in 0..3 {
-        let frame = rlevo_harness::reporter::Frame::new(
-            rlevo_harness::report::Phase::Evaluation,
+        let frame = rlevo_harness::sink::Frame::new(
+            rlevo_harness::summary::Phase::Evaluation,
             0,
             0,
             step,
@@ -465,9 +465,9 @@ fn a_scene_scalar_called_median_is_not_a_fan() {
         );
         sink.on_frame(&info, &frame);
     }
-    let report = TrialReport::new(key, "env".to_string(), 0);
+    let report = TrialSummary::new(key, "env".to_string(), 0);
     sink.on_trial_end(&info, &report);
-    let mut run = BenchmarkReport::new("fan".to_string(), 0);
+    let mut run = SuiteSummary::new("fan".to_string(), 0);
     run.trials.push(report);
     sink.on_suite_end(&run);
     let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
@@ -494,8 +494,8 @@ fn a_fan_named_as_its_environment_keeps_its_own_view() {
         .with_points("cart", [rlevo_core::render::Point2::new(0.0, 0.0)]);
     let none = std::collections::BTreeMap::new();
     for step in 0..2_usize {
-        let frame = rlevo_harness::reporter::Frame::new(
-            rlevo_harness::report::Phase::Training,
+        let frame = rlevo_harness::sink::Frame::new(
+            rlevo_harness::summary::Phase::Training,
             0,
             step,
             step as u64,
@@ -517,9 +517,9 @@ fn a_fan_named_as_its_environment_keeps_its_own_view() {
             &metrics,
         );
     }
-    let report = TrialReport::new(key, "cartpole".to_string(), 0);
+    let report = TrialSummary::new(key, "cartpole".to_string(), 0);
     sink.on_trial_end(&info, &report);
-    let mut run = BenchmarkReport::new("fan".to_string(), 0);
+    let mut run = SuiteSummary::new("fan".to_string(), 0);
     run.trials.push(report);
     sink.on_suite_end(&run);
     let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
@@ -529,4 +529,96 @@ fn a_fan_named_as_its_environment_keeps_its_own_view() {
     let mut classes: Vec<&str> = views.iter().map(|v| v.class.as_str()).collect();
     classes.sort_unstable();
     assert_eq!(classes, ["2D", "TimeSeries"]);
+}
+
+/// Row 12: a real `CoEvolutionaryLoop` run through `Evaluator::run_trials`
+/// records `coea/*` metrics per trial on `generation`, matching the report.
+#[test]
+fn a_real_coevolution_run_records_coea_metrics() {
+    use burn::tensor::{Tensor, TensorData};
+    use rlevo_core::objective::ObjectiveSense;
+    use rlevo_evolution::coevolution::{
+        CoEAMetrics, CoEvolutionaryLoop, CompetitiveCoEA, CompetitiveCoEAParams, CoupledFitness,
+    };
+
+    struct RowRamp;
+    impl CoupledFitness for RowRamp {
+        fn evaluate_coupled(&self, populations: &[Tensor<2>]) -> Vec<Tensor<1>> {
+            populations
+                .iter()
+                .map(|p| {
+                    let n = p.dims()[0];
+                    #[allow(clippy::cast_precision_loss)]
+                    let v: Vec<f32> = (0..n).map(|i| i as f32).collect();
+                    Tensor::<1>::from_data(TensorData::new(v, [n]), &p.device())
+                })
+                .collect()
+        }
+
+        fn sense(&self) -> ObjectiveSense {
+            ObjectiveSense::Maximize
+        }
+    }
+
+    if !rerun::decide_logging_enabled(true) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a directory");
+    let cfg = EvaluatorConfig {
+        num_trials_per_env: 2,
+        max_generations: 4,
+        num_threads: Some(2),
+        ..EvaluatorConfig::default()
+    };
+    let ga = || GaConfig {
+        pop_size: 4,
+        genome_dim: 2,
+        bounds: Bounds::new(0.0, 1.0),
+        mutation_sigma: NonNegativeRate::new(0.1),
+        selection: GaSelection::Tournament { size: 2 },
+        crossover: GaCrossover::BlxAlpha {
+            alpha: NonNegativeRate::new(0.5),
+        },
+        replacement: GaReplacement::Elitist { elitism_k: 1 },
+    };
+    let mut sink = RerunSink::new(RerunConfig::new(dir.path(), "coea")).expect("a sink");
+    let report = Evaluator::new(cfg).run_trials(
+        "coea-suite",
+        &["ramp".into()],
+        |_key, seed, _agent| {
+            let algo =
+                CompetitiveCoEA::new(GeneticAlgorithm::new(), GeneticAlgorithm::new(), RowRamp);
+            let params = CompetitiveCoEAParams {
+                params_a: ga(),
+                params_b: ga(),
+            };
+            GenerationTrial {
+                probe: CoEvolutionaryLoop::new(algo, params, seed, Device::flex(), 4)
+                    .expect("valid params"),
+            }
+        },
+        &mut sink,
+    );
+    let run_id = report.run_id.as_deref().expect("a run ID");
+    let layout = read_blueprint(&blueprint_file(dir.path(), run_id, "coea"));
+    assert_eq!(layout.application_id, "rlevo-generation:ramp");
+    assert_views_match_data(&layout, &dir.path().join(run_id));
+
+    for trial in &report.trials {
+        let idx = trial.key.trial_idx;
+        let rec = read(&trial_file(dir.path(), run_id, "coea", 0, "ramp", idx));
+        assert_eq!(rec.application_id, "rlevo-generation:ramp");
+        for metric in [
+            CoEAMetrics::BEST_FITNESS_A,
+            CoEAMetrics::BEST_FITNESS_B,
+            CoEAMetrics::BINDING_FITNESS,
+        ] {
+            let rows = rec.series(
+                &path(&format!("/metrics/{metric}/ramp/coea/{idx}")),
+                "generation",
+            );
+            assert_eq!(rows.len(), 4, "{metric} trial {idx}: {rows:?}");
+            assert!((rows[3].1 - trial.scalars[metric]).abs() < 1e-9);
+        }
+    }
 }

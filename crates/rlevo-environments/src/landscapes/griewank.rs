@@ -15,7 +15,7 @@ use rlevo_core::config::{self, ConfigError};
 use rlevo_core::fitness::Landscape;
 
 /// Griewank function evaluator with configurable dimensionality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Griewank {
     /// Number of input dimensions.
     dim: usize,
@@ -46,21 +46,6 @@ impl Griewank {
     pub const fn bounds(&self) -> (f64, f64) {
         (-600.0, 600.0)
     }
-
-    /// 2D projection of [`evaluate`](Self::evaluate) for visualisation.
-    ///
-    /// Coordinates beyond the first two are held at `0.0` so the rendered slice
-    /// passes through the global optimum at the origin.
-    fn evaluate_2d(self, x: f64, y: f64) -> f64 {
-        let mut p = vec![0.0_f64; self.dim];
-        if !p.is_empty() {
-            p[0] = x;
-        }
-        if p.len() >= 2 {
-            p[1] = y;
-        }
-        self.evaluate(&p)
-    }
 }
 
 impl Landscape for Griewank {
@@ -81,28 +66,6 @@ impl Landscape for Griewank {
             })
             .product();
         sum - prod + 1.0
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ASCII renderer
-// ---------------------------------------------------------------------------
-
-impl crate::render::AsciiRenderable for Griewank {
-    fn render_ascii(&self) -> String {
-        super::render::render_landscape_ascii(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Griewank",
-        )
-    }
-
-    fn render_styled(&self) -> crate::render::StyledFrame {
-        super::render::render_landscape_styled(
-            |x, y| self.evaluate_2d(x, y),
-            self.bounds(),
-            "Griewank",
-        )
     }
 }
 
@@ -143,44 +106,5 @@ mod tests {
         let g = Griewank::new(2).expect("dim >= 1");
         let expected = 2.0 / 4000.0 - (1.0_f64).cos() * (1.0_f64 / 2.0_f64.sqrt()).cos() + 1.0;
         assert_relative_eq!(g.evaluate(&[1.0, 1.0]), expected, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn render_styled_matches_ascii() {
-        use crate::render::AsciiRenderable;
-
-        let g = Griewank::new(2).expect("dim >= 1");
-        let plain_no_trailing: String = g.render_ascii().lines().collect::<Vec<_>>().join("\n");
-        assert_eq!(g.render_styled().plain_text(), plain_no_trailing);
-    }
-
-    #[test]
-    fn render_styled_uses_best_palette() {
-        use crate::render::AsciiRenderable;
-        use crate::render::palette::{BEST_FG, BEST_MODIFIER};
-
-        let g = Griewank::new(2).expect("dim >= 1");
-        let styled = g.render_styled();
-        let label = styled.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.text == "Griewank")
-            .expect("Griewank label span present");
-        assert_eq!(label.style.fg, Some(BEST_FG));
-        assert!(label.style.modifier.contains(BEST_MODIFIER));
-    }
-
-    #[test]
-    fn render_ascii_within_width_budget() {
-        use crate::render::AsciiRenderable;
-
-        let g = Griewank::new(2).expect("dim >= 1");
-        for line in g.render_ascii().lines() {
-            assert!(
-                line.chars().count() <= 80,
-                "line exceeds 80 cols: {line:?} ({} chars)",
-                line.chars().count()
-            );
-        }
     }
 }

@@ -6,31 +6,25 @@
 //! The shared trait surface (`Environment`, `Agent`, `GenerationProbe`,
 //! `Landscape`, `SeedStream`) lives in
 //! `rlevo-core`. This crate provides everything needed to drive those traits
-//! and produce structured reports:
+//! and produce structured summaries:
 //!
 //! - [`evaluator`] — trial-level parallel runner (rayon) with checkpoint resume.
 //! - [`suite`] — grouping and factory type for environments under test.
 //! - [`metrics`] — core statistics (return, length, throughput), EA metrics, and
 //!   RL metric name constants.
-//! - [`metrics_registry`] — shared registry for metric name constants used
-//!   across evaluator and reporter.
-//! - [`reporter`] — event-sink trait plus `logging` and `json` sinks.
-//! - [`report`] — in-memory report types written by the evaluator.
-//! - [`checkpoint`] — atomic partial-report persistence for crash recovery.
+//! - [`sink`] — event-sink trait ([`sink::RunSink`]) plus `logging` and `json` sinks.
+//! - [`summary`] — in-memory summary types written by the evaluator.
+//! - [`checkpoint`] — atomic partial-summary persistence for crash recovery.
 //! - [`task`] — the task fingerprint that says two runs faced the same task.
-//! - `record` *(feature `record`)* — per-episode binary recording surface.
 
 pub mod checkpoint;
 pub mod evaluator;
 pub mod metrics;
-pub mod metrics_registry;
-#[cfg(feature = "record")]
-pub mod record;
-pub mod report;
-pub mod reporter;
+pub mod sink;
 #[doc(hidden)]
 pub mod storage;
 pub mod suite;
+pub mod summary;
 pub mod task;
 
 // The build script's commit rules, compiled here only so they are tested.

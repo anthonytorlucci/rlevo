@@ -1,10 +1,11 @@
 //! The harness run: the tank farm behind `TimeLimit`, registered as itself,
 //! driven through `Evaluator::run_suite` against the proportional policy.
 
+use rlevo::core::render::{Point2, Rect, Scene};
 use rlevo::envs::wrappers::TimeLimit;
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
 use rlevo::harness::metrics::RETURN_MEAN;
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
 
 use crate::TIME_LIMIT;
@@ -13,6 +14,31 @@ use crate::tank_farm::{ENV_ID, TankFarm};
 
 const EPISODES: usize = 3;
 const TRIALS: usize = 2;
+
+/// Draw the two tanks and their fluid levels through `Suite::with_scene`,
+/// testing the closure-based drawing seam on a wrapped `TimeLimit<TankFarm>`
+/// without implementing `SceneSource` on `TankFarm`.
+pub fn scene(env: &TimeLimit<TankFarm>) -> Scene {
+    let [h1, h2] = env.inner().state().levels;
+    Scene::new()
+        .with_bounds(Rect::new(Point2::new(0.0, 0.0), Point2::new(3.0, 1.2)))
+        .with_boxes(
+            "tank1/outline",
+            [Rect::new(Point2::new(0.25, 0.0), Point2::new(1.25, 1.0))],
+        )
+        .with_boxes(
+            "tank1/fluid",
+            [Rect::new(Point2::new(0.25, 0.0), Point2::new(1.25, h1))],
+        )
+        .with_boxes(
+            "tank2/outline",
+            [Rect::new(Point2::new(1.75, 0.0), Point2::new(2.75, 1.0))],
+        )
+        .with_boxes(
+            "tank2/fluid",
+            [Rect::new(Point2::new(1.75, 0.0), Point2::new(2.75, h2))],
+        )
+}
 
 /// Run the suite and check the report it returns.
 ///
@@ -33,17 +59,17 @@ pub fn run() -> Result<String, String> {
     let suite = Suite::new("byoe-1").with_env(ENV_ID, |seed| {
         TimeLimit::new(TankFarm::with_seed(seed), TIME_LIMIT)
     });
-    let mut reporter = LoggingReporter::default();
-    let report = Evaluator::new(config).run_suite(&suite, |_seed| Proportional, &mut reporter);
+    let mut sink = LoggingSink::default();
+    let summary = Evaluator::new(config).run_suite(&suite, |_seed| Proportional, &mut sink);
 
-    if report.trials.len() != TRIALS {
+    if summary.trials.len() != TRIALS {
         return Err(format!(
-            "expected {TRIALS} trials, the report holds {}",
-            report.trials.len()
+            "expected {TRIALS} trials, the summary holds {}",
+            summary.trials.len()
         ));
     }
     let mut returns = Vec::with_capacity(TRIALS);
-    for trial in &report.trials {
+    for trial in &summary.trials {
         if trial.errored {
             return Err(format!(
                 "a trial on `{}` errored: {}",

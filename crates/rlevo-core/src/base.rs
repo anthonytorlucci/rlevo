@@ -28,12 +28,10 @@ use std::fmt::Debug;
 /// wire and pushed hand-written impls onto types serde cannot derive for.
 ///
 /// A consumer that genuinely needs to persist a domain type declares the bound at
-/// **its own** seam, where the requirement actually arises. `RecordingTap`'s
-/// `where E::ActionType: Serialize` is the reference shape (see
-/// `rlevo_harness::record::env_tap`: the bound sits on `RecordingTap`'s
-/// `Environment` impl and on the inherent impl that holds its private
-/// `capture_frame`). Do not reinstate a universal serde bound here to save a
-/// downstream `where` clause.
+/// **its own** seam, where the requirement actually arises (for example,
+/// `Suite::with_task` binds `C: Serialize` on the config it fingerprints).
+/// Do not reinstate a universal serde bound here to save a downstream `where`
+/// clause.
 ///
 /// Concrete observation types are still expected to derive `Serialize` /
 /// `Deserialize` (`docs/rules.md` §8) — this removes a universal *obligation*,

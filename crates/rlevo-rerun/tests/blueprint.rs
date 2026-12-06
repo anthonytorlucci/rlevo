@@ -1,6 +1,6 @@
 //! The run's blueprint, read back from its file.
 //!
-//! Each test drives a [`RerunSink`] by hand through the `Reporter` calls,
+//! Each test drives a [`RerunSink`] by hand through the `RunSink` calls,
 //! then opens the `.rbl` with rerun's own reader and holds it to the trial
 //! files beside it. The file's path comes from the documented rule; nothing
 //! hands it over.
@@ -17,9 +17,9 @@ use common::{
 
 use rlevo_core::environment::EpisodeStatus;
 use rlevo_harness::metrics::Metric;
-use rlevo_harness::report::{BenchmarkReport, EpisodeSummary, Phase, TrialReport};
-use rlevo_harness::reporter::{Boundary, Reporter};
+use rlevo_harness::sink::{Boundary, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
+use rlevo_harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 // ── Driving the sink by hand ────────────────────────────────────────────────
@@ -37,7 +37,7 @@ fn suite(run_id: &str, env_ids: &[&str]) -> SuiteInfo {
 }
 
 fn suite_end(sink: &mut RerunSink) {
-    sink.on_suite_end(&BenchmarkReport::new("suite".to_string(), 0));
+    sink.on_suite_end(&SuiteSummary::new("suite".to_string(), 0));
 }
 
 fn trial(env_idx: usize, trial_idx: usize, env_id: &str) -> TrialInfo {
@@ -48,8 +48,8 @@ fn trial(env_idx: usize, trial_idx: usize, env_id: &str) -> TrialInfo {
     )
 }
 
-fn report(trial: &TrialInfo) -> TrialReport {
-    TrialReport::new(trial.key, trial.env_id.clone(), trial.trial_seed)
+fn report(trial: &TrialInfo) -> TrialSummary {
+    TrialSummary::new(trial.key, trial.env_id.clone(), trial.trial_seed)
 }
 
 fn sink(dir: &Path, label: &str) -> RerunSink {
@@ -185,11 +185,11 @@ fn a_phase_has_its_own_view() {
     assert_ne!(train[0].origin, eval[0].origin);
     assert_eq!(
         train[0].origin,
-        parts(&["metrics", "episode_return", "train", "ppo", "cartpole"]).to_string()
+        parts(&["metrics", "episode_return", "train", "cartpole"]).to_string()
     );
     assert_eq!(
         eval[0].origin,
-        parts(&["metrics", "episode_return", "eval", "ppo", "cartpole"]).to_string()
+        parts(&["metrics", "episode_return", "eval", "cartpole"]).to_string()
     );
     assert!(layout.titled("episode_return").is_empty());
 }
@@ -238,7 +238,7 @@ fn two_environments_are_two_named_grids_under_tabs() {
         assert_eq!(grid.contents.len(), 6);
         for view in &grid.contents {
             let origin = &layout.view(view).origin;
-            assert!(origin.ends_with(&format!("/ppo/{env}")), "{env}: {origin}");
+            assert!(origin.ends_with(&format!("/{env}")), "{env}: {origin}");
         }
     }
     assert_eq!(layout.containers.len(), 3, "{layout:#?}");
@@ -290,7 +290,7 @@ fn an_episodic_run_opens_on_step() {
     let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
 
     assert_eq!(layout.timeline.as_deref(), Some("step"));
-    assert_eq!(layout.application_id, "rlevo-episodic");
+    assert_eq!(layout.application_id, "rlevo-episodic:cartpole");
 }
 
 /// Rule 7, a generation run: the `generation` timeline, the generation
@@ -316,7 +316,7 @@ fn a_generation_run_opens_on_generation() {
     let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "cmaes"));
 
     assert_eq!(layout.timeline.as_deref(), Some("generation"));
-    assert_eq!(layout.application_id, "rlevo-generation");
+    assert_eq!(layout.application_id, "rlevo-generation:sphere");
     assert_eq!(read(&sink.files()[0]).application_id, layout.application_id);
     assert_views_match_data(&layout, &dir.path().join(RUN_ID));
     assert_eq!(layout.titled("ea/best_fitness").len(), 1);
@@ -341,7 +341,7 @@ fn free_text_is_escaped_once() {
         .expect("a loss view for the free-text environment");
     assert_eq!(
         loss.origin,
-        parts(&["metrics", "rl", "loss", "my run/a", "Cart Pole/v1"]).to_string()
+        parts(&["metrics", "rl", "loss", "Cart Pole/v1"]).to_string()
     );
     let names: Vec<_> = grids(&layout).iter().map(|g| g.name.clone()).collect();
     assert_eq!(
@@ -383,7 +383,10 @@ fn a_run_that_logged_no_metric_has_no_blueprint() {
     suite_end(&mut sink);
 
     assert_eq!(sink.files().len(), 1, "the trial is written");
-    assert_eq!(read(&sink.files()[0]).application_id, "rlevo-generation");
+    assert_eq!(
+        read(&sink.files()[0]).application_id,
+        "rlevo-generation:sphere"
+    );
     assert!(!blueprint_file(dir.path(), RUN_ID, "ga").exists());
 }
 
@@ -440,7 +443,7 @@ fn the_open_command_names_the_blueprint() {
     assert_eq!(
         open_command(&sink),
         format!(
-            "cat {}/*.rrd {} | rerun --bind 127.0.0.1 -",
+            "rerun rrd route {}/*.rrd {} | rerun --bind 127.0.0.1 -",
             dir.path().join(RUN_ID).display(),
             blueprint.display()
         )
@@ -483,7 +486,7 @@ fn the_open_command_quotes_a_spaced_directory_and_the_blueprint_whole() {
     assert_eq!(
         open_command(&sink),
         format!(
-            "cat '{}'/*.rrd '{}' | rerun --bind 127.0.0.1 -",
+            "rerun rrd route '{}'/*.rrd '{}' | rerun --bind 127.0.0.1 -",
             dir.join(RUN_ID).display(),
             blueprint.display()
         )
@@ -501,7 +504,7 @@ fn a_second_run_does_not_name_the_first_runs_blueprint() {
     assert_eq!(
         open_command(&sink),
         format!(
-            "cat {}/*.rrd {} | rerun --bind 127.0.0.1 -",
+            "rerun rrd route {}/*.rrd {} | rerun --bind 127.0.0.1 -",
             dir.path().join(RUN_ID).display(),
             blueprint_file(dir.path(), RUN_ID, "ppo").display()
         )
@@ -569,4 +572,58 @@ fn every_view_shows_the_whole_run() {
         );
     }
     assert_views_match_data(&layout, &dir.path().join(RUN_ID));
+}
+
+/// Two runs on the same environment with different run labels share the same
+/// scoped application ID, the same grid and metric-view IDs, and metric view
+/// origins that cover both runs' trials and bands automatically.
+#[test]
+fn two_labels_on_one_env_share_application_id_origins_and_view_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ppo = sink(dir.path(), "ppo");
+    record_episodic(&mut ppo, "00000000000000c1", &["cartpole"], 2);
+    let mut sac = sink(dir.path(), "sac");
+    record_episodic(&mut sac, "00000000000000c2", &["cartpole"], 2);
+
+    let ppo_layout = read_blueprint(&blueprint_file(dir.path(), "00000000000000c1", "ppo"));
+    let sac_layout = read_blueprint(&blueprint_file(dir.path(), "00000000000000c2", "sac"));
+
+    assert_eq!(ppo_layout.application_id, "rlevo-episodic:cartpole");
+    assert_eq!(sac_layout.application_id, ppo_layout.application_id);
+    assert_eq!(ppo_layout.root, sac_layout.root);
+
+    let ppo_views: Vec<(&str, &str, &str)> = ppo_layout
+        .views
+        .iter()
+        .map(|v| (v.entity.as_str(), v.title.as_str(), v.origin.as_str()))
+        .collect();
+    let sac_views: Vec<(&str, &str, &str)> = sac_layout
+        .views
+        .iter()
+        .map(|v| (v.entity.as_str(), v.title.as_str(), v.origin.as_str()))
+        .collect();
+    assert_eq!(ppo_views, sac_views);
+
+    // Every metric and band entity from `sac` sits under `ppo`'s view origins.
+    assert_views_match_data(&ppo_layout, &dir.path().join("00000000000000c2"));
+}
+
+/// Two runs on different environment sets get distinct application IDs so
+/// viewer layout edits on one never bleed into the other.
+#[test]
+fn different_environments_get_distinct_application_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = sink(dir.path(), "ppo");
+    record_episodic(&mut a, "00000000000000d1", &["cartpole"], 1);
+    let mut b = sink(dir.path(), "ppo");
+    record_episodic(&mut b, "00000000000000d2", &["pendulum"], 1);
+    let mut c = sink(dir.path(), "ppo");
+    record_episodic(&mut c, "00000000000000d3", &["cartpole", "pendulum"], 1);
+
+    let la = read_blueprint(&blueprint_file(dir.path(), "00000000000000d1", "ppo"));
+    let lb = read_blueprint(&blueprint_file(dir.path(), "00000000000000d2", "ppo"));
+    let lc = read_blueprint(&blueprint_file(dir.path(), "00000000000000d3", "ppo"));
+    assert_eq!(la.application_id, "rlevo-episodic:cartpole");
+    assert_eq!(lb.application_id, "rlevo-episodic:pendulum");
+    assert_eq!(lc.application_id, "rlevo-episodic:cartpole:pendulum");
 }

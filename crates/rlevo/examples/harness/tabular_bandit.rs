@@ -1,7 +1,7 @@
 //! Benchmark: sample-average `$\epsilon$`-greedy agent on the ten-armed bandit.
 //!
 //! Demonstrates the harness path (`Suite` → `Evaluator::run_suite` →
-//! `BenchmarkReport`) running against [`TenArmedBandit`]. The environment is
+//! `SuiteSummary`) running against [`TenArmedBandit`]. The environment is
 //! registered as itself: `Suite::with_env` takes a constructor from a seed,
 //! and `TenArmedBandit::with_seed` is one.
 //!
@@ -30,7 +30,7 @@ use rand::Rng;
 use rand_distr::{Distribution, Uniform};
 use rlevo::envs::classic::{TenArmedBandit, TenArmedBanditAction, TenArmedBanditObservation};
 use rlevo::harness::evaluator::{Evaluator, EvaluatorConfig};
-use rlevo::harness::reporter::logging::LoggingReporter;
+use rlevo::harness::sink::logging::LoggingSink;
 use rlevo::harness::suite::Suite;
 use rlevo::prelude::{Agent, DiscreteAction, Transition};
 
@@ -118,11 +118,11 @@ fn main() {
         .with_env("ten-armed-bandit-default", TenArmedBandit::with_seed);
 
     let evaluator = Evaluator::new(cfg);
-    let mut reporter = LoggingReporter::new();
-    let report = evaluator.run_suite(&suite, |_s| SampleAverageAgent::new(0.1), &mut reporter);
+    let mut sink = LoggingSink::new();
+    let summary = evaluator.run_suite(&suite, |_s| SampleAverageAgent::new(0.1), &mut sink);
 
-    println!("=== {} ===", report.suite_name);
-    for trial in &report.trials {
+    println!("=== {} ===", summary.suite_name);
+    for trial in &summary.trials {
         let ret = trial.scalars.get("return/mean").copied().unwrap_or(0.0);
         println!(
             "{:>16} trial={} seed={:>20} return/mean={:.3}",

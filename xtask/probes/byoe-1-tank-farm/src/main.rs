@@ -24,7 +24,7 @@
 
 // The lower levels compile a prefix of the walk, which leaves the items the
 // later steps use without a caller.
-#![cfg_attr(not(feature = "harness"), allow(dead_code))]
+#![cfg_attr(not(feature = "rerun"), allow(dead_code))]
 
 mod tank_farm;
 
@@ -33,6 +33,12 @@ mod policy;
 
 #[cfg(feature = "harness")]
 mod harness;
+
+#[cfg(feature = "json")]
+mod json;
+
+#[cfg(feature = "rerun")]
+mod rerun;
 
 use rlevo::core::action::ContinuousAction;
 use rlevo::core::base::{Action, Observation};
@@ -62,6 +68,14 @@ fn main() {
     report("post-terminal", contract());
     #[cfg(feature = "harness")]
     report("run-suite", harness::run());
+    #[cfg(feature = "json")]
+    if let Err(detail) = json::run() {
+        report("export-json", Err(detail));
+    }
+    #[cfg(feature = "rerun")]
+    if let Err(detail) = rerun::run() {
+        report("stream-rerun", Err(detail));
+    }
 }
 
 fn report(label: &str, outcome: Result<String, String>) {
