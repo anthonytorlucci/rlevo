@@ -47,8 +47,8 @@ fn main() {
         shape,
     );
 
-    let mut env = PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false), false)
-        .expect("valid config");
+    let mut env =
+        PixelGridEnv::with_config(PixelGridConfig::new(100, 0, false)).expect("valid config");
     let snap = env.reset().expect("reset");
 
     let agent = env.state().agent();

@@ -105,21 +105,26 @@ pub(crate) fn env_names(env_ids: &[String]) -> Vec<String> {
 /// the same task (including cross-algorithm comparisons) and never bleed
 /// across different environments.
 ///
+/// The names are sorted first, so the ID is of the set and not of the order
+/// a suite lists it in: two suites over the same environments share one ID
+/// whichever comes first in each.
+///
 /// Uses `:` as separator and [`file_safe`] segments (ASCII alphanumeric,
 /// `_`, `-`), which rerun accepts verbatim with no migration or warning.
 /// Long names fall back to a bounded prefix or count with an 8-hex FNV-1a
-/// digest of the full environment list.
+/// digest of the full, sorted environment list.
 pub(crate) fn application_id(kind: TrialKind, env_names: &[String]) -> String {
     let prefix = kind.prefix();
     if env_names.is_empty() {
         return prefix.to_string();
     }
-    let safe: Vec<String> = env_names.iter().map(|name| file_safe(name)).collect();
+    let mut refs: Vec<&str> = env_names.iter().map(String::as_str).collect();
+    refs.sort_unstable();
+    let safe: Vec<String> = refs.iter().map(|name| file_safe(name)).collect();
     let candidate = format!("{prefix}:{}", safe.join(":"));
     if candidate.len() <= MAX_APP_ID_BYTES {
         return candidate;
     }
-    let refs: Vec<&str> = env_names.iter().map(String::as_str).collect();
     let digest = (fnv1a_64(FNV1A_OFFSET, &refs) & 0xffff_ffff) as u32;
     if safe.len() == 1 {
         // Reserve `:{trunc}-{8hex}` within `MAX_APP_ID_BYTES`.
@@ -989,7 +994,15 @@ mod tests {
                 "mountain_car_continuous",
             ]),
         );
-        assert_ne!(long_multi, long_multi_reordered);
+        assert_eq!(
+            long_multi, long_multi_reordered,
+            "the ID is of the environment set, not its order"
+        );
+        assert_eq!(
+            application_id(TrialKind::Episodic, &s(&["pendulum", "cartpole"])),
+            multi,
+            "the ID is of the environment set, not its order"
+        );
 
         // Every produced ID is accepted by rerun with zero migration.
         for id in [

@@ -132,8 +132,9 @@
 //! the viewer as the active one. The recording's application ID is scoped by
 //! trial kind and the suite's environment set (for example,
 //! `rlevo-episodic:cartpole` or `rlevo-generation:sphere`; multi-environment
-//! suites join names with `:` up to 64 bytes and fall back to a count plus a
-//! short digest beyond that). Because of that scoping, layout edits made in
+//! suites join names, sorted, with `:` up to 64 bytes and fall back to a
+//! count plus a short digest beyond that, so the order a suite lists its
+//! environments in does not change the ID). Because of that scoping, layout edits made in
 //! the viewer persist across runs on the same task—including cross-algorithm
 //! comparisons—and never bleed into unrelated environments. When switching to
 //! an algorithm that logs different custom metrics on the same environment,
@@ -210,8 +211,9 @@
 //! ```
 //!
 //! below the metric's view origin and grouped under the run label beside its
-//! trials, which are numbered, so overlaid runs keep their bands legible and
-//! distinct. `lo` and `hi` are the mean less and plus one standard
+//! trials, which are numbered, so each overlaid run keeps a band of its own.
+//! The colour is one of ten, so two labels can share one; the legend names
+//! each line by its label. `lo` and `hi` are the mean less and plus one standard
 //! deviation, the population one (divided by the number of seeds).
 //!
 //! - **An episodic trial's series** are on `step`, and seeds end their

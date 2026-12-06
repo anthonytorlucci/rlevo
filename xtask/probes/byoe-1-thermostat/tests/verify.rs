@@ -27,7 +27,7 @@ fn verify() {
     #[cfg(feature = "rerun")]
     {
         emit("stream-rerun", verify_rerun());
-        emit("viewer", verify_viewer());
+        emit("rrd-contents", verify_rrd_contents());
     }
 }
 
@@ -363,9 +363,9 @@ fn verify_rerun() -> Result<String, String> {
     ))
 }
 
-/// Step 9 (`viewer`): verify `.rrd` provenance matches JSON, part archetypes
+/// Step 9 (`rrd-contents`): verify `.rrd` provenance matches JSON, part archetypes
 /// match `frame.rs`, no stray entities exist, and check optional viewer status.
-fn verify_viewer() -> Result<String, String> {
+fn verify_rrd_contents() -> Result<String, String> {
     let doc = read_json("rerun-out/report.json")?;
     let run_id = doc["run_id"]
         .as_str()

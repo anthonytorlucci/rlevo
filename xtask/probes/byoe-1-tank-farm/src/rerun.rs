@@ -1,4 +1,4 @@
-//! Step 8 (`stream-rerun`) and Step 9 (`viewer`): run the tank-farm suite
+//! Step 8 (`stream-rerun`) and Step 9 (`rrd-contents`): run the tank-farm suite
 //! through `MultiSink` with `JsonSink` and `RerunSink`, drawing the
 //! tanks through `Suite::with_scene(crate::harness::scene)`.
 

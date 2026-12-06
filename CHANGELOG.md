@@ -56,7 +56,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   clock.
 - **`rlevo-rerun`, a recording sink for the evaluation harness.** A new
   crate, added to a manifest beside `rlevo` (`cargo add rlevo-rerun`).
-  `RerunSink` is a harness `Reporter`: hand it to `Evaluator::run_suite` or
+  `RerunSink` is a harness `RunSink`: hand it to `Evaluator::run_suite` or
   `run_trials` and the run is written as [rerun](https://rerun.io) `.rrd`
   files, one per trial, all under the run's ID so the viewer shows them as
   one recording and a resumed run adds to it. A file holds its trial's
@@ -64,14 +64,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the agent or generation loop reported at each point the harness read it,
   the trial's identity, task and build as properties, and a status entry when
   the trial errored. Values sit at
-  `/metrics/<metric>/<run label>/<environment>/<trial>`, each on its episode
+  `/metrics/<metric>/<environment>/<run label>/<trial>`, each on its episode
   or generation timeline and, for an episodic trial, on `step`; episode
   return and length have their phase (`train` or `eval`) after the metric.
   An environment ID a suite has more than once is `<environment index>-<ID>`
   there, so the two do not share a path.
   - **Where the files are.** `<output dir>/<run ID>/`, one directory per run,
     so one sink records run after run. The run ID is
-    `BenchmarkReport::run_id`, which is what joins a report's JSON to its
+    `SuiteSummary::run_id`, which is what joins a summary's JSON to its
     recordings.
   - **Per-update statistics.** `UpdateLayer` is a `tracing` layer for the
     process's global subscriber, installed once, whatever number of sinks
@@ -95,16 +95,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     is sent as the application's default layout, not
     made active, so a layout the researcher has changed in the viewer
     stands and the viewer's reset to default brings this one back. The
-    open command the sink prints pipes the trial files and the blueprint
-    to the viewer's standard input (`cat … | rerun --bind 127.0.0.1 -`):
+    open command the sink prints routes the trial files and the blueprint
+    to the viewer's standard input
+    (`rerun rrd route … | rerun --bind 127.0.0.1 -`):
     named as arguments they load through the viewer's catalog, where
     whether the layout applies is a matter of timing. No
     blueprint is written for a run in which no trial reached an episode or
     a generation, in which this process wrote no trial (a resumed run with
     nothing left to do keeps the earlier one), or whose trials logged no
-    metric. The viewer keeps one default per application ID, not per
-    recording, so of two labels on one run, or two runs opened together,
-    the blueprint loaded last is the one in effect.
+    metric. The viewer keeps one default per application ID, and the ID is
+    the trial kind and the suite's environments, sorted
+    (`rlevo-episodic:cartpole`): two runs over the same environments share
+    a layout whatever their labels and whatever order each suite lists
+    them in, and runs over different environments do not.
   - **Opening a run.** `RerunSink::viewer_instructions` names the viewer
     version that wrote the files and the command that opens them, with the
     run's blueprint when one was written. rerun promises that a recording
@@ -215,6 +218,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     (`PopulationObserver`, `PopulationSnapshot`, `SharedPopulationObserver`)
     and `EvolutionaryLoop::with_observer` (population spread reaches sinks via
     `StrategyMetrics` and `GenerationProbe::emit_metrics`).
+  - **`PixelGridEnv::with_config` takes the configuration alone.** Its
+    second argument, `render: bool`, only ever built the ASCII frame and
+    dropped it; with `PixelGridState::render_ascii` gone it is removed too.
+    Delete the argument at each call.
 
 - **`EpisodicTrial` is `#[non_exhaustive]`.** Build one with
   `EpisodicTrial::new(env, agent, agent_seed)`, and give it a scene with

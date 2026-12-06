@@ -111,7 +111,7 @@ pub const BYOE1: Walk = Walk {
             fatal: true,
         },
         Step {
-            label: "viewer",
+            label: "rrd-contents",
             fatal: true,
         },
     ],
@@ -151,7 +151,7 @@ pub const BYOE1: Walk = Walk {
             step: "stream-rerun",
             built: None,
             reports: &[],
-            verifies: &["stream-rerun", "viewer"],
+            verifies: &["stream-rerun", "rrd-contents"],
         },
     ],
 };

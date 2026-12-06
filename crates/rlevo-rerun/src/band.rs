@@ -267,8 +267,10 @@ pub(crate) fn aligned<S: AsRef<[(i64, f64)]>>(seeds: &[S]) -> Vec<Point> {
 /// label), the mean the wider.
 const LINES: [(&str, f32); 3] = [("mean", 2.5), ("lo", 1.0), ("hi", 1.0)];
 
-/// Deterministic band hue derived from `label`, so overlaid runs with
-/// different run labels remain distinguishable in the same chart.
+/// Deterministic band hue derived from `label`, one of the palette's ten,
+/// so overlaid runs with different run labels usually differ in colour. Two
+/// labels can land on one hue; the legend, which names each line by its
+/// label, is what always tells them apart.
 pub(crate) fn label_colour(label: &str) -> rerun::Color {
     // SplitMix64 finalizer gives strong bit avalanche on short labels like
     // `"ppo"` vs `"sac"` before taking modulo 10.

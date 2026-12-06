@@ -1,4 +1,4 @@
-//! Step 8 (`stream-rerun`) and Step 9 (`viewer`): run the thermostat
+//! Step 8 (`stream-rerun`) and Step 9 (`rrd-contents`): run the thermostat
 //! suite through `MultiSink` with `JsonSink` and `RerunSink`, drawing
 //! the room through `Thermostat`'s `SceneSource` implementation.
 

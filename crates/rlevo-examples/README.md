@@ -74,7 +74,7 @@ convergence curves, population fans, and 2-D environment scenes.
 | `rerun_ppo_cartpole`      | Classic control — PPO update curves (`UpdateLayer`) + CartPole scenes | —              |
 | `rerun_sphere_landscape`  | Landscapes — multi-seed GA convergence + `ea/fitness/*` fans          | —              |
 | `rerun_grids`             | Grids — 2-D tile scenes (`EmptyEnv`)                                  | —              |
-| `rerun_toy_text`          | Toy-text — tabular grid scenes (`FrozenLake`)                         | —              |
+| `rerun_frozen_lake`       | Toy-text — tabular grid scenes (`FrozenLake`)                         | —              |
 | `rerun_inverted_pendulum` | Locomotion — sagittal-plane cart-and-pole scenes (`InvertedPendulum`) | `locomotion`   |
 | `rerun_lunar_lander`      | Box2D — rigid-body lander scenes (`LunarLanderDiscrete`)              | `box2d`        |
 
@@ -104,7 +104,7 @@ examples/
                  santa_fe_ant_deterministic, santa_fe_ant_stochastic,
                  backend_sweep_neuroevolution)
   grids/        grid environments recording      (rerun_grids)
-  toy_text/     toy-text environments recording  (rerun_toy_text)
+  toy_text/     toy-text environments recording  (rerun_frozen_lake)
   locomotion/   inverted pendulum recording      (rerun_inverted_pendulum)
   box2d/        lunar lander recording           (rerun_lunar_lander)
 ```

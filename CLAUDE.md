@@ -89,7 +89,7 @@ is why no workflow calls it.
 The tiers build inside the workspace, where siblings resolve by path. An
 **outside-in probe** builds a small crate against the workspace *as packaged*,
 from a directory outside the checkout, so it sees what a `cargo add rlevo`
-user sees. `cargo xtask probe <name>` runs one; `--list` prints them, and
+user sees. The five `byoe-` and `byoa-` walks ask for `rlevo-rerun` beside `rlevo`, the one other crate a recording author adds; a walk that needs a third fails its second step. `cargo xtask probe <name>` runs one; `--list` prints them, and
 `crate-tests.yml` runs each on every pull request. The table is `PROBES` in
 `xtask/src/commands/probe/mod.rs`, and each probe's template is
 `xtask/probes/<name>/`. A change to the API a template uses changes the
@@ -109,12 +109,12 @@ is refused.
 
 | Probe | What it is |
 |-------|------------|
-| `byoe-1-thermostat` | an environment author's walk: implement `Environment`, hold the post-terminal contract, write a policy as an `Agent` that implements only `act`, run it through `Evaluator::run_suite` |
+| `byoe-1-thermostat` | an environment author's walk: implement `Environment`, hold the post-terminal contract, write a policy as an `Agent` that implements only `act`, run it through `Evaluator::run_suite`; then write the run's JSON with `JsonSink` and record it with `RerunSink`, from `rlevo-rerun` beside `rlevo`, and read both back: the JSON document, and each `.rrd`'s series, drawn frames and properties |
 | `byoe-1-tank-farm` | the same walk over a rank-2 observation, a bounded continuous action that can be invalid, and an episode that an overflow terminates or `TimeLimit` truncates; the harness runs it through the wrapper |
-| `byoe-2` | a landscape author's walk: implement `Landscape` for an invented cost surface, wrap it with `FromLandscape`, search it with a shipped strategy in an `EvolutionaryLoop`, and run that through `Evaluator::run_trials`; the best fitness must fall |
+| `byoe-2` | a landscape author's walk: implement `Landscape` for an invented cost surface, wrap it with `FromLandscape`, search it with a shipped strategy in an `EvolutionaryLoop`, and run that through `Evaluator::run_trials`; the best fitness must fall; then record the run with `RerunSink` and read back the best fitness and the population fan |
 | `learner-1` | a learner's walk: the README's Quick Start pasted into a new crate as written, built and run to the line it prints when its episode ends. Every `rlevo` dependency line in the README and the umbrella's crate docs must name the release the checkout builds |
-| `byoa-1a` | an algorithm author's walk: implement `Agent` for a tabular Q-learner, then train and evaluate it on FrozenLake with one `Evaluator::run_suite` call and `EvaluatorConfig::train_steps`; the trial must pass every step's status to the learner unchanged, with both endings in the run, the learner must beat a random agent under the same configuration, and a second run must repeat the first bit for bit |
-| `byoa-1b` | an optimiser author's walk: implement `Strategy` for a hill-climber and for a control that never moves, and run both on a shipped landscape through `Evaluator::run_trials`; only the hill-climber may improve, and a second run must repeat the first bit for bit |
+| `byoa-1a` | an algorithm author's walk: implement `Agent` for a tabular Q-learner, then train and evaluate it on FrozenLake with one `Evaluator::run_suite` call and `EvaluatorConfig::train_steps`; the trial must pass every step's status to the learner unchanged, with both endings in the run, the learner must beat a random agent under the same configuration, and a second run must repeat the first bit for bit; then record the run with `RerunSink`, find the learner's own metrics in the recording, and show by task fingerprint that two runs under different seeds faced one task |
+| `byoa-1b` | an optimiser author's walk: implement `Strategy` for a hill-climber and for a control that never moves, and run both on a shipped landscape through `Evaluator::run_trials`; only the hill-climber may improve, and a second run must repeat the first bit for bit; then record the run with `RerunSink` and show by task fingerprint that two runs under different seeds faced one task |
 | `rlevo-algo-agent`, `rlevo-algo-environment`, `rlevo-algo-strategy` | a seam of the `rlevo-algo` template, rendered as `cargo generate` renders it, then built, linted with `clippy -D warnings` at clippy's default lints, tested, and run to its table's last row. Each seam's `rlevo` line, and the `--tag` of every generate command in the docs, must name the release the checkout builds |
 | `consumer-core` | that author's environment file built against `rlevo-core` alone, with its package count, its Burn package count and a cold build time |
 | `consumer-umbrella`, `consumer-ppo` | the same three numbers for `rlevo` at default features, and for `rlevo-core` with `rlevo-reinforcement-learning`; `consumer-umbrella` also builds a network derived through `rlevo::burn` beside a default one, which no doctest can check |
