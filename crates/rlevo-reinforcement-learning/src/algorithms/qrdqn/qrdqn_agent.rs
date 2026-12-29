@@ -4,8 +4,8 @@
 //! target network, an Adam optimizer, a uniform replay buffer, and the `$\epsilon$`-greedy
 //! exploration schedule shared with DQN. Action selection uses the mean-quantile Q-value
 //! `$(1/N) \cdot \sum_i \theta_i(s, a)$`; the learning step computes target quantiles via a
-//! one-step Bellman backup on the bootstrap action's quantile vector — no categorical projection —
-//! and minimises the quantile Huber loss (see `crate::algorithms::qrdqn::quantile_loss`).
+//! one- or `$n$`-step Bellman backup on the bootstrap action's quantile vector — no categorical
+//! projection — and minimises the quantile Huber loss (see `crate::algorithms::qrdqn::quantile_loss`).
 
 use rlevo_core::agent::{Agent, Transition};
 use rlevo_core::fitness::{Metric, UPDATE_TARGET};
@@ -521,7 +521,9 @@ where
     /// any folded `$n$`-step return that overflows `f32` is also discarded and
     /// counted under [`dropped_transitions`](Self::dropped_transitions). Direct
     /// `remember` callers that cut an episode after a `Running` step must call
-    /// [`Agent::on_episode_end`] before starting the next episode.
+    /// [`Agent::on_episode_end`] before starting the next episode; calling
+    /// [`Agent::set_training`] also unconditionally flushes any open tail as
+    /// [`EpisodeStatus::Truncated`].
     pub fn remember(
         &mut self,
         obs: O,
@@ -708,8 +710,8 @@ where
     }
 
     /// Runs one learning step: samples a batch uniformly, computes target
-    /// quantiles via a one-step Bellman backup, and minimises the quantile
-    /// Huber loss against the policy's predicted quantiles.
+    /// quantiles via a one- or `$n$`-step Bellman backup, and minimises the
+    /// quantile Huber loss against the policy's predicted quantiles.
     ///
     /// The target network is updated here and nowhere else: once the loss is
     /// computed, [`gradient_updates`](Self::gradient_updates) advances and the
@@ -1007,7 +1009,10 @@ where
 /// Each step [`on_transition`](Agent::on_transition) stores the transition,
 /// advances the step counter, takes a learning step when
 /// `should_train` says so, and decays `$\epsilon$`. While
-/// evaluating it does nothing.
+/// evaluating it does nothing. When [`QrDqnTrainingConfig::n_step`] is greater
+/// than `1`, [`on_episode_end`](Agent::on_episode_end) flushes any open tail
+/// with the ending status and [`set_training`](Agent::set_training)
+/// unconditionally flushes any open tail as [`EpisodeStatus::Truncated`].
 ///
 /// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
@@ -2737,5 +2742,39 @@ mod driven_tests {
         assert!(outcome.loss.is_finite());
         assert!(outcome.q_mean.is_finite());
         assert!(outcome.quantile_spread.is_finite());
+
+        // Unconditional `set_training` flushes open tails on both `true` and `false`.
+        let before = agent.buffer_len();
+        agent.remember(obs, &act, 2.0, obs, EpisodeStatus::Running);
+        agent.set_training(true);
+        assert_eq!(agent.buffer_len(), before + 1);
+        agent.remember(obs, &act, 3.0, obs, EpisodeStatus::Running);
+        agent.set_training(false);
+        assert_eq!(agent.buffer_len(), before + 2);
+
+        // Folded f32 overflow on individually finite rewards is dropped via reward_guard.
+        let device = Device::flex();
+        let mut overflow =
+            QrDqnAgent::<MlpDistributionalQ, MaskObservation, MaskDiscreteAction, 2>::new(
+                atom_net(quantiles, &device),
+                QrDqnTrainingConfig {
+                    replay_buffer_capacity: 16,
+                    batch_size: 2,
+                    learning_starts: 1,
+                    gamma: 1.0,
+                    n_step: 3,
+                    num_quantiles: quantiles,
+                    ..QrDqnTrainingConfig::default()
+                },
+                device,
+            )
+            .expect("valid config");
+        let big = 0.6 * f32::MAX;
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Terminated);
+        assert_eq!(overflow.dropped_transitions(), 2);
+        assert_eq!(overflow.buffer_len(), 1);
+        assert!(overflow.replay_rewards().iter().all(|r| r.is_finite()));
     }
 }

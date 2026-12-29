@@ -165,6 +165,7 @@ Non-fitness float comparisons (geometry, eigenvalues, argmax over logits) use pl
 | `ImportanceExponent::new(b)` | `b` not finite or $\notin [0, 1]$ — use `try_new` for runtime-derived values |
 | `Priority::new(p)` | `p` not finite or not `> 0` — use `try_new` for runtime-derived values |
 | `RolloutBuffer::new(capacity, action_dim)` | either argument `== 0` or `> MAX_BUFFER_CAPACITY`; or `capacity * action_dim` overflows `usize` or exceeds `MAX_BUFFER_CAPACITY` — **both factors can be in range while the product is not** |
+| `NStepAccumulator::new(n_step, gamma)` | `n_step == 0` — crate-internal defence in depth; `DqnTrainingConfig::validate`, `C51TrainingConfig::validate`, and `QrDqnTrainingConfig::validate` reject `0` first, so no public call path reaches it |
 | `TimeLimit::new(env, max_steps)` | `max_steps == 0`. An episode cannot be cut before its first step, so a cap of zero has no meaning; every caller passes a constant, and Gymnasium's `TimeLimit` refuses it too |
 | `RolloutFitness::new(.., episodes_per_eval, max_steps_per_episode)` | `episodes_per_eval == 0` or `max_steps_per_episode == 0` — zero episodes would divide by zero, and a zero step cap would score every genome identically at `0.0` |
 | `Slot::get()` / `Slot::step_with(opt, lr, grads)` | the slot is poisoned: an earlier `step_with` unwound inside `Optimizer::step` and lost the module. Every agent method that reads a trainable network inherits this through `get` |

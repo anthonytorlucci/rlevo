@@ -566,7 +566,9 @@ where
     /// any folded `$n$`-step return that overflows `f32` is also discarded and
     /// counted under [`dropped_transitions`](Self::dropped_transitions). Direct
     /// `remember` callers that cut an episode after a `Running` step must call
-    /// [`Agent::on_episode_end`] before starting the next episode.
+    /// [`Agent::on_episode_end`] before starting the next episode; calling
+    /// [`Agent::set_training`] also unconditionally flushes any open tail as
+    /// [`EpisodeStatus::Truncated`].
     pub fn remember(
         &mut self,
         obs: O,
@@ -1034,7 +1036,10 @@ where
 /// Each step [`on_transition`](Agent::on_transition) stores the transition,
 /// advances the step counter, takes a learning step when
 /// `should_train` says so, and decays `$\epsilon$`. While
-/// evaluating it does nothing.
+/// evaluating it does nothing. When [`DqnTrainingConfig::n_step`] is greater
+/// than `1`, [`on_episode_end`](Agent::on_episode_end) flushes any open tail
+/// with the ending status and [`set_training`](Agent::set_training)
+/// unconditionally flushes any open tail as [`EpisodeStatus::Truncated`].
 ///
 /// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
@@ -2822,5 +2827,42 @@ mod driven_tests {
                 .all(|r| r.is_finite()),
             "no non-finite folded reward may enter replay"
         );
+    }
+
+    #[test]
+    fn test_dqn_n_step_with_prioritized_replay_updates_priorities() {
+        let device = Device::flex();
+        let mut agent = DqnAgent::<MlpQNetwork, MaskObservation, MaskDiscreteAction, 2>::new(
+            flat_net(&device),
+            DqnTrainingConfig {
+                replay_buffer_capacity: 16,
+                batch_size: 4,
+                learning_starts: 1,
+                train_frequency: 1,
+                gamma: 0.5,
+                n_step: 3,
+                prioritized_replay: Some(crate::replay::PrioritizedReplaySettings::default()),
+                ..DqnTrainingConfig::default()
+            },
+            device,
+        )
+        .expect("valid PER + n_step config");
+
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let act = MaskDiscreteAction::from_index(0);
+        for r in [1.0_f32, 2.0, 4.0, 8.0] {
+            agent.remember(obs, &act, r, obs, EpisodeStatus::Running);
+        }
+        agent.on_episode_end(EpisodeStatus::Truncated);
+        assert_eq!(agent.buffer_len(), 4);
+
+        let mut rng = StdRng::seed_from_u64(99);
+        let outcome = agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("PER + n-step DQN must learn");
+        assert!(outcome.loss.is_finite());
+        assert_eq!(agent.gradient_updates(), 1);
+        assert_eq!(agent.skipped_updates(), 0);
     }
 }

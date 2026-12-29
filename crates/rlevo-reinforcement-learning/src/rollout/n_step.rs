@@ -82,6 +82,8 @@ impl<O> NStepAccumulator<O> {
     ///
     /// Panics if `n_step == 0`. Every caller validates `n_step >= 1` via its
     /// config's `Validate` impl first.
+    // `gamma` is validated in `[0.0, 1.0]`, so `gamma^n` lies in `[0.0, 1.0]`
+    // and narrows intentionally from `f64` to the replay/tensor `f32` dtype.
     #[allow(clippy::cast_possible_truncation)]
     #[must_use]
     pub(crate) fn new(n_step: usize, gamma: f64) -> Self {
@@ -182,6 +184,8 @@ impl<O> NStepAccumulator<O> {
 
     /// Folds the rewards currently in `self.window` via reverse Horner scan in
     /// `f64`, narrowing once to `f32`.
+    // Accumulates in `f64` to avoid intermediate cancellation and narrows once
+    // to `f32`; any overflow to `±inf` is caught downstream by `FiniteRewardGuard`.
     #[allow(clippy::cast_possible_truncation)]
     fn fold_window_reward(&self) -> f32 {
         let mut acc = 0.0_f64;
@@ -194,6 +198,8 @@ impl<O> NStepAccumulator<O> {
     /// Single `$O(L)$` reverse-suffix pass computing `(reward, gamma^k)` for
     /// every suffix `i..L`, then draining the deque front-to-back so replay
     /// receives transitions in chronological order.
+    // Discounts lie in `[0.0, 1.0]` and rewards intentionally narrow once from
+    // `f64` to `f32` ahead of `FiniteRewardGuard`.
     #[allow(clippy::cast_possible_truncation)]
     fn flush_with_status(
         &mut self,
@@ -392,6 +398,12 @@ mod tests {
                 assert!((emitted[1_999].discount - 0.99).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "n_step must be at least 1, got 0")]
+    fn test_n_step_accumulator_new_rejects_zero() {
+        let _ = NStepAccumulator::<usize>::new(0, 0.99);
     }
 
     #[test]

@@ -549,7 +549,9 @@ where
     /// any folded `$n$`-step return that overflows `f32` is also discarded and
     /// counted under [`dropped_transitions`](Self::dropped_transitions). Direct
     /// `remember` callers that cut an episode after a `Running` step must call
-    /// [`Agent::on_episode_end`] before starting the next episode.
+    /// [`Agent::on_episode_end`] before starting the next episode; calling
+    /// [`Agent::set_training`] also unconditionally flushes any open tail as
+    /// [`EpisodeStatus::Truncated`].
     pub fn remember(
         &mut self,
         obs: O,
@@ -1061,7 +1063,10 @@ fn mean_entropy_from_log_probs(log_probs: Tensor<2>) -> f32 {
 /// Each step [`on_transition`](Agent::on_transition) stores the transition,
 /// advances the step counter, takes a learning step when
 /// `should_train` says so, and decays `$\epsilon$`. While
-/// evaluating it does nothing.
+/// evaluating it does nothing. When [`C51TrainingConfig::n_step`] is greater
+/// than `1`, [`on_episode_end`](Agent::on_episode_end) flushes any open tail
+/// with the ending status and [`set_training`](Agent::set_training)
+/// unconditionally flushes any open tail as [`EpisodeStatus::Truncated`].
 ///
 /// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
@@ -2693,5 +2698,37 @@ mod driven_tests {
         assert!(outcome.loss.is_finite());
         assert!(outcome.q_mean.is_finite());
         assert!(outcome.entropy.is_finite());
+
+        // Mid-episode non-finite drop flushes prior valid partial windows first.
+        let before = agent.buffer_len();
+        agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, f32::NAN, obs, EpisodeStatus::Running);
+        assert_eq!(agent.dropped_transitions(), 1);
+        assert_eq!(agent.buffer_len(), before + 1);
+
+        // Folded f32 overflow on individually finite rewards is dropped via reward_guard.
+        let device = Device::flex();
+        let mut overflow =
+            C51Agent::<MlpDistributionalQ, MaskObservation, MaskDiscreteAction, 2>::new(
+                atom_net(atoms, &device),
+                C51TrainingConfig {
+                    replay_buffer_capacity: 16,
+                    batch_size: 2,
+                    learning_starts: 1,
+                    gamma: 1.0,
+                    n_step: 3,
+                    num_atoms: atoms,
+                    ..C51TrainingConfig::default()
+                },
+                device,
+            )
+            .expect("valid config");
+        let big = 0.6 * f32::MAX;
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Terminated);
+        assert_eq!(overflow.dropped_transitions(), 2);
+        assert_eq!(overflow.buffer_len(), 1);
+        assert!(overflow.replay_rewards().iter().all(|r| r.is_finite()));
     }
 }

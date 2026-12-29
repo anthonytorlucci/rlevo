@@ -208,11 +208,6 @@ impl C51Support {
 /// # Panics
 /// - If `next_probs.dims()[1] != support.num_atoms()`.
 /// - If `rewards.dims() != [batch_size]` or `terminated.dims() != [batch_size]`.
-// Structural size of the distributional support (atom / quantile count). The
-// configs cap these in the low hundreds, so the value is exact in f32 and
-// cannot wrap an `i64`; a non-finite or zero spacing is rejected by assertion
-// in `C51Support::new`.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)]
 #[must_use]
 pub fn project_distribution(
     next_probs: Tensor<2>,
@@ -318,6 +313,9 @@ pub fn project_distribution_with_discounts(
 
 /// Clamps Bellman-shifted atoms `tz` into `[v_min, v_max]` and distributes
 /// `next_probs` onto neighbouring support bins via bounded scatter-add.
+// Structural size of the distributional support (atom count). The configs cap
+// `num_atoms` in the low hundreds, so `num_atoms as f32` is exact and
+// `num_atoms as i64` cannot wrap; `C51Support::new` rejects degenerate supports.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)]
 fn project_shifted_atoms(next_probs: Tensor<2>, tz: Tensor<2>, support: &C51Support) -> Tensor<2> {
     let [batch_size, num_atoms] = next_probs.dims();

@@ -44,6 +44,7 @@ Default hyperparameters match the Nature DQN paper:
 | `replay_buffer_capacity` | 10 000 | CleanRL |
 | `learning_starts` | 1 000 | CleanRL |
 | `train_frequency` | 4 | Nature DQN |
+| `n_step` | 1 | Nature DQN (multi-step opt-in via `n_step > 1`) |
 
 **References**
 

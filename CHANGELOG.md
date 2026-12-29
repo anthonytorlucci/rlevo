@@ -16,9 +16,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - Added `pub n_step: usize` (default `1`, validated `>= 1`) to
     `DqnTrainingConfig`, `C51TrainingConfig`, and `QrDqnTrainingConfig`.
   - When `n_step > 1`, `DqnAgent`, `C51Agent`, and `QrDqnAgent` accumulate
-    `$k$`-step discounted returns in `f64` (narrowed once to `f32`) with exact
-    per-transition effective bootstrap discounts `$\gamma^k$` (`$1 \le k \le n$`),
-    flushing partial tails in `$O(L)$` time on `status.is_done()`,
+    $k$-step discounted returns in `f64` (narrowed once to `f32`) with exact
+    per-transition effective bootstrap discounts $\gamma^k$ ($1 \le k \le n$),
+    flushing partial tails in $O(L)$ time on `status.is_done()`,
     `Agent::on_episode_end`, unconditional `Agent::set_training` (preventing
     cross-episode stitching across consecutive `train()` calls), and
     mid-episode non-finite step drops (guarding folded `f32` overflow via
