@@ -365,11 +365,15 @@ impl Strategy for GeneticAlgorithm {
             .try_into_vec::<f32>()
             .expect("fitness tensor must be readable as f32");
 
-        // First `tell` after `init`: cache fitness for the seed population.
+        // First `tell` after `init`: store the evaluated population and cache
+        // its fitness. Writing `state.population = population` preserves any
+        // caller-side modification between `ask` and `tell` (such as ERL's
+        // RL->EA actor injection or `MemeticWrapper`'s Lamarckian writeback).
         if state.fitness.is_empty() {
             state.fitness.clone_from(&fitness_host);
             state.generation += 1;
             update_best(&mut state, &population, &fitness_host);
+            state.population = population;
             let m = StrategyMetrics::from_host_fitness(
                 state.generation,
                 &fitness_host,
@@ -603,6 +607,66 @@ mod tests {
             row,
             vec![1.0f32; dim],
             "champion genome must be population row 1, the finite winner"
+        );
+    }
+
+    #[test]
+    fn test_ga_first_tell_persists_injected_population() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let device = Device::flex();
+        let pop = 4;
+        let dim = 3;
+        let params = GaConfig {
+            replacement: GaReplacement::Elitist { elitism_k: 1 },
+            ..GaConfig::default_for(pop, dim)
+        };
+        let strategy = GeneticAlgorithm::new();
+        let mut rng = StdRng::seed_from_u64(19);
+        let init_state = strategy.init(&params, &mut rng, &device);
+        let (mut asked_pop, asked_state) = strategy.ask(&params, &init_state, &mut rng, &device);
+
+        // Simulate caller-side Generation-1 injection (e.g. ERL RL->EA or
+        // Lamarckian memetic writeback) overwriting row 0 with sentinel weights.
+        let injected = vec![4.25_f32; dim];
+        asked_pop = asked_pop.slice_assign(
+            [0..1, 0..dim],
+            Tensor::<2>::from_data(TensorData::new(injected.clone(), [1, dim]), &device),
+        );
+        let fitness =
+            Tensor::<1>::from_data(TensorData::new(vec![100.0, 1.0, 2.0, 3.0], [pop]), &device);
+
+        let (gen1_state, _) = strategy.tell(&params, asked_pop, fitness, asked_state, &mut rng);
+        let stored_row0: Vec<f32> = gen1_state
+            .population
+            .clone()
+            .slice([0..1, 0..dim])
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("host read");
+        assert_eq!(
+            stored_row0, injected,
+            "first tell must persist caller-modified population rows into GaState"
+        );
+
+        // On Generation 2 with worse offspring, elitism must preserve the
+        // injected genome rather than a stale pre-injection random row.
+        let (gen2_pop, gen2_asked) = strategy.ask(&params, &gen1_state, &mut rng, &device);
+        let worse_fit = Tensor::<1>::from_data(
+            TensorData::new(vec![-10.0, -20.0, -30.0, -40.0], [pop]),
+            &device,
+        );
+        let (gen2_state, _) = strategy.tell(&params, gen2_pop, worse_fit, gen2_asked, &mut rng);
+        let gen2_rows: Vec<f32> = gen2_state
+            .population
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("host read");
+        assert!(
+            gen2_rows
+                .chunks_exact(dim)
+                .any(|row| row == injected.as_slice()),
+            "elitist Generation 2 must carry forward the injected genome, not a stale random row"
         );
     }
 }

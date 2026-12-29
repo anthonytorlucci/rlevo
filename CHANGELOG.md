@@ -11,6 +11,41 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Off-policy actor capabilities, ERL driver (`ErlLoop`), and autodiff
+  `GradientLocalSearch` behind `rlevo-hybrid/erl`**
+  (`rlevo-reinforcement-learning`, `rlevo-hybrid`, `rlevo`; ADR 0120):
+  - Added `SacAgent::inference_net` and `SacAgent::act_with` (parity with
+    DDPG/TD3) and `set_actor` across `DdpgAgent`, `Td3Agent`, and `SacAgent`
+    (`.train().fork(&self.device)`, plain snapshot refresh, actor-optimizer
+    reset, and target-actor hard sync on DDPG/TD3).
+  - Added an off-by-default `erl` feature to `rlevo-hybrid` (default features
+    stay forward-only on `burn = ["std"]`; enabled unconditionally by the
+    `rlevo` umbrella at zero extra dependency cost).
+  - Added `rlevo_hybrid::capabilities::{OffPolicyLearner, ActorParams}`:
+    `OffPolicyLearner` (owned `Transition<O, A>`, preserving each agent's
+    `LearnOutcome` via `type Outcome`) is implemented for all six off-policy
+    agents (`DdpgAgent`, `Td3Agent`, `SacAgent`, `DqnAgent`, `C51Agent`,
+    `QrDqnAgent`); `ActorParams` is implemented for `DdpgAgent`, `Td3Agent`,
+    and `SacAgent`.
+  - Added `rlevo_hybrid::policy_optimization::{ErlConfig, ErlLoop, ErlMetrics}`
+    implementing Khadka & Tumer (2018) ERL with both hand-driven
+    (`reset`/`step`/`is_done`) and `GenerationProbe` drive seams, factory-based
+    bit-identical replay on `Flex`, per-generation CRN episode seeding,
+    deterministic parallel transition harvesting, unconditional RL → EA
+    worst-slot injection, optional EA → RL flat-vector Polyak sync
+    (`elite_sync_tau`), and `ea/*` (including `ea/fitness/*` fan) + `erl/*` +
+    forwarded `rl/*` metrics.
+  - Added `rlevo_hybrid::gradient_local_search::{GradientLocalSearch, GradientLocalSearchParams}`
+    implementing `rlevo_evolution::local_search::LocalSearch` with explicit
+    `ObjectiveSense`, internal `device.autodiff()` isolation, backtracking
+    `step_decay`, optional L2 gradient clipping, and strict budget / monotone
+    invariants for memetic loops such as
+    `MemeticWrapper<CmaEs, GradientLocalSearch<_>, _>`.
+  - Added `rlevo_core::bounds::Bounds::clamp_slice` (completing ADR 0027 and
+    removing the duplicate `clamp_vec` helpers) and promoted
+    `rlevo_evolution::local_search::BudgetedEval` to `pub` so built-in and
+    cross-crate `LocalSearch` implementors share one budget and
+    `NaN`-sanitization chokepoint.
 - **Multi-step (`n_step`) returns for DQN, C51, and QR-DQN and consolidated
   crate-internal `rollout` module** (`rlevo-reinforcement-learning`):
   - Added `pub n_step: usize` (default `1`, validated `>= 1`) to

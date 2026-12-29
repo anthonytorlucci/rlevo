@@ -127,7 +127,7 @@ depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`)
 on no viz, recording or `rerun` feature; no published crate reaches a viz
 package at its default features, in its build or its tests, but `rlevo-rerun`,
 which may reach `rerun` and a viz package only through it; no workspace
-manifest names `ratatui` or `crossterm` (ADR 0096); and the five
+manifest names `ratatui` or `crossterm` (ADR 0096); and the six
 `katex-header.html` copies are byte-identical. A failed guard says what breaks
 the rule: a file and line, a crate and its feature, the copy that differs, or,
 for a viz package, the `cargo tree -i` command that prints the path to it. The
@@ -173,11 +173,11 @@ No domain trait carries a rank (ADR 0100, ADR 0101):
 
 ### Mathematical Notation in Docs
 
-Five crates (`rlevo-core`, `rlevo-environments`, `rlevo-evolution`,
-`rlevo-harness`, `rlevo-reinforcement-learning`) ship a
+Six crates (`rlevo-core`, `rlevo-environments`, `rlevo-evolution`,
+`rlevo-harness`, `rlevo-hybrid`, `rlevo-reinforcement-learning`) ship a
 `katex-header.html` (`crates/<crate>/katex-header.html`, wired via
 `[package.metadata.docs.rs] rustdoc-args`) that renders KaTeX in `cargo doc`
-output; the five copies stay byte-identical, which `cargo xtask guards`
+output; the six copies stay byte-identical, which `cargo xtask guards`
 checks. Rustdoc and ADR/markdown docs need **different** math syntax — see
 [`docs/rules.md`](docs/rules.md)'s Documentation section ("Mathematical
 notation" subsection) before writing or editing either. Short version: rustdoc
@@ -204,6 +204,7 @@ verbatim quotes, or a plain `→` used as flow/rename shorthand.
 - `crates/rlevo-evolution/src/probe.rs`: the `GenerationProbe` impls for the two loops, built from the three calls above, and the recipe a new driver follows. A run is driven by hand or by the harness; the harness resets the loop itself
 - `crates/rlevo-evolution/src/module_eval_fn.rs`: `ModuleEvalFn`, the single unflatten-and-score boundary for flat-genome neuroevolution, owning `rayon` row-parallel scoring (`into_par_iter().enumerate()`, requiring `M: Send` only, `.with_parallel(bool)` default `true`; ADR 0119)
 - `crates/rlevo-hybrid/src/{policy,frozen,rollout_fitness}.rs`: `StatefulPolicy` (caller-threaded per-episode state, no device), `Frozen` (the device-free `StatefulPolicy` → `Agent` bridge with lazy reset and hidden clearing on `on_episode_end`/`set_training`), and `RolloutFitness` (parallel stateless-CRN rollout scoring over `(seed, episode_idx)` via `seed_stream`; ADR 0119)
+- `crates/rlevo-hybrid/src/{capabilities,policy_optimization,gradient_local_search}.rs` (behind `rlevo-hybrid/erl`, enabled unconditionally by `rlevo`; ADR 0120): `OffPolicyLearner` (owned `Transition<O, A>`, all six off-policy agents), `ActorParams` (DDPG/TD3/SAC `inference_net`/`set_actor`/`act_with`), `ErlLoop` (`GenerationProbe` + hand-driven ERL driver with per-generation CRN, deterministic parallel transition harvesting, and periodic RL→EA / optional EA→RL sync), and `GradientLocalSearch<Obj>` (explicit `ObjectiveSense`, internal `device.autodiff()`, implementing `LocalSearch`)
 
 ### Example Reference Implementations
 - `crates/rlevo-environments/src/classic/bandit/k_armed.rs`: Complete environment example with extensive tests

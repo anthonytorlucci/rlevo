@@ -16,7 +16,7 @@ rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
 rlevo-environments = { path = "../rlevo-environments", version = "0.6.1", default-features = false }
 rlevo-reinforcement-learning = { path = "../rlevo-reinforcement-learning", version = "0.6.1" }
 rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1", default-features = false }
-rlevo-hybrid = { path = "../rlevo-hybrid", version = "0.6.1" }
+rlevo-hybrid = { path = "../rlevo-hybrid", version = "0.6.1", features = ["erl"] }
 # The evaluation harness, re-exported as `rlevo::harness` (ADR 0084). At
 # its default features it links no visualization crate.
 rlevo-harness = { path = "../rlevo-harness", version = "0.6.1" }
@@ -246,6 +246,10 @@ path = "tests/dqn_integration.rs"
 [[test]]
 name = "evaluator_smoke"
 path = "tests/evaluator_smoke.rs"
+
+[[test]]
+name = "hybrid_erl_and_grad_local_search"
+path = "tests/hybrid_erl_and_grad_local_search.rs"
 
 [[test]]
 name = "integration_test"

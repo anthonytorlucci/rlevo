@@ -22,7 +22,7 @@
 
 use rand::{Rng, RngExt};
 
-use crate::local_search::{BudgetedEval, LocalSearch, clamp_vec, sanitize_fitness};
+use crate::local_search::{BudgetedEval, LocalSearch, sanitize_fitness};
 use rlevo_core::bounds::Bounds;
 
 /// Temperature-cooling schedule for [`SimulatedAnnealing`].
@@ -316,7 +316,7 @@ impl SimulatedAnnealing {
             for x in &mut candidate {
                 *x += params.step_size * crate::sampling::standard_normal(rng);
             }
-            clamp_vec(&mut candidate, params.bounds);
+            params.bounds.clamp_slice(&mut candidate);
 
             // Evaluate the proposal (stop if the budget is exhausted).
             let Some(cand_fit) = budget.eval(&candidate) else {

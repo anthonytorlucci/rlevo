@@ -8675,9 +8675,12 @@ version = "0.6.1"
 dependencies = [
  "approx",
  "burn",
+ "rayon",
  "rlevo-core",
  "rlevo-environments",
  "rlevo-evolution",
+ "rlevo-reinforcement-learning",
+ "serde",
 ]
 
 [[package]]

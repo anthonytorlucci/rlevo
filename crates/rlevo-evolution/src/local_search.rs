@@ -43,8 +43,6 @@
 
 use rand::Rng;
 
-use rlevo_core::bounds::Bounds;
-
 // `sanitize_fitness` is the crate-wide fitness-hygiene primitive; it now lives in
 // [`crate::fitness`]. Re-exported here so the searchers below (and existing
 // `crate::fitness::sanitize_fitness` callers) keep resolving it unchanged.
@@ -98,15 +96,18 @@ pub use simulated_annealing::{CoolingSchedule, SimulatedAnnealing, SimulatedAnne
 /// reference searchers keep the `max_iters >= 1` panic even though that path
 /// performs no seeding eval, so the two entry points share one budget contract.
 ///
-/// All reference searchers route every evaluation — including the seeding eval
-/// of the input — through a shared budget helper that
-/// maps a `NaN` fitness to [`f32::NEG_INFINITY`], so a `NaN` probe can never seed or
-/// displace a finite best-so-far and thus never propagates to the returned
-/// fitness. The same rule applies to the `known_fitness` hint, which arrives
-/// from a path that does *not* flow through the budget helper: every reference
-/// override sanitizes the hint before seeding. Custom implementors that probe a
-/// `fitness_fn` directly — or seed from a hint — should apply the same
-/// sanitization rather than let a `NaN` reach their best-so-far tracker.
+/// All reference searchers in this workspace route every evaluation —
+/// including the seeding eval of the input — through [`BudgetedEval`], which
+/// caps total evaluations and maps a `NaN` fitness to [`f32::NEG_INFINITY`]
+/// via [`sanitize_fitness`], so a `NaN` probe can never seed or displace a
+/// finite best-so-far. The trait signature itself takes a raw
+/// `&mut dyn FnMut(&[f32]) -> f32` and cannot enforce that wrapper, so
+/// [`BudgetedEval`] is an opt-in helper rather than a type-level requirement:
+/// external implementors are encouraged to wrap `fitness_fn` in
+/// [`BudgetedEval::new`] at the start of `refine` (and call
+/// [`sanitize_fitness`] directly on any in-bounds `known_fitness` hint in
+/// `refine_with_known_fitness`), or uphold the budget and `NaN`-sanitization
+/// invariants directly when probing `fitness_fn` without it.
 ///
 /// # Example
 ///
@@ -198,23 +199,59 @@ pub trait LocalSearch: Send + Sync {
     }
 }
 
-/// A fitness function wrapped with a hard evaluation budget.
+/// Opt-in fitness-function wrapper enforcing a hard evaluation budget and
+/// `NaN` sanitization.
 ///
 /// `BudgetedEval` decrements its `remaining` counter on every successful
-/// [`eval`](Self::eval) call and refuses further evaluations once the budget
-/// is exhausted. Searchers route *all* their fitness calls through it so
-/// the [`LocalSearch`] budget invariant holds structurally rather than relying
-/// on each searcher's loop bound being correct.
-pub(crate) struct BudgetedEval<'a> {
+/// [`eval`](Self::eval) call, sanitizes every returned score via
+/// [`sanitize_fitness`], and refuses further evaluations once the budget is
+/// exhausted.
+///
+/// # Scope and external [`LocalSearch`] implementors
+///
+/// [`LocalSearch::refine`] accepts a raw `&mut dyn FnMut(&[f32]) -> f32`, so
+/// the trait cannot enforce `BudgetedEval` at the type level. The workspace's
+/// own searchers ([`HillClimbing`], [`NelderMead`], [`SimulatedAnnealing`],
+/// and `rlevo_hybrid::GradientLocalSearch`) use it by convention, and external
+/// [`LocalSearch`] implementors are encouraged to do the same:
+///
+/// 1. **Wrap once at entry:** build `let mut budget = BudgetedEval::new(fitness_fn, max_iters);`
+///    at the top of `refine` / `refine_with_known_fitness` and route every
+///    subsequent probe through `budget.eval(...)` (holding the mutable borrow
+///    of `fitness_fn` prevents accidental direct calls while `budget` is live).
+/// 2. **Sanitize hints and check bounds separately:** `known_fitness` in
+///    [`LocalSearch::refine_with_known_fitness`] does not pass through
+///    `BudgetedEval`. Check whether `genome` is inside `bounds` *before*
+///    clamping with [`rlevo_core::bounds::Bounds::clamp_slice`]; reuse
+///    `sanitize_fitness(known_fitness)` only when the input was already in
+///    bounds, and spend one `budget.eval(&genome)` call on the clamped point
+///    otherwise.
+/// 3. **Without `BudgetedEval`:** an implementor that probes `fitness_fn`
+///    directly remains responsible for enforcing `max_iters` and calling
+///    [`sanitize_fitness`] on every probe and hint so a `NaN` cannot corrupt
+///    its best-so-far tracker. Downstream [`crate::strategy::Strategy::tell`]
+///    sanitizes again before ranking (ADR 0034), so an unguarded searcher
+///    cannot crown a `NaN` globally, but it can still overrun its budget or
+///    return a worse point.
+pub struct BudgetedEval<'a> {
     /// The underlying single-member fitness function.
     inner: &'a mut dyn FnMut(&[f32]) -> f32,
     /// Remaining permitted fitness calls.
     remaining: usize,
 }
 
+impl std::fmt::Debug for BudgetedEval<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetedEval")
+            .field("remaining", &self.remaining)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> BudgetedEval<'a> {
     /// Wraps `inner` with a budget of `max_evals` total evaluations.
-    pub(crate) fn new(inner: &'a mut dyn FnMut(&[f32]) -> f32, max_evals: usize) -> Self {
+    #[must_use]
+    pub fn new(inner: &'a mut dyn FnMut(&[f32]) -> f32, max_evals: usize) -> Self {
         Self {
             inner,
             remaining: max_evals,
@@ -226,13 +263,16 @@ impl<'a> BudgetedEval<'a> {
     /// Returns `Some(fitness)` while budget remains, or `None` once the budget
     /// is exhausted (in which case no underlying evaluation is performed).
     ///
-    /// A `NaN` fitness is sanitized to [`f32::NEG_INFINITY`] via [`sanitize_fitness`] before it
-    /// leaves this method. Because every searcher routes *all* evaluations — including the
-    /// mandatory seeding eval of the input genome (contract item 3) — through `BudgetedEval`, this
-    /// is the single chokepoint that keeps `NaN` out of the best-so-far trackers on the probe path;
-    /// the `refine_with_known_fitness` overrides apply the same helper to the `known_fitness` hint.
-    /// If *every* probe is `NaN` the searcher honestly returns `$-\infty$` rather than `NaN`.
-    pub(crate) fn eval(&mut self, genome: &[f32]) -> Option<f32> {
+    /// A `NaN` fitness is sanitized to [`f32::NEG_INFINITY`] via
+    /// [`sanitize_fitness`] before it leaves this method. When a searcher
+    /// routes *all* probes — including the mandatory seeding eval of the input
+    /// genome (contract item 3) — through `BudgetedEval`, this method acts as
+    /// the single chokepoint keeping `NaN` out of its best-so-far tracker on
+    /// the probe path; any `refine_with_known_fitness` override must still
+    /// apply [`sanitize_fitness`] to an in-bounds `known_fitness` hint itself.
+    /// If *every* probe is `NaN` the searcher honestly returns `$-\infty$`
+    /// rather than `NaN`.
+    pub fn eval(&mut self, genome: &[f32]) -> Option<f32> {
         if self.remaining == 0 {
             return None;
         }
@@ -241,21 +281,9 @@ impl<'a> BudgetedEval<'a> {
     }
 
     /// Number of evaluations still permitted.
-    pub(crate) fn remaining(&self) -> usize {
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
         self.remaining
-    }
-}
-
-/// Clamps every coordinate of `genome` into the inclusive range `bounds`.
-///
-/// `bounds` is `(lo, hi)`; coordinates below `lo` are raised to `lo` and those
-/// above `hi` are lowered to `hi`. Uses `x.max(lo).min(hi)`, so a degenerate
-/// range where `lo > hi` collapses every coordinate to `hi` — the `min` is
-/// applied last and wins. Callers are expected to supply valid bounds.
-pub(crate) fn clamp_vec(genome: &mut [f32], bounds: Bounds) {
-    let (lo, hi): (f32, f32) = bounds.into();
-    for x in genome.iter_mut() {
-        *x = x.max(lo).min(hi);
     }
 }
 
@@ -298,12 +326,5 @@ mod tests {
         assert_eq!(budget.eval(&[0.0, 0.0]), Some(f32::NEG_INFINITY));
         // A finite probe is passed through unchanged.
         assert_eq!(budget.eval(&[3.0, 4.0]), Some(25.0));
-    }
-
-    #[test]
-    fn clamp_vec_respects_bounds() {
-        let mut g = vec![-10.0_f32, 0.5, 10.0, -0.5];
-        clamp_vec(&mut g, Bounds::new(-1.0, 1.0));
-        assert_eq!(g, vec![-1.0, 0.5, 1.0, -0.5]);
     }
 }

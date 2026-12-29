@@ -27,7 +27,7 @@ The ERL research community has produced a rich ecosystem of Python implementatio
 
 **Shapes stated once, ranks checked at build time.** An `Observation` states its shape as a constant, `SHAPE`, and an agent's model declares the rank of the batched tensor it takes as a const generic, `BOR`. The pairing is checked when the crate is built: an agent asserts that the observation's rank plus one equals `BOR`, and a mismatch fails `cargo build` or `cargo test` with an error naming the instantiation. `cargo check` does not report it, and the shape's axis sizes are not checked by the type system.
 
-**Shared abstractions for evolutionary and gradient-based RL.** Evolutionary and gradient-based agents implement the same `rlevo::core` traits and run against identical environments. Hybrid algorithms that interleave the two — the evolution-guided injection loop pioneered by [Khadka & Tumer (2018)](https://arxiv.org/abs/1805.07917) and extended by work like [EvoRainbow](https://github.com/yeshenpy/EvoRainbow) (ICML 2024) — are in active design in `rlevo-hybrid`. JAX-based libraries such as [EvoRL](https://github.com/EMI-Group/evorl) already ship implemented hybrids; `rlevo` aims to bring that pairing to a type-safe Rust stack.
+**Shared abstractions for evolutionary and gradient-based RL.** Evolutionary and gradient-based agents implement the same `rlevo::core` traits and run against identical environments. Hybrid algorithms that interleave the two — including the evolution-guided injection loop pioneered by [Khadka & Tumer (2018)](https://arxiv.org/abs/1805.07917) (`ErlLoop`) and autodiff memetic refinement (`GradientLocalSearch`) — ship in `rlevo-hybrid` (re-exported via `rlevo::hybrid`). JAX-based libraries such as [EvoRL](https://github.com/EMI-Group/evorl) demonstrate this pairing in Python/JAX; `rlevo` brings it to a type-safe Rust stack.
 
 **Backend-agnostic tensors via Burn.** Neural network weights, population tensors, and replay buffers are all Burn tensors. Hardware backends (CPU through Burn's Flex, GPU through wgpu) swap without touching algorithm code: the library crates name no backend, and a Cargo feature of `rlevo` selects one.
 
@@ -100,7 +100,7 @@ The ERL research community has produced a rich ecosystem of Python implementatio
 
 ### Hybrid RL + Evolution
 
-`rlevo-hybrid` ships an evolution-guided policy pipeline (`RolloutFitness` in an `EvolutionaryLoop`) that evolves policy weights against environment rollout fitness. Gradient-RL-in-the-loop strategies (population-based training, ERL-style actor injection, CEM-RL) are still on the roadmap.
+`rlevo-hybrid` (re-exported as `rlevo::hybrid`) ships an evolution-guided policy pipeline (`RolloutFitness` + `StatefulPolicy` + `Frozen`), off-policy actor capability traits (`OffPolicyLearner`, `ActorParams`), Khadka & Tumer Evolutionary RL (`ErlLoop`), and autodiff memetic refinement (`GradientLocalSearch`). Population-based training (PBT) and CEM-RL remain on the roadmap.
 
 ## Quick Start
 
@@ -206,7 +206,7 @@ tag names the release the rest of this README does.
 | Deep RL algorithms (8) | Active |
 | Evolutionary & swarm algorithms | Active |
 | Evaluation harness | Active |
-| Hybrid RL + evolution | Active (evolution-guided policy init shipped; PBT/ERL/CEM-RL planned) |
+| Hybrid RL + evolution | Active (rollout neuroevolution, ERL, and gradient local search shipped; PBT/CEM-RL planned) |
 
 ## Dependencies
 

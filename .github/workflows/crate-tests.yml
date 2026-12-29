@@ -217,6 +217,11 @@ jobs:
           cargo clippy -p rlevo-environments --all-targets
           --no-default-features --features locomotion -- -D warnings
 
+      - name: Lint and test rlevo-hybrid default features (forward-only)
+        run: |
+          cargo clippy -p rlevo-hybrid --all-targets --no-default-features -- -D warnings
+          cargo test -p rlevo-hybrid --no-default-features
+
   # ADR 0080: no library crate selects a Burn backend. Every other job here
   # builds several workspace members at once, and cargo then unifies features
   # across them: a test target's `burn/flex` reaches the library under test, so
@@ -281,6 +286,19 @@ jobs:
             cargo check -p "$crate" --lib
             cargo doc -p "$crate" --no-deps
           done <<< "$crates"
+
+      - name: Check rlevo-hybrid --features erl alone
+        run: |
+          set -euo pipefail
+          features=$(cargo tree -p rlevo-hybrid --features erl -e normal -f '{p} [{f}]' --prefix none \
+            | grep '^burn v' | sed -E 's/^burn v[^ ]+ \[(.*)\].*/\1/' | sort -u)
+          expected="autodiff,burn-optim,optim,std"
+          if [ "$features" != "$expected" ]; then
+            echo "::error::rlevo-hybrid --features erl resolves burn with features [$features]; expected [$expected] (ADRs 0080, 0093, 0120)"
+            exit 1
+          fi
+          cargo check -p rlevo-hybrid --lib --features erl
+          cargo doc -p rlevo-hybrid --features erl --no-deps
 
       - name: No default device
         # A test build that compiles wgpu turns `Device::default()` into a

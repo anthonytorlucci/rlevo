@@ -22,7 +22,7 @@
 
 use rand::{Rng, RngExt};
 
-use crate::local_search::{BudgetedEval, LocalSearch, clamp_vec, sanitize_fitness};
+use crate::local_search::{BudgetedEval, LocalSearch, sanitize_fitness};
 use rlevo_core::bounds::Bounds;
 
 /// Acceptance strategy for [`HillClimbing`].
@@ -272,7 +272,7 @@ impl HillClimbing {
                     let sign: f32 = if rng.random::<bool>() { 1.0 } else { -1.0 };
                     let mut candidate = current.clone();
                     candidate[coord] += sign * step;
-                    clamp_vec(&mut candidate, params.bounds);
+                    params.bounds.clamp_slice(&mut candidate);
 
                     let Some(cand_fit) = budget.eval(&candidate) else {
                         break;
@@ -311,7 +311,7 @@ impl HillClimbing {
                         for &sign in &[1.0_f32, -1.0_f32] {
                             let mut candidate = current.clone();
                             candidate[coord] += sign * step;
-                            clamp_vec(&mut candidate, params.bounds);
+                            params.bounds.clamp_slice(&mut candidate);
                             let Some(cand_fit) = budget.eval(&candidate) else {
                                 // Budget ran out mid-sweep: commit whatever the
                                 // partial sweep found and stop.
