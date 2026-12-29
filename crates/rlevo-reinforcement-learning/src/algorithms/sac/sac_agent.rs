@@ -178,10 +178,10 @@ where
     /// early — so the two counters are not additive (see
     /// [`dropped_observations`](Self::dropped_observations)).
     obs_guard: FiniteObsGuard,
-    /// Non-finite-observation guard for the action-selection site
-    /// ([`act`](Self::act) — SAC has no `act_with`). Detect-and-report only: it
-    /// counts and warns, and the action is returned unchanged (ADR 0067,
-    /// Decision 4).
+    /// Non-finite-observation guard for the action-selection sites
+    /// ([`act`](Self::act), [`act_with`](Self::act_with)). Detect-and-report
+    /// only: it counts and warns, and the action is returned unchanged (ADR
+    /// 0067, Decision 4).
     act_obs_guard: FiniteObsGuard,
     /// Reusable host staging buffer for the ingestion-side row-finiteness
     /// check. `remember` takes `&mut self`, so it can own one buffer and
@@ -276,19 +276,9 @@ where
         let actor_snapshot = actor.valid();
         let target_critic_1 = critic_1.valid();
         let target_critic_2 = critic_2.valid();
-        let adam = config.optimizer.clone();
-        let (actor_opt, critic_1_opt, critic_2_opt) = match &config.clip_grad {
-            Some(clip) => (
-                adam.clone().with_grad_clipping(Some(clip.clone())).init(),
-                adam.clone().with_grad_clipping(Some(clip.clone())).init(),
-                adam.clone().with_grad_clipping(Some(clip.clone())).init(),
-            ),
-            None => (
-                adam.clone().init(),
-                adam.clone().init(),
-                adam.clone().init(),
-            ),
-        };
+        let actor_opt = Self::build_optimizer(&config);
+        let critic_1_opt = Self::build_optimizer(&config);
+        let critic_2_opt = Self::build_optimizer(&config);
         let initial_alpha = config.initial_alpha;
         let log_alpha = LogAlpha::from_alpha(initial_alpha);
         let target_entropy = config
@@ -336,6 +326,14 @@ where
             obs_scratch: Vec::new(),
             _action: PhantomData,
         })
+    }
+
+    fn build_optimizer(config: &SacTrainingConfig) -> ModuleOptimizer {
+        let adam = config.optimizer.clone();
+        match &config.clip_grad {
+            Some(clip) => adam.with_grad_clipping(Some(clip.clone())).init(),
+            None => adam.init(),
+        }
     }
 
     /// Number of transitions currently stored.
@@ -570,6 +568,11 @@ where
             });
         }
 
+        if !training {
+            let _ = self.actor.get();
+            return self.act_with(&self.actor_snapshot, obs);
+        }
+
         // `&self` (agents must stay `Sync` — the evolution layer evaluates them in parallel), so
         // the staging buffer cannot be a field and must not be a shared `RefCell` / `Mutex`. Cost
         // of the deliberate alternative: one `Vec<f32>` allocation per call, and only for f32
@@ -586,14 +589,11 @@ where
         let batched_inner: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
 
         let action_dim = self.actor.get().action_dim();
-        let raw: Tensor<2> = if training {
-            let eps = sample_noise(1, action_dim, &self.plain_device, rng);
-            self.actor_snapshot
-                .forward_sample(batched_inner, eps)
-                .action
-        } else {
-            self.actor_snapshot.deterministic_action(batched_inner)
-        };
+        let eps = sample_noise(1, action_dim, &self.plain_device, rng);
+        let raw: Tensor<2> = self
+            .actor_snapshot
+            .forward_sample(batched_inner, eps)
+            .action;
         assert_eq!(
             raw.dims()[1],
             action_dim,
@@ -617,6 +617,106 @@ where
             }
             A::from_slice(out)
         })
+    }
+
+    /// Snapshots the actor onto the plain (non-autodiff) device for repeated
+    /// greedy inference.
+    ///
+    /// Returns a frozen inference handle for use with
+    /// [`act_with`](Self::act_with). Snapshot once after training, then reuse
+    /// across many steps — the snapshot goes stale if the actor is updated
+    /// again.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the actor slot is poisoned — see `Slot::get`.
+    #[must_use]
+    pub fn inference_net(&self) -> Actor {
+        let _ = self.actor.get();
+        self.actor_snapshot.clone()
+    }
+
+    /// Deterministic action against a pre-snapshotted inner actor.
+    ///
+    /// Equivalent to `act(obs)` with `set_training(false)` (the squashed
+    /// policy mean, bound-clipped) evaluated against a caller-held frozen
+    /// snapshot from [`inference_net`](Self::inference_net).
+    ///
+    /// # Behavior on a non-finite observation
+    ///
+    /// Identical to [`act`](Self::act), and sharing its counter: the row is
+    /// checked, a non-finite row is counted and warned about, and the action is
+    /// returned **unchanged** (ADR 0067, Decision 4).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `net.action_dim() != A::COMPONENTS`, if the actor's emitted
+    /// action width disagrees with `net.action_dim()`, or if the output tensor
+    /// is not `f32`.
+    #[must_use]
+    pub fn act_with(&self, net: &Actor, obs: &O) -> A {
+        let action_dim = net.action_dim();
+        assert_eq!(
+            action_dim,
+            A::COMPONENTS,
+            "SacAgent: actor.action_dim() is {action_dim}, but the action type has COMPONENTS = {}",
+            A::COMPONENTS,
+        );
+
+        let mut scratch: Vec<f32> = Vec::new();
+        self.act_obs_guard.report(obs.row_is_finite(&mut scratch));
+
+        let batched_inner: Tensor<BOR> = upload_one::<O, BOR>(obs, &self.plain_device);
+        let raw: Tensor<2> = net.deterministic_action(batched_inner);
+        assert_eq!(
+            raw.dims()[1],
+            action_dim,
+            "SacAgent: actor emitted action width {}, expected action_dim() = {action_dim}",
+            raw.dims()[1],
+        );
+
+        let data = raw.into_data().convert::<f32>();
+        let slice = data.as_slice::<f32>().expect("actor output is f32");
+        with_action_buf(A::COMPONENTS, |out| {
+            for (dst, ((&v, &lo), &hi)) in out.iter_mut().zip(
+                slice[..A::COMPONENTS]
+                    .iter()
+                    .zip(self.low.iter())
+                    .zip(self.high.iter()),
+            ) {
+                *dst = v.clamp(lo, hi);
+            }
+            A::from_slice(out)
+        })
+    }
+
+    /// Replaces the live actor with `actor`, refreshes the plain-device
+    /// inference snapshot, and resets the actor optimizer state.
+    ///
+    /// `actor` may live on a plain or autodiff device (for example, a snapshot
+    /// returned by [`inference_net`](Self::inference_net) or an evolved policy
+    /// unflattened on the plain device). It is switched into training mode and
+    /// forked onto this agent's autodiff device (`actor.train().fork(&self.device)`,
+    /// ADR 0093) so subsequent [`learn_step`](Self::learn_step) calls track
+    /// gradients cleanly, and the actor's Adam optimizer is reset so stale
+    /// first/second moments from the previous weights do not bias updates.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `actor.action_dim() != A::COMPONENTS`.
+    pub fn set_actor(&mut self, actor: Actor) {
+        let actor_dim = actor.action_dim();
+        assert_eq!(
+            actor_dim,
+            A::COMPONENTS,
+            "SacAgent: actor.action_dim() is {actor_dim}, but the action type has COMPONENTS = {}",
+            A::COMPONENTS,
+        );
+        let actor = actor.train().fork(&self.device);
+        let snapshot = actor.valid();
+        self.actor = Slot::new(actor);
+        self.actor_snapshot = snapshot;
+        self.actor_opt = Self::build_optimizer(&self.config);
     }
 
     /// Appends a transition to the replay buffer, evicting the oldest entry
@@ -741,8 +841,8 @@ where
         self.obs_guard.count()
     }
 
-    /// Number of actions [`act`](Self::act) returned from a **non-finite
-    /// observation**.
+    /// Number of actions [`act`](Self::act) or [`act_with`](Self::act_with)
+    /// returned from a **non-finite observation**.
     ///
     /// This is not a drop count: per ADR 0067, Decision 4, the action was
     /// sampled, clamped, and returned to the caller unchanged. Every step it
@@ -3068,5 +3168,207 @@ mod driven_tests {
                 "evaluating SAC agent must emit deterministic mean actions"
             );
         }
+    }
+
+    #[test]
+    fn test_sac_inference_net_act_with_and_set_actor() {
+        use burn::module::Module;
+        use rlevo_core::action::ContinuousAction;
+
+        use crate::algorithms::shared::{
+            ConstantParams, param_values, params_are_plain, params_train,
+        };
+
+        let device = Device::flex();
+        let config = SacTrainingConfig {
+            replay_buffer_capacity: 16,
+            batch_size: 4,
+            learning_starts: 0,
+            policy_frequency: 1,
+            autotune: false,
+            ..SacTrainingConfig::default()
+        };
+        let mut agent =
+            SacAgent::<TinySacActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                TinySacActor::new(&device),
+                tiny_critic(&device),
+                tiny_critic(&device),
+                config,
+                device.clone(),
+            )
+            .expect("valid config");
+        let obs = MaskObservation::new([0.3, -0.4]);
+        let act = MaskContinuousAction::from_slice(&[0.2]);
+        let mut rng = StdRng::seed_from_u64(23);
+
+        for _ in 0..6 {
+            agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        }
+        assert!(agent.learn_step(&mut rng).expect("polyak ok").is_some());
+
+        // `act_with(&inference_net(), &obs)` matches eval-mode `act`.
+        agent.set_training(false);
+        let before = agent.act(&obs, &mut rng);
+        let snap = agent.inference_net();
+        assert_eq!(agent.act_with(&snap, &obs), before);
+        assert!(params_are_plain(&snap));
+
+        // Build a fresh actor with distinct weights on a plain device and install it.
+        let replacement = TinySacActor::new(&device)
+            .map(&mut ConstantParams(0.45))
+            .valid();
+        let expected = agent.act_with(&replacement, &obs);
+        assert_ne!(
+            expected, before,
+            "precondition: replacement actor must differ"
+        );
+
+        agent.set_actor(replacement);
+        assert_eq!(agent.act(&obs, &mut rng), expected);
+        assert_eq!(agent.act_with(&agent.inference_net(), &obs), expected);
+        assert!(
+            params_train(agent.actor.get()),
+            "installed SAC actor must live on the autodiff device with require_grad"
+        );
+        assert!(
+            params_are_plain(&agent.actor_snapshot),
+            "refreshed SAC actor_snapshot must stay plain"
+        );
+
+        // Subsequent learn steps run cleanly after actor + optimizer reset and
+        // actually update the installed actor's parameters.
+        let installed_params = param_values(agent.actor.get());
+        for _ in 0..3 {
+            assert!(agent.learn_step(&mut rng).expect("polyak ok").is_some());
+        }
+        assert_ne!(
+            param_values(agent.actor.get()),
+            installed_params,
+            "gradient steps must update weights of the actor installed via set_actor"
+        );
+        assert!(params_train(agent.actor.get()));
+        assert!(params_are_plain(&agent.actor_snapshot));
+    }
+
+    #[test]
+    fn test_sac_select_training_nonfinite_obs_counts_and_returns_action() {
+        let device = Device::flex();
+        let config = SacTrainingConfig {
+            learning_starts: 0,
+            ..SacTrainingConfig::default()
+        };
+        let agent =
+            SacAgent::<TinySacActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                TinySacActor::new(&device),
+                tiny_critic(&device),
+                tiny_critic(&device),
+                config,
+                device,
+            )
+            .expect("valid config");
+        let mut rng = StdRng::seed_from_u64(43);
+        let nan_obs = MaskObservation::new([f32::NAN, 0.1]);
+
+        assert_eq!(agent.degenerate_action_selections(), 0);
+        let _action = agent.select(&nan_obs, true, &mut rng);
+        assert_eq!(
+            agent.degenerate_action_selections(),
+            1,
+            "training-mode select must report non-finite observations on act_obs_guard"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "actor.action_dim()")]
+    fn test_sac_set_actor_mismatched_action_dim_panics() {
+        use rlevo_core::bounds::Bounds;
+
+        use crate::algorithms::sac::sac_policy::{
+            SquashedGaussianPolicyHead, SquashedGaussianPolicyHeadConfig,
+        };
+
+        let device = Device::flex();
+        let config = SacTrainingConfig::default();
+        let mut agent = SacAgent::<
+            SquashedGaussianPolicyHead,
+            MlpCritic,
+            MaskObservation,
+            MaskContinuousAction,
+            2,
+        >::new(
+            SquashedGaussianPolicyHeadConfig {
+                obs_dim: 2,
+                hidden: 8,
+                action_dim: 1,
+                log_std: Bounds::new(-5.0, 2.0),
+                action_scale: 1.0,
+                action_bias: 0.0,
+            }
+            .try_init(&device)
+            .expect("valid policy config"),
+            tiny_critic(&device),
+            tiny_critic(&device),
+            config,
+            device.clone(),
+        )
+        .expect("valid config");
+        let wrong_actor = SquashedGaussianPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 8,
+            action_dim: 2,
+            log_std: Bounds::new(-5.0, 2.0),
+            action_scale: 1.0,
+            action_bias: 0.0,
+        }
+        .try_init(&device)
+        .expect("valid policy config");
+        agent.set_actor(wrong_actor);
+    }
+
+    #[test]
+    #[should_panic(expected = "actor.action_dim()")]
+    fn test_sac_act_with_mismatched_action_dim_panics() {
+        use rlevo_core::bounds::Bounds;
+
+        use crate::algorithms::sac::sac_policy::{
+            SquashedGaussianPolicyHead, SquashedGaussianPolicyHeadConfig,
+        };
+
+        let device = Device::flex();
+        let config = SacTrainingConfig::default();
+        let agent = SacAgent::<
+            SquashedGaussianPolicyHead,
+            MlpCritic,
+            MaskObservation,
+            MaskContinuousAction,
+            2,
+        >::new(
+            SquashedGaussianPolicyHeadConfig {
+                obs_dim: 2,
+                hidden: 8,
+                action_dim: 1,
+                log_std: Bounds::new(-5.0, 2.0),
+                action_scale: 1.0,
+                action_bias: 0.0,
+            }
+            .try_init(&device)
+            .expect("valid policy config"),
+            tiny_critic(&device),
+            tiny_critic(&device),
+            config,
+            device.clone(),
+        )
+        .expect("valid config");
+        let wrong_actor = SquashedGaussianPolicyHeadConfig {
+            obs_dim: 2,
+            hidden: 8,
+            action_dim: 2,
+            log_std: Bounds::new(-5.0, 2.0),
+            action_scale: 1.0,
+            action_bias: 0.0,
+        }
+        .try_init(&device)
+        .expect("valid policy config");
+        let _ = agent.act_with(&wrong_actor, &MaskObservation::new([0.1, 0.2]));
     }
 }

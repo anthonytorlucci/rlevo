@@ -88,7 +88,7 @@ const FAST_CRATES: &[FastCrate] = &[
     },
     FastCrate {
         name: "rlevo-hybrid",
-        features: &[],
+        features: &["erl"],
         release: false,
     },
     FastCrate {

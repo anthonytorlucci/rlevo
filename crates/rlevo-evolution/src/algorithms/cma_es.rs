@@ -678,12 +678,15 @@ impl Strategy for CmaEs {
         let p_sigma_norm: f32 = p_sigma.iter().map(|v| v * v).sum::<f32>().sqrt();
 
         // CSA step-size update:
-        // `$\sigma \leftarrow \sigma \cdot \exp((c_\sigma/d_\sigma)(\lVert p_\sigma\rVert/\chi_n - 1))$`.
-        // Floor at the smallest positive f32 so a collapsing `$\sigma$` can never reach exactly
-        // zero (which would make next generation's `$y_i = (x_i - m)/\sigma$` a 0/0 NaN).
-        let sigma_new: f32 = (sigma_old
-            * ((params.c_sigma / params.d_sigma) * (p_sigma_norm / params.chi_n - 1.0)).exp())
-        .max(f32::MIN_POSITIVE);
+        // `$\sigma \leftarrow \sigma \cdot \exp(\min(1, (c_\sigma/d_\sigma)(\lVert p_\sigma\rVert/\chi_n - 1)))$`.
+        // Cap the per-generation log-step exponent at `1.0` (standard `pycma`
+        // safeguard) so an off-distribution injected genome (e.g. ERL RL->EA
+        // injection or Lamarckian memetic writeback once `$\sigma$` has shrunk)
+        // cannot overflow `$\sigma$` to `$+\infty$`. Floor at `f32::MIN_POSITIVE`
+        // so a collapsing `$\sigma$` can never reach exact zero.
+        let csa_exponent: f32 =
+            ((params.c_sigma / params.d_sigma) * (p_sigma_norm / params.chi_n - 1.0)).min(1.0);
+        let sigma_new: f32 = (sigma_old * csa_exponent.exp()).max(f32::MIN_POSITIVE);
 
         // Heaviside stall guard `$h_\sigma$` on the anisotropic path.
         let gen_count: f32 = state.generation as f32 + 1.0;
@@ -741,14 +744,33 @@ impl Strategy for CmaEs {
             StrategyMetrics::from_host_fitness(state.generation, &fitness_host, state.best_fitness);
         state.best_fitness = metrics.best_fitness_ever();
 
-        state.mean = mean_new;
-        // Overwrites `cov`; the eig memo was already `take()`n above, so there
-        // is no stale-decomposition hazard — `state.eig` is `None` on return
-        // and the next `ask` will produce a fresh memo for this new `C`.
-        state.cov = cov_new;
-        state.p_sigma = p_sigma;
-        state.p_c = p_c;
-        state.sigma = sigma_new;
+        // Non-finite distribution safeguard: an extreme off-distribution step
+        // (e.g., an injected genome when `$\sigma$` is near `f32::MIN_POSITIVE`)
+        // can overflow `$y_i y_j$` in the covariance outer product. Freeze the
+        // search distribution (like a lost generation) instead of poisoning
+        // `mean`, `cov`, `p_sigma`, `p_c`, or `sigma` with `Inf`/`NaN`.
+        let update_finite = sigma_new.is_finite()
+            && mean_new.iter().all(|v| v.is_finite())
+            && p_sigma.iter().all(|v| v.is_finite())
+            && p_c.iter().all(|v| v.is_finite())
+            && cov_new.iter().all(|v| v.is_finite());
+
+        if update_finite {
+            state.mean = mean_new;
+            // Overwrites `cov`; the eig memo was already `take()`n above, so there
+            // is no stale-decomposition hazard — `state.eig` is `None` on return
+            // and the next `ask` will produce a fresh memo for this new `C`.
+            state.cov = cov_new;
+            state.p_sigma = p_sigma;
+            state.p_c = p_c;
+            state.sigma = sigma_new;
+        } else {
+            // Restore the coherent eigendecomposition memo for the unchanged `cov`.
+            state.eig = Some(SymEigen {
+                values: eigvals,
+                vectors: eigvecs,
+            });
+        }
 
         (state, metrics)
     }
@@ -1455,5 +1477,58 @@ mod tests {
                 state = told;
             }
         }
+    }
+
+    #[test]
+    fn cma_es_tell_caps_csa_and_stays_finite_on_off_distribution_injection() {
+        let device = Device::flex();
+        let d = 41;
+        let mut params = CmaEsConfig::with_pop_size(6, d);
+        params.initial_sigma = 1e-4;
+        let strategy = CmaEs::new();
+        let mut rng = StdRng::seed_from_u64(5);
+        let state = strategy.init(&params, &mut rng, &device);
+        let (mut pop, asked) = strategy.ask(&params, &state, &mut rng, &device);
+
+        // Overwrite row 0 with an off-distribution genome displaced by ~2.0 from
+        // the mean while sigma == 1e-4 (the exact ERL RL->EA injection regime).
+        let injected: Vec<f32> = state
+            .mean()
+            .iter()
+            .map(|&m| m + 2.0 / 41.0_f32.sqrt())
+            .collect();
+        pop = pop.slice_assign(
+            [0..1, 0..d],
+            Tensor::<2>::from_data(TensorData::new(injected, [1, d]), &device),
+        );
+        let fitness = Tensor::<1>::from_data(
+            TensorData::new(vec![100.0, 1.0, 2.0, 3.0, 4.0, 5.0], [6]),
+            &device,
+        );
+
+        let (next, _) = strategy.tell(&params, pop, fitness, asked, &mut rng);
+        assert!(
+            next.sigma().is_finite() && next.sigma() > 0.0,
+            "CSA step-size cap must prevent sigma overflow, got {}",
+            next.sigma()
+        );
+        assert!(
+            next.sigma() <= 1e-4 * 1.0_f32.exp() * 1.001,
+            "sigma growth must be bounded by exp(1) per generation, got {}",
+            next.sigma()
+        );
+        assert!(next.mean().iter().all(|v| v.is_finite()));
+        assert!(next.cov().iter().all(|v| v.is_finite()));
+
+        // Next ask must produce all-finite offspring.
+        let (next_pop, _) = strategy.ask(&params, &next, &mut rng, &device);
+        let next_vals: Vec<f32> = next_pop
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("host read");
+        assert!(
+            next_vals.iter().all(|v| v.is_finite()),
+            "offspring after capped off-distribution injection must all be finite"
+        );
     }
 }

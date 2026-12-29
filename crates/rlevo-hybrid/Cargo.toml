@@ -10,10 +10,29 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "katex-header.html"]
+
+[features]
+# Default features keep `rlevo-hybrid` forward-only (`burn = ["std"]`, no
+# `autodiff`, no `rlevo-reinforcement-learning`; ADR 0093 / ADR 0120).
+# Enable `erl` for off-policy RL capabilities, `ErlLoop`, and
+# `GradientLocalSearch`.
+erl = [
+    "dep:rlevo-reinforcement-learning",
+    "dep:rayon",
+    "dep:serde",
+    "burn/autodiff",
+]
+
 [dependencies]
 burn = { workspace = true }
+rayon = { workspace = true, optional = true }
 rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
 rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1" }
+rlevo-reinforcement-learning = { path = "../rlevo-reinforcement-learning", version = "0.6.1", optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }
@@ -21,9 +40,8 @@ approx = { workspace = true }
 # names no backend (ADR 0080). `default` keeps Burn's own backend defaults
 # (Flex with `simd` and `rayon`), which the facade cannot enable one by one.
 burn = { workspace = true, features = ["default", "flex"] }
-# CartPole for the policy-neuroevolution integration smoke test. Dev-only:
-# `RolloutFitness` is generic over `E: Environment`, so the production
-# crate carries no environment dependency.
+# Environments for integration and ERL unit tests. Dev-only: production types
+# are generic over `E: Environment` and carry no environment dependency.
 rlevo-environments = { path = "../rlevo-environments", version = "0.6.1" }
 
 [lints]

@@ -32,7 +32,7 @@
 
 use rand::Rng;
 
-use crate::local_search::{BudgetedEval, LocalSearch, clamp_vec, sanitize_fitness};
+use crate::local_search::{BudgetedEval, LocalSearch, sanitize_fitness};
 use rlevo_core::bounds::Bounds;
 
 /// Static configuration for a [`NelderMead`] run.
@@ -182,7 +182,7 @@ impl NelderMead {
         // we spend one eval scoring vertex 0. The assert guarantees the eval path
         // succeeds.
         let mut vertex0: Vec<f32> = genome;
-        clamp_vec(&mut vertex0, params.bounds);
+        params.bounds.clamp_slice(&mut vertex0);
         let mut best: Vec<f32> = vertex0.clone();
         let initial_fit: f32 = match known {
             Some(f) if in_bounds => sanitize_fitness(f),
@@ -220,7 +220,7 @@ impl NelderMead {
             } else {
                 point[j] = forward;
             }
-            clamp_vec(&mut point, params.bounds);
+            params.bounds.clamp_slice(&mut point);
 
             let Some(fitness) = budget.eval(&point) else {
                 // Budget exhausted mid-initialization: return the best vertex
@@ -325,7 +325,7 @@ impl NelderMead {
                         for (b, c) in best_point.iter().zip(v.point.iter()) {
                             shrunk.push(b + params.sigma * (c - b));
                         }
-                        clamp_vec(&mut shrunk, params.bounds);
+                        params.bounds.clamp_slice(&mut shrunk);
                         let Some(f_shrunk) =
                             eval_clamped(&mut budget, &shrunk, &mut best, &mut best_fit)
                         else {
@@ -439,7 +439,7 @@ fn affine(base: &[f32], a: &[f32], b: &[f32], coeff: f32, bounds: Bounds) -> Vec
     for k in 0..base.len() {
         out.push(base[k] + coeff * (a[k] - b[k]));
     }
-    clamp_vec(&mut out, bounds);
+    bounds.clamp_slice(&mut out);
     out
 }
 

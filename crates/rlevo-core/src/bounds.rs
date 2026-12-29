@@ -197,6 +197,17 @@ impl Bounds {
     pub fn clamp(&self, x: f32) -> f32 {
         x.clamp(self.lo, self.hi)
     }
+
+    /// Clamps every element of `xs` in place into `[lo, hi]`.
+    ///
+    /// Delegates to [`Self::clamp`], so clamping is panic-free by construction
+    /// and preserves `NaN` elements rather than silently collapsing them to an
+    /// endpoint (ADR 0027 / ADR 0067).
+    pub fn clamp_slice(&self, xs: &mut [f32]) {
+        for x in xs.iter_mut() {
+            *x = self.clamp(*x);
+        }
+    }
 }
 
 impl TryFrom<(f32, f32)> for Bounds {
@@ -244,6 +255,18 @@ mod tests {
         let point = Bounds::new(3.0, 3.0);
         assert_eq!(point.lo(), point.hi());
         assert_eq!(point.span(), 0.0);
+    }
+
+    #[test]
+    fn clamp_slice_clamps_in_place_and_preserves_nan() {
+        let b = Bounds::new(-1.0, 1.0);
+        let mut xs = vec![-10.0_f32, 0.5, 10.0, -0.5, f32::NAN];
+        b.clamp_slice(&mut xs);
+        assert_eq!(&xs[..4], &[-1.0, 0.5, 1.0, -0.5]);
+        assert!(
+            xs[4].is_nan(),
+            "NaN must propagate rather than collapse to a bound"
+        );
     }
 
     #[test]

@@ -227,14 +227,8 @@ where
         let actor_snapshot = actor.valid();
         let target_actor = actor_snapshot.clone();
         let target_critic = critic.valid();
-        let adam = config.optimizer.clone();
-        let (actor_opt, critic_opt) = match &config.clip_grad {
-            Some(clip) => (
-                adam.clone().with_grad_clipping(Some(clip.clone())).init(),
-                adam.clone().with_grad_clipping(Some(clip.clone())).init(),
-            ),
-            None => (adam.clone().init(), adam.clone().init()),
-        };
+        let actor_opt = Self::build_optimizer(&config);
+        let critic_opt = Self::build_optimizer(&config);
         let exploration = GaussianNoise::new(config.exploration_noise);
         let (low_t, high_t) = action_bound_tensors::<A>(&plain_device);
         // The capacity is a runtime config field, not a literal, so it takes
@@ -274,6 +268,14 @@ where
             obs_scratch: Vec::new(),
             _action: PhantomData,
         })
+    }
+
+    fn build_optimizer(config: &DdpgTrainingConfig) -> ModuleOptimizer {
+        let adam = config.optimizer.clone();
+        match &config.clip_grad {
+            Some(clip) => adam.with_grad_clipping(Some(clip.clone())).init(),
+            None => adam.init(),
+        }
     }
 
     /// Number of transitions currently stored.
@@ -551,6 +553,29 @@ where
             }
             A::from_slice(out)
         })
+    }
+
+    /// Replaces the live actor with `actor`, refreshes the plain-device
+    /// inference snapshot, hard-syncs the target actor, and resets the actor
+    /// optimizer state.
+    ///
+    /// `actor` may live on a plain or autodiff device (for example, an evolved
+    /// policy unflattened on the plain device). It is switched into training
+    /// mode and forked onto this agent's autodiff device
+    /// (`actor.train().fork(&self.device)`, ADR 0093) so subsequent
+    /// [`learn_step`](Self::learn_step) calls track gradients cleanly.
+    /// Hard-syncing `target_actor` to the new plain snapshot guarantees
+    /// matching [`ParamId`](burn::module::ParamId) topologies for subsequent
+    /// Polyak updates even when `actor` was built independently of the
+    /// original weights, and resetting the actor optimizer clears stale Adam
+    /// moments.
+    pub fn set_actor(&mut self, actor: Actor) {
+        let actor = actor.train().fork(&self.device);
+        let snapshot = actor.valid();
+        self.actor = Slot::new(actor);
+        self.actor_snapshot = snapshot.clone();
+        self.target_actor = snapshot;
+        self.actor_opt = Self::build_optimizer(&self.config);
     }
 
     /// Appends a transition to the replay buffer, evicting the oldest entry
@@ -2454,5 +2479,73 @@ mod driven_tests {
                 "evaluating DDPG agent must act deterministically and match act_with"
             );
         }
+    }
+
+    #[test]
+    fn test_ddpg_set_actor_replaces_weights_syncs_target_and_learns() {
+        use burn::module::Module;
+        use rlevo_core::action::ContinuousAction;
+
+        use crate::algorithms::shared::{
+            ConstantParams, param_values, params_are_plain, params_train,
+        };
+
+        let device = Device::flex();
+        let config = DdpgTrainingConfig {
+            replay_buffer_capacity: 16,
+            batch_size: 4,
+            learning_starts: 0,
+            policy_frequency: 1,
+            ..DdpgTrainingConfig::default()
+        };
+        let mut agent =
+            DdpgAgent::<MlpActor, MlpCritic, MaskObservation, MaskContinuousAction, 2>::new(
+                tiny_actor(&device),
+                tiny_critic(&device),
+                config,
+                device.clone(),
+            )
+            .expect("valid config");
+        let obs = MaskObservation::new([0.3, -0.4]);
+        let act = MaskContinuousAction::from_slice(&[0.2]);
+        let mut rng = StdRng::seed_from_u64(31);
+
+        for _ in 0..6 {
+            agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        }
+        assert!(agent.learn_step(&mut rng).expect("polyak ok").is_some());
+
+        agent.set_training(false);
+        let before = agent.act(&obs, &mut rng);
+
+        // Fresh actor with brand-new ParamIds and distinct constant weights.
+        let replacement = tiny_actor(&device).map(&mut ConstantParams(0.4)).valid();
+        let expected = agent.act_with(&replacement, &obs);
+        assert_ne!(
+            expected, before,
+            "precondition: replacement actor must differ"
+        );
+
+        agent.set_actor(replacement);
+        assert_eq!(agent.act(&obs, &mut rng), expected);
+        assert_eq!(agent.act_with(&agent.inference_net(), &obs), expected);
+        assert!(params_train(agent.actor.get()));
+        assert!(params_are_plain(&agent.actor_snapshot));
+        assert!(params_are_plain(&agent.target_actor));
+
+        // Subsequent learn steps (including Polyak target update) succeed
+        // cleanly and actually update the installed actor's weights.
+        let installed_params = param_values(agent.actor.get());
+        for _ in 0..3 {
+            assert!(agent.learn_step(&mut rng).expect("polyak ok").is_some());
+        }
+        assert_ne!(
+            param_values(agent.actor.get()),
+            installed_params,
+            "gradient steps must update weights of the actor installed via set_actor"
+        );
+        assert!(params_train(agent.actor.get()));
+        assert!(params_are_plain(&agent.actor_snapshot));
+        assert!(params_are_plain(&agent.target_actor));
     }
 }

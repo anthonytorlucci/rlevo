@@ -559,6 +559,22 @@ pub(crate) fn param_values<M: burn::module::Module>(module: &M) -> Vec<f32> {
     values.0
 }
 
+/// Test-only `ModuleMapper` that overwrites every float parameter tensor with
+/// a constant value `self.0`, preserving shapes and parameter IDs.
+#[cfg(test)]
+pub(crate) struct ConstantParams(pub(crate) f32);
+
+#[cfg(test)]
+impl burn::module::ModuleMapper for ConstantParams {
+    fn map_float<const D: usize>(
+        &mut self,
+        param: burn::module::Param<Tensor<D>>,
+    ) -> burn::module::Param<Tensor<D>> {
+        let value = self.0;
+        param.map(move |t| Tensor::full(t.dims(), value, &t.device()))
+    }
+}
+
 /// Whether `module` has a float parameter and every one is plain: on a device
 /// without autodiff, not requiring a gradient, and untracked.
 ///

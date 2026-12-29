@@ -39,7 +39,7 @@ use core::fmt::Debug;
 use rand::Rng;
 use rand_distr::{Distribution as _, Normal};
 
-use crate::local_search::{LocalSearch, clamp_vec};
+use crate::local_search::LocalSearch;
 use rlevo_core::bounds::Bounds;
 
 /// Static configuration for a [`RandomRestart`] run.
@@ -213,7 +213,7 @@ impl<L> RandomRestart<L> {
                 for coord in &mut start {
                     *coord += normal.sample(rng);
                 }
-                clamp_vec(&mut start, params.bounds);
+                params.bounds.clamp_slice(&mut start);
 
                 let (run_genome, run_fit): (Vec<f32>, f32) =
                     self.inner.refine(&params.inner, start, fitness_fn, rng);
