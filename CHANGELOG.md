@@ -11,6 +11,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Leading-axis observation frame stacking (`FrameStack<E, const K: usize>`)**
+  (`rlevo-environments`; ADR 0122):
+  - Added `rlevo_environments::wrappers::{FrameStack, FrameStackObservation, MAX_INNER_RANK}`
+    beside `TimeLimit`, prepending a leading stack axis to compute
+    `Observation::SHAPE = [K, ..O::SHAPE]` at compile time (asserting `K > 0`
+    and `O::SHAPE.len() <= MAX_INNER_RANK` in `const` blocks, raising `BOR` by
+    one — e.g. `[4, 7, 7, 3]` / `BOR = 5` on `MemoryEnv`).
+  - Stores `K` shared `Arc<O>` frames oldest-first (`[t - (K - 1), ..., t]`),
+    initialized on `reset` by repeating `obs_0` with one `Arc::new` allocation
+    per step and zero deep clones on observation cloning; preserves
+    `reward`/`status`/`metadata` on `reset` and `step`, holds an
+    `EpisodeGuard`, implements `HostRow` (oldest-first row-major concatenation
+    and per-frame `row_is_finite` delegation), and forwards `SceneSource`.
 - **Receding-horizon strategy warm-starting (`WarmStartStrategy`) and
   replay-safe `EvolutionaryLoop::with_initial_state`** (`rlevo-evolution`;
   ADR 0121):

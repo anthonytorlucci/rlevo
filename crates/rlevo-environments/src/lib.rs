@@ -17,7 +17,7 @@
 //! - [`pixel_grid`]: Synthetic pixel-over-grid env — a rank-1 latent observed as
 //!   a rank-3 RGB image
 //! - [`toy_text`]: Tabular RL environments (Blackjack, Taxi, `CliffWalking`, `FrozenLake`)
-//! - [`wrappers`]: Environment wrappers (`TimeLimit`)
+//! - [`wrappers`]: Environment wrappers (`TimeLimit`, `FrameStack`)
 //! - [`box2d`]: Box2D-style physics environments (`BipedalWalker`,
 //!   `LunarLanderDiscrete`, `LunarLanderContinuous`, `CarRacing`)
 //! - [`locomotion`]: MuJoCo-inspired locomotion environments via `Rapier3D`
@@ -35,7 +35,8 @@
 //!   when the episode ends. A `step` after that returns
 //!   [`EnvironmentError::StepAfterEpisodeEnd`](rlevo_core::environment::EnvironmentError::StepAfterEpisodeEnd):
 //!   each environment here, and the [`TimeLimit`](wrappers::time_limit::TimeLimit)
-//!   wrapper, holds an [`EpisodeGuard`](rlevo_core::episode::EpisodeGuard).
+//!   and [`FrameStack`](wrappers::frame_stack::FrameStack) wrappers, holds an
+//!   [`EpisodeGuard`](rlevo_core::episode::EpisodeGuard).
 //!
 //! Environments may be deterministic or stochastic depending on their configuration.
 
