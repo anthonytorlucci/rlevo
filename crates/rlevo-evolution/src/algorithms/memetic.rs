@@ -59,7 +59,7 @@ use rand::{Rng, RngExt};
 use crate::fitness::BatchFitnessFn;
 use crate::local_search::LocalSearch;
 use crate::rng::{SeedPurpose, seed_stream};
-use crate::strategy::{Strategy, StrategyMetrics};
+use crate::strategy::{Strategy, StrategyMetrics, WarmStartStrategy};
 use rlevo_core::config::{ConfigError, Validate};
 use rlevo_core::objective::ObjectiveSense;
 use rlevo_core::probability::Probability;
@@ -603,6 +603,30 @@ where
     /// Delegates to the inner strategy's `best`.
     fn best(&self, state: &Self::State) -> Option<(Self::Genome, f32)> {
         self.inner.best(&state.inner)
+    }
+}
+
+impl<S, L, F> WarmStartStrategy for MemeticWrapper<S, L, F>
+where
+    S: WarmStartStrategy<Genome = Tensor<2>>,
+    L: LocalSearch,
+    F: BatchFitnessFn<Tensor<2>>,
+{
+    /// Delegates warm-starting to the inner strategy and resets the memetic
+    /// generation counter to zero without acquiring the local-search fitness
+    /// mutex.
+    fn warm_start(
+        &self,
+        params: &Self::Params,
+        prev: &Self::State,
+        shift: usize,
+        rng: &mut dyn Rng,
+        device: &Device,
+    ) -> Self::State {
+        let inner = self
+            .inner
+            .warm_start(&params.inner, prev.inner(), shift, rng, device);
+        MemeticState::new(inner, 0)
     }
 }
 
@@ -1545,5 +1569,58 @@ mod tests {
             baseline,
             next_after(WritebackPolicy::Lamarckian, CoveragePolicy::Full),
         );
+    }
+
+    #[test]
+    fn memetic_wrapper_forwards_warm_start_and_resets_generation() {
+        use crate::algorithms::cma_es::{CmaEs, CmaEsConfig, CmaEsState};
+        use crate::strategy::EvolutionaryLoop;
+
+        let device = Device::flex();
+        let params = MemeticParams {
+            inner: CmaEsConfig::with_pop_size(6, 4),
+            local: HillClimbingParams::default_for(BOUNDS).with_max_iters(2),
+            writeback: WritebackPolicy::Lamarckian,
+            coverage: CoveragePolicy::TopK { k: 1 },
+        };
+        let wrapper =
+            MemeticWrapper::new(CmaEs::new(), HillClimbing, CountingBatchFitness::default());
+        let inner_prev = CmaEsState::try_new(
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![
+                2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0,
+            ],
+            vec![0.5; 4],
+            vec![0.5; 4],
+            0.1,
+            9,
+            None,
+            10.0,
+        )
+        .expect("valid inner state");
+        let prev = MemeticState::new(inner_prev, 9);
+
+        let mut rng = StdRng::seed_from_u64(31);
+        let warm = wrapper.warm_start(&params, &prev, 1, &mut rng, &device);
+        assert_eq!(warm.generation(), 0);
+        assert_eq!(warm.inner().mean(), &[2.0, 3.0, 4.0, 4.0]);
+        assert_eq!(warm.inner().generation(), 0);
+
+        let mut evo_loop = EvolutionaryLoop::new(
+            wrapper,
+            params,
+            CountingBatchFitness::default(),
+            42,
+            device,
+            2,
+        )
+        .expect("valid params")
+        .with_initial_state(warm);
+        evo_loop.reset();
+        while !evo_loop.is_done() {
+            evo_loop.step();
+        }
+        assert_eq!(evo_loop.generation(), 2);
+        assert_eq!(evo_loop.state().expect("state").generation(), 2);
     }
 }

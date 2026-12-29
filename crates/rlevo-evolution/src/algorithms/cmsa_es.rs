@@ -46,7 +46,7 @@ use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 
 use crate::ops::linalg::{cholesky, matvec, symmetrize};
 use crate::rng::{SeedPurpose, seed_stream};
-use crate::strategy::{Strategy, StrategyMetrics};
+use crate::strategy::{Strategy, StrategyMetrics, WarmStartStrategy, shift_mean_zoh};
 
 /// Cholesky factor of `cov`, recovering from a non-positive-definite covariance
 /// by adding **trace-proportional** diagonal jitter and retrying with
@@ -494,6 +494,56 @@ impl Strategy for CmsaEs {
             .best_genome
             .as_ref()
             .map(|g| (g.clone(), state.best_fitness))
+    }
+}
+
+impl WarmStartStrategy for CmsaEs {
+    /// Shifts `prev.mean()` left by `shift` coordinates using zero-order hold
+    /// on the surviving suffix, and resets `cov` to `$I$`, `$\bar\sigma$` to
+    /// `params.initial_sigma`, `offspring_sigmas` to empty, `generation` to
+    /// `0`, `best_genome` to `None`, and `best_fitness` to `$-\infty$`.
+    ///
+    /// Falls back to [`Strategy::init`] when `shift >= params.genome_dim` or
+    /// any entry of `prev.mean()` is non-finite.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prev.mean().len() != params.genome_dim`.
+    fn warm_start(
+        &self,
+        params: &CmsaEsConfig,
+        prev: &CmsaEsState,
+        shift: usize,
+        rng: &mut dyn Rng,
+        device: &Device,
+    ) -> CmsaEsState {
+        debug_assert!(
+            params.validate().is_ok(),
+            "invalid CmsaEsConfig reached warm_start: {params:?}"
+        );
+        let d = params.genome_dim;
+        assert_eq!(
+            prev.mean().len(),
+            d,
+            "CmsaEs::warm_start: prev.mean().len() ({}) != params.genome_dim ({d})",
+            prev.mean().len()
+        );
+        let Some(mean) = shift_mean_zoh(prev.mean(), shift) else {
+            return self.init(params, rng, device);
+        };
+        let mut cov: Vec<f32> = vec![0.0; d * d];
+        for i in 0..d {
+            cov[i * d + i] = 1.0;
+        }
+        CmsaEsState {
+            mean,
+            cov,
+            sigma: params.initial_sigma,
+            offspring_sigmas: Vec::new(),
+            generation: 0,
+            best_genome: None,
+            best_fitness: f32::NEG_INFINITY,
+        }
     }
 }
 
@@ -1016,6 +1066,233 @@ mod tests {
 
                 state = told;
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // WarmStartStrategy for CmsaEs
+    // ------------------------------------------------------------------
+
+    fn cmsa_state_with_mean(mean: Vec<f32>, device: &Device) -> CmsaEsState {
+        let d = mean.len();
+        let mut cov = vec![0.25_f32; d * d];
+        for i in 0..d {
+            cov[i * d + i] = 2.0;
+        }
+        let best_genome = Tensor::<2>::from_data(TensorData::new(mean.clone(), [1, d]), device);
+        CmsaEsState::try_new(
+            mean,
+            cov,
+            0.05,
+            vec![0.1, 0.2, 0.3],
+            12,
+            Some(best_genome),
+            99.0,
+        )
+        .expect("valid test state")
+    }
+
+    fn assert_cmsa_reset_fields(state: &CmsaEsState, params: &CmsaEsConfig) {
+        let d = params.genome_dim;
+        let mut identity = vec![0.0_f32; d * d];
+        for i in 0..d {
+            identity[i * d + i] = 1.0;
+        }
+        assert_eq!(state.cov(), identity.as_slice(), "cov must reset to I");
+        assert_eq!(state.sigma().to_bits(), params.initial_sigma.to_bits());
+        assert_eq!(state.offspring_sigmas(), [0.0_f32; 0]);
+        assert_eq!(state.generation(), 0);
+        assert!(state.best_genome().is_none());
+        assert_eq!(state.best_fitness().to_bits(), f32::NEG_INFINITY.to_bits());
+    }
+
+    #[test]
+    fn warm_start_shifts_mean_and_resets_state() {
+        let device = Device::flex();
+        let strategy = CmsaEs::new();
+        let params = CmsaEsConfig::with_pop_size(6, 6);
+        let prev = cmsa_state_with_mean(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &device);
+        let mut rng = StdRng::seed_from_u64(7);
+
+        let ws0 = strategy.warm_start(&params, &prev, 0, &mut rng, &device);
+        assert_eq!(ws0.mean(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_cmsa_reset_fields(&ws0, &params);
+
+        let ws2 = strategy.warm_start(&params, &prev, 2, &mut rng, &device);
+        assert_eq!(ws2.mean(), &[3.0, 4.0, 5.0, 6.0, 5.0, 6.0]);
+        assert_cmsa_reset_fields(&ws2, &params);
+
+        // shift > D / 2: cycles only the surviving suffix.
+        let ws4 = strategy.warm_start(&params, &prev, 4, &mut rng, &device);
+        assert_eq!(ws4.mean(), &[5.0, 6.0, 5.0, 6.0, 5.0, 6.0]);
+        assert_cmsa_reset_fields(&ws4, &params);
+
+        // Non-fallback path (0 <= shift < D, finite prev.mean()) draws nothing
+        // from `rng` and never touches `params.bounds` (safe on unbounded Bounds).
+        let mut unbounded_params = CmsaEsConfig::with_pop_size(6, 6);
+        unbounded_params.bounds = Bounds::new(f32::NEG_INFINITY, f32::INFINITY);
+        let mut rng_used = StdRng::seed_from_u64(0x5678);
+        let mut rng_untouched = StdRng::seed_from_u64(0x5678);
+        let ws_unbounded = strategy.warm_start(&unbounded_params, &prev, 2, &mut rng_used, &device);
+        assert_eq!(ws_unbounded.mean(), &[3.0, 4.0, 5.0, 6.0, 5.0, 6.0]);
+        assert!(ws_unbounded.mean().iter().all(|v| v.is_finite()));
+        assert_cmsa_reset_fields(&ws_unbounded, &unbounded_params);
+        assert_eq!(
+            rand::Rng::next_u64(&mut rng_used),
+            rand::Rng::next_u64(&mut rng_untouched),
+            "non-fallback CmsaEs::warm_start must not consume from rng"
+        );
+    }
+
+    #[test]
+    fn warm_start_falls_back_to_init_on_full_shift_or_non_finite_mean() {
+        let device = Device::flex();
+        let strategy = CmsaEs::new();
+        let params = CmsaEsConfig::with_pop_size(6, 4);
+        let prev = cmsa_state_with_mean(vec![1.0, 2.0, 3.0, 4.0], &device);
+
+        let mut rng_ws = StdRng::seed_from_u64(42);
+        let mut rng_init = StdRng::seed_from_u64(42);
+        let ws = strategy.warm_start(&params, &prev, 4, &mut rng_ws, &device);
+        let fresh = strategy.init(&params, &mut rng_init, &device);
+        assert_eq!(ws.mean(), fresh.mean());
+        assert_cmsa_reset_fields(&ws, &params);
+
+        let prev_nan = cmsa_state_with_mean(vec![1.0, f32::INFINITY, 3.0, 4.0], &device);
+        let mut rng_ws = StdRng::seed_from_u64(99);
+        let mut rng_init = StdRng::seed_from_u64(99);
+        let ws_nan = strategy.warm_start(&params, &prev_nan, 1, &mut rng_ws, &device);
+        let fresh = strategy.init(&params, &mut rng_init, &device);
+        assert_eq!(ws_nan.mean(), fresh.mean());
+        assert!(ws_nan.mean().iter().all(|v| v.is_finite()));
+        assert_cmsa_reset_fields(&ws_nan, &params);
+    }
+
+    #[test]
+    #[should_panic(expected = "CmsaEs::warm_start")]
+    fn warm_start_panics_on_dimension_mismatch() {
+        let device = Device::flex();
+        let strategy = CmsaEs::new();
+        let params = CmsaEsConfig::with_pop_size(6, 4);
+        let prev = cmsa_state_with_mean(vec![1.0, 2.0], &device);
+        let mut rng = StdRng::seed_from_u64(0);
+        let _ = strategy.warm_start(&params, &prev, 1, &mut rng, &device);
+    }
+
+    #[test]
+    fn warm_start_drives_through_evolutionary_loop_and_replays() {
+        use crate::fitness::BatchFitnessFn;
+        use crate::strategy::EvolutionaryLoop;
+        use rlevo_core::objective::ObjectiveSense;
+
+        struct Sphere;
+        impl BatchFitnessFn<Tensor<2>> for Sphere {
+            fn evaluate_batch(&mut self, population: &Tensor<2>, _device: &Device) -> Tensor<1> {
+                population
+                    .clone()
+                    .powf_scalar(2.0)
+                    .sum_dim(1)
+                    .squeeze_dim::<1>(1)
+            }
+            fn sense(&self) -> ObjectiveSense {
+                ObjectiveSense::Minimize
+            }
+        }
+
+        let device = Device::flex();
+        let strategy = CmsaEs::new();
+        let params = CmsaEsConfig::with_pop_size(8, 4);
+        let prev = cmsa_state_with_mean(vec![0.1, 0.2, 0.3, 0.4], &device);
+        let mut rng = StdRng::seed_from_u64(19);
+        let warm = strategy.warm_start(&params, &prev, 1, &mut rng, &device);
+
+        let mut evo_loop = EvolutionaryLoop::new(strategy, params, Sphere, 55, device, 5)
+            .expect("valid params")
+            .with_initial_state(warm);
+
+        evo_loop.reset();
+        while !evo_loop.is_done() {
+            evo_loop.step();
+        }
+        let first = evo_loop
+            .latest_metrics()
+            .expect("metrics")
+            .best_fitness_ever();
+
+        evo_loop.reset();
+        while !evo_loop.is_done() {
+            evo_loop.step();
+        }
+        let second = evo_loop
+            .latest_metrics()
+            .expect("metrics on replay")
+            .best_fitness_ever();
+        assert_eq!(first.to_bits(), second.to_bits());
+        assert!(first.is_finite());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, max_shrink_iters: 64, ..ProptestConfig::default() })]
+
+        #[test]
+        fn prop_cmsa_es_warm_start_preserves_invariants_and_drives_cleanly(
+            d in 1usize..=8,
+            shift in 0usize..=10,
+            seed in any::<u64>(),
+        ) {
+            let device = Device::flex();
+            let strategy = CmsaEs::new();
+            let params = CmsaEsConfig::with_pop_size(6, d);
+            let mut rng = StdRng::seed_from_u64(seed);
+            // Advance `prev` through ask -> tell -> ask so generation, cov,
+            // sigma, best tracking, and offspring_sigmas are all non-reset.
+            let init_state = strategy.init(&params, &mut rng, &device);
+            let (pop0, asked0) = strategy.ask(&params, &init_state, &mut rng, &device);
+            let fit0 = Tensor::<1>::from_data(
+                TensorData::new(vec![6.0_f32, 5.0, 4.0, 3.0, 2.0, 1.0], [6]),
+                &device,
+            );
+            let (told0, _) = strategy.tell(&params, pop0, fit0, asked0, &mut rng);
+            let (_, prev) = strategy.ask(&params, &told0, &mut rng, &device);
+            prop_assert_eq!(prev.generation(), 1);
+            prop_assert!(prev.best_genome().is_some());
+            prop_assert_eq!(prev.offspring_sigmas().len(), 6);
+
+            let warm = strategy.warm_start(&params, &prev, shift, &mut rng, &device);
+
+            prop_assert_eq!(warm.mean().len(), d);
+            prop_assert_eq!(warm.cov().len(), d * d);
+            prop_assert!(warm.mean().iter().all(|v| v.is_finite()));
+            prop_assert_eq!(warm.generation(), 0);
+            prop_assert_eq!(warm.offspring_sigmas(), [0.0_f32; 0]);
+            prop_assert!(warm.best_genome().is_none());
+            prop_assert_eq!(warm.best_fitness().to_bits(), f32::NEG_INFINITY.to_bits());
+            prop_assert_eq!(warm.sigma().to_bits(), params.initial_sigma.to_bits());
+            if shift < d {
+                prop_assert_eq!(&warm.mean()[..d - shift], &prev.mean()[shift..]);
+                let tail_block = &prev.mean()[d - shift.min(d - shift)..];
+                let expected_tail: Vec<f32> =
+                    tail_block.iter().copied().cycle().take(shift).collect();
+                prop_assert_eq!(&warm.mean()[d - shift..], expected_tail.as_slice());
+            }
+            for i in 0..d {
+                for j in 0..d {
+                    let expected = if i == j { 1.0_f32 } else { 0.0_f32 };
+                    prop_assert_eq!(warm.cov()[i * d + j].to_bits(), expected.to_bits());
+                }
+            }
+            prop_assert!(cholesky(warm.cov(), d).is_some());
+
+            let (pop, asked) = strategy.ask(&params, &warm, &mut rng, &device);
+            let fitness = Tensor::<1>::from_data(
+                TensorData::new(vec![6.0_f32, 5.0, 4.0, 3.0, 2.0, 1.0], [6]),
+                &device,
+            );
+            let (told, metrics) = strategy.tell(&params, pop, fitness, asked, &mut rng);
+            prop_assert_eq!(told.generation(), 1);
+            prop_assert_eq!(metrics.generation(), 1);
+            prop_assert!(told.mean().iter().all(|v| v.is_finite()));
+            prop_assert!(told.sigma().is_finite() && told.sigma() > 0.0);
         }
     }
 }

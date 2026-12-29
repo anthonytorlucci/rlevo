@@ -11,6 +11,20 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Receding-horizon strategy warm-starting (`WarmStartStrategy`) and
+  replay-safe `EvolutionaryLoop::with_initial_state`** (`rlevo-evolution`;
+  ADR 0121):
+  - Added the opt-in `rlevo_evolution::WarmStartStrategy` capability trait
+    beside `Strategy` (`warm_start(&self, params, prev, shift, rng, device) -> Self::State`), leaving `Strategy` and outside authors untouched.
+  - Implemented `WarmStartStrategy` for `CmaEs` and `CmsaEs` using zero-order
+    hold over the surviving suffix when shifting left by `shift` coordinates
+    (resetting `cov` to $I$, evolution paths / `offspring_sigmas`, `sigma` to
+    `initial_sigma`, `generation` to `0`, and `best` tracking; falling back to
+    `Strategy::init` when `shift >= genome_dim` or `prev.mean()` is
+    non-finite), plus zero-lock delegation on `MemeticWrapper<S, L, F>`.
+  - Added fluent `EvolutionaryLoop::with_initial_state`, storing a separate
+    `initial_state: Option<S::State>` cloned on every `reset()` /
+    `GenerationProbe::begin()` so warm-started loops replay bit-identically.
 - **Off-policy actor capabilities, ERL driver (`ErlLoop`), and autodiff
   `GradientLocalSearch` behind `rlevo-hybrid/erl`**
   (`rlevo-reinforcement-learning`, `rlevo-hybrid`, `rlevo`; ADR 0120):
