@@ -42,8 +42,9 @@
 //! `[t]` — never `[t + 1]`.
 
 use crate::MAX_BUFFER_CAPACITY;
-use crate::algorithms::ppo::losses::LengthMismatch;
-use crate::algorithms::shared::{FiniteObsGuard, FiniteRewardGuard, row_len, upload_rows};
+use crate::algorithms::shared::{
+    FiniteObsGuard, FiniteRewardGuard, LengthMismatch, row_len, upload_rows,
+};
 use burn::tensor::{Device, Tensor, TensorData};
 use rlevo_core::base::HostRow;
 use rlevo_core::environment::EpisodeStatus;

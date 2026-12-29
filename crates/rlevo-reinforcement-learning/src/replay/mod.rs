@@ -83,7 +83,9 @@ pub(crate) use error::ReplayBufferError;
 pub(crate) use importance_exponent::ImportanceExponent;
 pub(crate) use kind::ReplayKind;
 pub use settings::PrioritizedReplaySettings;
-pub(crate) use transition::{ActionVec, ContinuousTransition, DiscreteTransition};
+#[cfg(test)]
+pub(crate) use transition::DiscreteTransition;
+pub(crate) use transition::{ActionVec, ContinuousTransition, DiscountedDiscreteTransition};
 pub(crate) use uniform::UniformReplay;
 
 /// Absolute, monotone identifier of a stored transition.

@@ -4,8 +4,8 @@
 //! target network, an Adam optimizer, a uniform replay buffer, and the `$\epsilon$`-greedy
 //! exploration schedule shared with DQN. Action selection uses the mean-quantile Q-value
 //! `$(1/N) \cdot \sum_i \theta_i(s, a)$`; the learning step computes target quantiles via a
-//! one-step Bellman backup on the bootstrap action's quantile vector — no categorical projection —
-//! and minimises the quantile Huber loss (see `crate::algorithms::qrdqn::quantile_loss`).
+//! one- or `$n$`-step Bellman backup on the bootstrap action's quantile vector — no categorical
+//! projection — and minimises the quantile Huber loss (see `crate::algorithms::qrdqn::quantile_loss`).
 
 use rlevo_core::agent::{Agent, Transition};
 use rlevo_core::fitness::{Metric, UPDATE_TARGET};
@@ -16,7 +16,10 @@ use burn::tensor::{Device, Int, Tensor, TensorData};
 use rand::{Rng, RngExt};
 
 use crate::algorithms::shared::{assert_batch_rank, row_len, upload_one, upload_rows};
-use crate::replay::{DiscreteTransition, ReplayKind, ReplayStrategy, UniformReplayConfig};
+use crate::replay::{
+    DiscountedDiscreteTransition, ReplayKind, ReplayStrategy, UniformReplayConfig,
+};
+use crate::rollout::NStepAccumulator;
 use rlevo_core::action::DiscreteAction;
 use rlevo_core::base::HostRow;
 use rlevo_core::config::Validate;
@@ -30,7 +33,9 @@ use crate::algorithms::shared::{
     FiniteLossGuard, FiniteObsGuard, FiniteRewardGuard, Slot, UNIFORM_REPLAY_BETA,
     reduce_weighted_loss, rl_counter,
 };
-use crate::utils::{PolyakError, compute_target_quantiles, polyak_update};
+use crate::utils::{
+    PolyakError, compute_target_quantiles, compute_target_quantiles_with_discounts, polyak_update,
+};
 
 /// Summary values returned by a single [`QrDqnAgent::learn_step`].
 #[derive(Debug, Clone, Copy)]
@@ -94,7 +99,8 @@ where
     /// construction so `learn_step` never rebuilds and re-uploads it per step.
     quantile_taus: Tensor<1>,
     optimizer: ModuleOptimizer,
-    buffer: ReplayKind<DiscreteTransition<O>>,
+    buffer: ReplayKind<DiscountedDiscreteTransition<O>>,
+    n_step_buffer: NStepAccumulator<O>,
     exploration: EpsilonGreedy,
     config: QrDqnTrainingConfig,
     /// The training device: the caller's device with autodiff on.
@@ -204,6 +210,7 @@ where
             })?,
             Some(per) => ReplayKind::prioritized(per.buffer_config(config.replay_buffer_capacity))?,
         };
+        let n_step_buffer = NStepAccumulator::new(config.n_step, config.gamma);
         Ok(Self {
             training: true,
             policy_net: Slot::new(policy_net),
@@ -212,6 +219,7 @@ where
             quantile_taus,
             optimizer,
             buffer,
+            n_step_buffer,
             exploration,
             config,
             device,
@@ -502,6 +510,20 @@ where
     /// A non-finite **observation** — a `NaN` or `$\pm\infty$` anywhere in the host row of *either*
     /// `obs` or `next_obs` — is discarded on the same terms, and counted separately by
     /// [`dropped_observations`](Self::dropped_observations) (ADR 0067).
+    ///
+    /// When [`QrDqnTrainingConfig::n_step`] is greater than `1`, `Running` steps
+    /// are buffered until a full `$n$`-step window completes (so
+    /// [`buffer_len`](Self::buffer_len) lags [`step`](Self::step) by up to
+    /// `n_step - 1` mid-episode). Passing a terminal or truncated `status`
+    /// automatically flushes all remaining `$1 \le k \le n$` windows into
+    /// replay. A mid-episode non-finite drop flushes any valid prior partial
+    /// windows as [`EpisodeStatus::Truncated`] before discarding the bad step;
+    /// any folded `$n$`-step return that overflows `f32` is also discarded and
+    /// counted under [`dropped_transitions`](Self::dropped_transitions). Direct
+    /// `remember` callers that cut an episode after a `Running` step must call
+    /// [`Agent::on_episode_end`] before starting the next episode; calling
+    /// [`Agent::set_training`] also unconditionally flushes any open tail as
+    /// [`EpisodeStatus::Truncated`].
     pub fn remember(
         &mut self,
         obs: O,
@@ -514,6 +536,7 @@ where
         // the replay schedule read environment steps, not stored transitions.
         self.step += 1;
         if !self.reward_guard.admit(reward) {
+            self.flush_n_step(EpisodeStatus::Truncated);
             return;
         }
         // Ordering is load-bearing and is documented on both counters: the
@@ -522,14 +545,27 @@ where
         let rows_finite = obs.row_is_finite(&mut self.obs_scratch)
             && next_obs.row_is_finite(&mut self.obs_scratch);
         if !self.obs_guard.admit(rows_finite) {
+            self.flush_n_step(EpisodeStatus::Truncated);
             return;
         }
-        self.buffer.push(DiscreteTransition {
-            obs,
-            action: action.to_index(),
-            reward,
-            next_obs,
-            status,
+        let buffer = &mut self.buffer;
+        let reward_guard = &mut self.reward_guard;
+        let is_n_step = self.config.n_step > 1;
+        self.n_step_buffer
+            .push(obs, action.to_index(), reward, next_obs, status, |t| {
+                if !is_n_step || reward_guard.admit(t.reward) {
+                    buffer.push(t);
+                }
+            });
+    }
+
+    fn flush_n_step(&mut self, status: EpisodeStatus) {
+        let buffer = &mut self.buffer;
+        let reward_guard = &mut self.reward_guard;
+        self.n_step_buffer.flush(status, |t| {
+            if reward_guard.admit(t.reward) {
+                buffer.push(t);
+            }
         });
     }
 
@@ -647,6 +683,16 @@ where
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn replay_rewards(&self) -> Vec<f32> {
+        self.buffer.iter().map(|t| t.reward).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_discounts(&self) -> Vec<f32> {
+        self.buffer.iter().map(|t| t.discount).collect()
+    }
+
     /// Decays `$\epsilon$` by one step.
     fn decay_exploration(&mut self) {
         self.exploration.decay();
@@ -664,8 +710,8 @@ where
     }
 
     /// Runs one learning step: samples a batch uniformly, computes target
-    /// quantiles via a one-step Bellman backup, and minimises the quantile
-    /// Huber loss against the policy's predicted quantiles.
+    /// quantiles via a one- or `$n$`-step Bellman backup, and minimises the
+    /// quantile Huber loss against the policy's predicted quantiles.
     ///
     /// The target network is updated here and nowhere else: once the loss is
     /// computed, [`gradient_updates`](Self::gradient_updates) advances and the
@@ -746,8 +792,14 @@ where
         let mut obs_flat: Vec<f32> = Vec::with_capacity(batch_size * numel_per_obs);
         let mut next_flat: Vec<f32> = Vec::with_capacity(batch_size * numel_per_obs);
         let mut action_idxs: Vec<i64> = Vec::with_capacity(batch_size);
+        let is_n_step = self.config.n_step > 1;
         let mut rewards: Vec<f32> = Vec::with_capacity(batch_size);
         let mut terminated: Vec<f32> = Vec::with_capacity(batch_size);
+        let mut discounts: Vec<f32> = if is_n_step {
+            Vec::with_capacity(batch_size)
+        } else {
+            Vec::new()
+        };
 
         for &id in batch.ids() {
             let t = self.buffer.get(id).expect("a freshly sampled id is live");
@@ -758,6 +810,9 @@ where
             action_idxs.push(t.action as i64);
             rewards.push(t.reward);
             terminated.push(f32::from(t.status.is_terminated()));
+            if is_n_step {
+                discounts.push(t.discount);
+            }
         }
 
         let device = self.device.clone();
@@ -791,9 +846,20 @@ where
         // since `$\text{NaN} \cdot 0.0 = \text{NaN}$`.
         let rewards_bn: Tensor<2> = rewards_inner.unsqueeze_dim::<2>(1); // (B, 1)
         let terminated_bn: Tensor<2> = terminated_inner.unsqueeze_dim::<2>(1); // (B, 1)
-        let gamma = self.config.gamma as f32;
-        let target_inner: Tensor<2> =
-            compute_target_quantiles(rewards_bn, next_quantiles_chosen, terminated_bn, gamma);
+        let target_inner: Tensor<2> = if is_n_step {
+            let discounts_bn: Tensor<2> =
+                Tensor::<1>::from_data(TensorData::new(discounts, vec![batch_size]), &plain)
+                    .unsqueeze_dim::<2>(1);
+            compute_target_quantiles_with_discounts(
+                rewards_bn,
+                next_quantiles_chosen,
+                terminated_bn,
+                discounts_bn,
+            )
+        } else {
+            let gamma = self.config.gamma as f32;
+            compute_target_quantiles(rewards_bn, next_quantiles_chosen, terminated_bn, gamma)
+        };
 
         // --- Policy forward (autodiff) ---
         //
@@ -943,7 +1009,10 @@ where
 /// Each step [`on_transition`](Agent::on_transition) stores the transition,
 /// advances the step counter, takes a learning step when
 /// `should_train` says so, and decays `$\epsilon$`. While
-/// evaluating it does nothing.
+/// evaluating it does nothing. When [`QrDqnTrainingConfig::n_step`] is greater
+/// than `1`, [`on_episode_end`](Agent::on_episode_end) flushes any open tail
+/// with the ending status and [`set_training`](Agent::set_training)
+/// unconditionally flushes any open tail as [`EpisodeStatus::Truncated`].
 ///
 /// [`emit_metrics`](Agent::emit_metrics) reports six [`Metric::Counter`]s,
 /// each a total since the agent was built, under `rl/`: `rl/env_steps`
@@ -983,7 +1052,12 @@ where
         self.decay_exploration();
     }
 
+    fn on_episode_end(&mut self, status: EpisodeStatus) {
+        self.flush_n_step(status);
+    }
+
     fn set_training(&mut self, training: bool) {
+        self.flush_n_step(EpisodeStatus::Truncated);
         self.training = training;
     }
 
@@ -2610,5 +2684,97 @@ mod driven_tests {
             gated.learn_step(&mut rng).expect("polyak ok").is_none(),
             "can_learn must gate on buffer_len >= batch_size"
         );
+    }
+
+    #[test]
+    fn test_qrdqn_n_step_flushes_variable_discounts_and_learns() {
+        let device = Device::flex();
+        let quantiles = 8;
+        let mut agent =
+            QrDqnAgent::<MlpDistributionalQ, MaskObservation, MaskDiscreteAction, 2>::new(
+                atom_net(quantiles, &device),
+                QrDqnTrainingConfig {
+                    replay_buffer_capacity: 16,
+                    batch_size: 4,
+                    learning_starts: 1,
+                    train_frequency: 1,
+                    gamma: 0.5,
+                    n_step: 3,
+                    num_quantiles: quantiles,
+                    ..QrDqnTrainingConfig::default()
+                },
+                device,
+            )
+            .expect("valid n_step QR-DQN config");
+
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let act = MaskDiscreteAction::from_index(0);
+        // 3-step terminal episode auto-flushes with variable gamma^k.
+        agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, 2.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, 4.0, obs, EpisodeStatus::Terminated);
+        assert_eq!(agent.buffer_len(), 3);
+        assert_eq!(agent.replay_rewards(), vec![3.0, 4.0, 4.0]);
+        assert_eq!(agent.replay_discounts(), vec![0.125, 0.25, 0.5]);
+        assert_eq!(agent.replay_terminated_flags(), vec![true, true, true]);
+
+        // Open episode flushed via on_episode_end(Truncated) and mid-episode drop.
+        agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, 2.0, obs, EpisodeStatus::Running);
+        agent.on_episode_end(EpisodeStatus::Truncated);
+        assert_eq!(agent.buffer_len(), 5);
+        assert_eq!(agent.replay_discounts(), vec![0.125, 0.25, 0.5, 0.25, 0.5]);
+        assert_eq!(
+            agent.replay_terminated_flags(),
+            vec![true, true, true, false, false]
+        );
+
+        agent.remember(obs, &act, 3.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, f32::NAN, obs, EpisodeStatus::Running);
+        assert_eq!(agent.dropped_transitions(), 1);
+        assert_eq!(agent.buffer_len(), 6);
+
+        let mut rng = StdRng::seed_from_u64(11);
+        let outcome = agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("primed n-step QR-DQN must learn");
+        assert!(outcome.loss.is_finite());
+        assert!(outcome.q_mean.is_finite());
+        assert!(outcome.quantile_spread.is_finite());
+
+        // Unconditional `set_training` flushes open tails on both `true` and `false`.
+        let before = agent.buffer_len();
+        agent.remember(obs, &act, 2.0, obs, EpisodeStatus::Running);
+        agent.set_training(true);
+        assert_eq!(agent.buffer_len(), before + 1);
+        agent.remember(obs, &act, 3.0, obs, EpisodeStatus::Running);
+        agent.set_training(false);
+        assert_eq!(agent.buffer_len(), before + 2);
+
+        // Folded f32 overflow on individually finite rewards is dropped via reward_guard.
+        let device = Device::flex();
+        let mut overflow =
+            QrDqnAgent::<MlpDistributionalQ, MaskObservation, MaskDiscreteAction, 2>::new(
+                atom_net(quantiles, &device),
+                QrDqnTrainingConfig {
+                    replay_buffer_capacity: 16,
+                    batch_size: 2,
+                    learning_starts: 1,
+                    gamma: 1.0,
+                    n_step: 3,
+                    num_quantiles: quantiles,
+                    ..QrDqnTrainingConfig::default()
+                },
+                device,
+            )
+            .expect("valid config");
+        let big = 0.6 * f32::MAX;
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow.remember(obs, &act, big, obs, EpisodeStatus::Terminated);
+        assert_eq!(overflow.dropped_transitions(), 2);
+        assert_eq!(overflow.buffer_len(), 1);
+        assert!(overflow.replay_rewards().iter().all(|r| r.is_finite()));
     }
 }

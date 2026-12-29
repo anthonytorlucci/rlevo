@@ -44,6 +44,7 @@ Default hyperparameters match the Nature DQN paper:
 | `replay_buffer_capacity` | 10 000 | CleanRL |
 | `learning_starts` | 1 000 | CleanRL |
 | `train_frequency` | 4 | Nature DQN |
+| `n_step` | 1 | Nature DQN (multi-step opt-in via `n_step > 1`) |
 
 **References**
 
@@ -137,7 +138,7 @@ Key components:
 | `ppo_value.rs` | `PpoValue` trait; the default network `MlpValue` |
 | `policies/categorical.rs` | `CategoricalPolicyHead` (discrete) |
 | `policies/gaussian.rs` | `TanhGaussianPolicyHead` (continuous) |
-| `rollout.rs` | `RolloutBuffer` + free `compute_gae` |
+| `../../rollout/buffer.rs` | `RolloutBuffer` + free `compute_gae` (shared crate-internal `rollout` module) |
 | `losses.rs` | `clipped_surrogate_loss`, `clipped_value_loss`, `approx_kl`, `clip_fraction` |
 | `ppo_agent.rs` | `PpoAgent` and its `Agent` impls, one per shipped head: it collects a rollout from `on_transition` and updates when the rollout is full |
 

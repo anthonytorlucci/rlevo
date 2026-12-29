@@ -19,6 +19,7 @@
 //! action again (ADR 0050).
 
 pub(crate) use rlevo_core::agent::Transition;
+use rlevo_core::environment::EpisodeStatus;
 
 /// Erased continuous-action payload stored inside a [`ContinuousTransition`].
 ///
@@ -73,10 +74,25 @@ impl std::ops::Deref for ActionVec {
 }
 
 /// A transition whose action is an index into a discrete action space.
-///
-/// Stored by the value-based agents (DQN, C51, QR-DQN), which stage the index
-/// into a rank-2 `Int` tensor for `gather`.
+#[cfg(test)]
 pub(crate) type DiscreteTransition<O> = Transition<O, usize>;
+
+/// A discrete-action transition stored by the value-based agents (DQN, C51,
+/// QR-DQN), carrying the transition's effective bootstrap discount
+/// `$\gamma^k$` for `$k$`-step returns (`$1 \le k \le n$`).
+///
+/// Flat layout keeps `reward` and `discount` adjacent alongside `status` so
+/// the effective discount adds minimal padding overhead even when `n_step == 1`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DiscountedDiscreteTransition<O> {
+    pub(crate) obs: O,
+    pub(crate) action: usize,
+    pub(crate) reward: f32,
+    /// Effective bootstrap discount `$\gamma^k$` for this `$k$`-step transition.
+    pub(crate) discount: f32,
+    pub(crate) next_obs: O,
+    pub(crate) status: EpisodeStatus,
+}
 
 /// A transition whose action is a continuous component vector.
 ///

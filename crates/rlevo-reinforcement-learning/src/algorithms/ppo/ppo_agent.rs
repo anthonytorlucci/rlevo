@@ -28,7 +28,7 @@ use crate::algorithms::ppo::policies;
 use crate::algorithms::ppo::ppo_config::{PpoTrainingConfig, annealed_learning_rate};
 use crate::algorithms::ppo::ppo_policy::PpoPolicy;
 use crate::algorithms::ppo::ppo_value::PpoValue;
-use crate::algorithms::ppo::rollout::{Minibatch, RolloutBuffer, RolloutGuard, StepEnd};
+use crate::rollout::{Minibatch, RolloutBuffer, RolloutGuard, StepEnd};
 
 /// Why a PPO loss cannot report a length mismatch from an update: the stored
 /// columns are gathered for the rows of one minibatch, and the policy and

@@ -29,6 +29,41 @@ use rlevo_core::fitness::Metric;
 
 use crate::replay::{ImportanceExponent, SampledBatch};
 
+/// Two slice or tensor inputs expected to share one length disagreed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{left} has {left_len} entries and {right} has {right_len}")]
+pub(crate) struct LengthMismatch {
+    /// The first input's name.
+    pub(crate) left: &'static str,
+    /// Its number of entries.
+    pub(crate) left_len: usize,
+    /// The second input's name.
+    pub(crate) right: &'static str,
+    /// Its number of entries.
+    pub(crate) right_len: usize,
+}
+
+impl LengthMismatch {
+    /// `Ok` when the two lengths are equal.
+    pub(crate) fn check(
+        left: &'static str,
+        left_len: usize,
+        right: &'static str,
+        right_len: usize,
+    ) -> Result<(), Self> {
+        if left_len == right_len {
+            Ok(())
+        } else {
+            Err(Self {
+                left,
+                left_len,
+                right,
+                right_len,
+            })
+        }
+    }
+}
+
 /// Panic message for a read against a poisoned slot.
 ///
 /// Deliberately names the *cause* (a panic inside the optimizer step, the one

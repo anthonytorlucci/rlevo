@@ -64,6 +64,39 @@ pub fn compute_target_q_values(
     rewards + bootstrap
 }
 
+/// Computes Bellman backup target Q-values with a per-sample effective
+/// discount factor `$\gamma^{k_i}$` (for `$n$`-step returns with variable tail
+/// lengths `$1 \le k_i \le n$`).
+///
+/// Mirrors [`compute_target_q_values`] — including terminal-mask non-finite
+/// hardening and strict batch-length validation — while substituting element-wise
+/// `discounts` for the scalar `gamma`.
+///
+/// # Panics
+///
+/// Panics if `rewards`, `next_q_max`, `terminated`, and `discounts` do not all
+/// share one batch length.
+#[must_use]
+pub(crate) fn compute_target_q_values_with_discounts(
+    rewards: Tensor<1>,
+    next_q_max: Tensor<1>,
+    terminated: Tensor<1>,
+    discounts: Tensor<1>,
+) -> Tensor<1> {
+    let [batch] = rewards.dims();
+    assert!(
+        next_q_max.dims() == [batch] && terminated.dims() == [batch] && discounts.dims() == [batch],
+        "compute_target_q_values_with_discounts: rewards, next_q_max, terminated and discounts \
+         must share one batch length, got {batch}, {}, {} and {}",
+        next_q_max.dims()[0],
+        terminated.dims()[0],
+        discounts.dims()[0],
+    );
+    let is_terminal = terminated.equal_elem(1.0);
+    let bootstrap = (next_q_max * discounts).mask_fill(is_terminal, 0.0);
+    rewards + bootstrap
+}
+
 /// Computes the distributional Bellman backup for a batch of quantile vectors.
 ///
 /// This is the rank-2 sibling of [`compute_target_q_values`]: instead of a
@@ -158,6 +191,40 @@ pub fn compute_target_quantiles(
     let is_terminal = terminated.equal_elem(1.0).repeat_dim(1, num_quantiles);
     let bootstrap = next_quantiles.mul_scalar(gamma).mask_fill(is_terminal, 0.0);
     // (B, 1) + (B, N): the reward broadcast across quantiles is intended.
+    rewards + bootstrap
+}
+
+/// Computes the distributional Bellman backup for a batch of quantile vectors
+/// with a per-sample `(B, 1)` effective discount factor `$\gamma^{k_i}$`.
+///
+/// Mirrors [`compute_target_quantiles`] — including terminal-mask non-finite
+/// hardening and strict `(B, 1)` shape checks — for `$n$`-step returns with
+/// variable tail lengths `$1 \le k_i \le n$`.
+///
+/// # Panics
+///
+/// Panics if `rewards`, `terminated`, or `discounts` is not `(B, 1)` for the
+/// `B` of `next_quantiles`.
+#[must_use]
+pub(crate) fn compute_target_quantiles_with_discounts(
+    rewards: Tensor<2>,        // (B, 1)
+    next_quantiles: Tensor<2>, // (B, N)
+    terminated: Tensor<2>,     // (B, 1)
+    discounts: Tensor<2>,      // (B, 1)
+) -> Tensor<2> {
+    let [batch, num_quantiles] = next_quantiles.dims();
+    assert!(
+        rewards.dims() == [batch, 1]
+            && terminated.dims() == [batch, 1]
+            && discounts.dims() == [batch, 1],
+        "compute_target_quantiles_with_discounts: rewards, terminated and discounts must be \
+         ({batch}, 1) to match next_quantiles ({batch}, {num_quantiles}), got {:?}, {:?} and {:?}",
+        rewards.dims(),
+        terminated.dims(),
+        discounts.dims(),
+    );
+    let is_terminal = terminated.equal_elem(1.0).repeat_dim(1, num_quantiles);
+    let bootstrap = (next_quantiles * discounts).mask_fill(is_terminal, 0.0);
     rewards + bootstrap
 }
 
@@ -1245,6 +1312,71 @@ mod tests {
             updated.flat(),
             TARGET_FLAT,
             "tau == 0.0 fast path must leave target weights untouched even if active is NaN"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-sample discount siblings (n-step returns)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_compute_target_q_values_with_discounts_applies_variable_gamma_and_masks_terminal_nan() {
+        // Sample 0: non-terminal with gamma^1 = 0.5 -> 1.0 + 0.5 * 4.0 = 3.0
+        // Sample 1: non-terminal with gamma^2 = 0.25 -> 2.0 + 0.25 * 8.0 = 4.0
+        // Sample 2: terminal with gamma^3 = 0.125 and NaN bootstrap -> 3.5
+        let got = host(&compute_target_q_values_with_discounts(
+            floats(&[1.0, 2.0, 3.5]),
+            floats(&[4.0, 8.0, f32::NAN]),
+            floats(&[0.0, 0.0, 1.0]),
+            floats(&[0.5, 0.25, 0.125]),
+        ));
+        let want = [3.0_f32, 4.0, 3.5];
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(g.is_finite(), "sample {i} must be finite, got {g}");
+            assert_abs_diff_eq!(g, w, epsilon = EPS);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "must share one batch length, got 4, 4, 4 and 1")]
+    fn test_compute_target_q_values_with_discounts_refuses_broadcast_discounts() {
+        let d = Device::flex();
+        let _ = compute_target_q_values_with_discounts(
+            Tensor::ones([4], &d),
+            Tensor::ones([4], &d),
+            Tensor::zeros([4], &d),
+            Tensor::ones([1], &d),
+        );
+    }
+
+    #[test]
+    fn test_compute_target_quantiles_with_discounts_applies_variable_gamma_and_masks_terminal_nan()
+    {
+        // Row 0: non-terminal, disc = 0.5  -> 1.0 + 0.5 * [2.0, -4.0] = [2.0, -1.0]
+        // Row 1: non-terminal, disc = 0.25 -> 0.5 + 0.25 * [4.0, 8.0] = [1.5, 2.5]
+        // Row 2: terminal, disc = 0.125, NaN next_quantiles -> [3.0, 3.0]
+        let got = host_2d(&compute_target_quantiles_with_discounts(
+            floats_2d([[1.0], [0.5], [3.0]]),
+            floats_2d([[2.0, -4.0], [4.0, 8.0], [f32::NAN, f32::INFINITY]]),
+            floats_2d([[0.0], [0.0], [1.0]]),
+            floats_2d([[0.5], [0.25], [0.125]]),
+        ));
+        let want = [2.0_f32, -1.0, 1.5, 2.5, 3.0, 3.0];
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(g.is_finite(), "element {i} must be finite, got {g}");
+            assert_abs_diff_eq!(g, w, epsilon = EPS);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "rewards, terminated and discounts must be (4, 1)")]
+    fn test_compute_target_quantiles_with_discounts_refuses_broadcast_discounts() {
+        let d = Device::flex();
+        let _ = compute_target_quantiles_with_discounts(
+            Tensor::ones([4, 1], &d),
+            Tensor::ones([4, 3], &d),
+            Tensor::zeros([4, 1], &d),
+            Tensor::ones([1, 1], &d),
         );
     }
 }

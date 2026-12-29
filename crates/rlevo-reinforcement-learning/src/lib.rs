@@ -13,8 +13,8 @@
 //! - [`algorithms::qrdqn`] — Quantile Regression DQN (distributional):
 //!   config, model trait, quantile Huber loss, and agent.
 //! - [`algorithms::ppo`] — Proximal Policy Optimization (on-policy
-//!   policy-gradient): config, policy/value traits, tanh-Gaussian + categorical
-//!   built-in heads, and rollout buffer with GAE.
+//!   policy-gradient): config, policy/value traits, and tanh-Gaussian +
+//!   categorical built-in heads.
 //! - [`algorithms::ppg`] — Phasic Policy Gradient (on-policy with an auxiliary
 //!   phase): extends PPO with a periodic auxiliary phase that retrains the
 //!   value function plus an auxiliary value head on the policy network,
@@ -39,8 +39,8 @@
 //!
 //! Every agent implements `rlevo_core::agent::Agent`, through which a driver
 //! steps it. The parts the agents are built from (the network slot, the
-//! replay buffers, the loss kernels, the exploration schedules, PPO's rollout
-//! buffer) are crate-private (ADR 0095).
+//! replay buffers, the loss kernels, the exploration schedules, the crate-level
+//! rollout and `$n$`-step helpers) are crate-private (ADR 0095).
 
 /// The upper bound on any replay-buffer capacity in this crate: `2^32`.
 ///
@@ -130,7 +130,6 @@ pub mod algorithms {
         pub mod ppo_config;
         pub mod ppo_policy;
         pub mod ppo_value;
-        pub(crate) mod rollout;
     }
 
     pub mod ddpg {
@@ -194,7 +193,7 @@ pub mod algorithms {
         //! auxiliary phase with distillation.
         //!
         //! v1 ships a discrete-only [`policies::PpgCategoricalPolicyHead`]
-        //! and reuses PPO's `super::ppo::rollout::RolloutBuffer`,
+        //! and reuses the crate-internal `RolloutBuffer`,
         //! `super::ppo::losses`, and [`super::ppo::ppo_value::PpoValue`].
         //! `CartPole` parity with PPO is the v1 target; Procgen-scale gains
         //! require vectorised envs + CNN encoders (deferred).
@@ -209,6 +208,7 @@ pub mod algorithms {
 }
 
 pub mod replay;
+pub(crate) mod rollout;
 pub mod target;
 #[cfg(test)]
 pub(crate) mod test_support;

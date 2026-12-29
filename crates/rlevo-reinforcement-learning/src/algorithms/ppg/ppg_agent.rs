@@ -51,7 +51,7 @@ use crate::algorithms::ppo::ppo_agent::{
 use crate::algorithms::ppo::ppo_config::annealed_learning_rate;
 use crate::algorithms::ppo::ppo_policy::PpoPolicy;
 use crate::algorithms::ppo::ppo_value::PpoValue;
-use crate::algorithms::ppo::rollout::{Minibatch, RolloutBuffer, RolloutGuard, StepEnd};
+use crate::rollout::{Minibatch, RolloutBuffer, RolloutGuard, StepEnd};
 
 /// Summary of one auxiliary phase (across `e_aux` epochs and its minibatches).
 #[derive(Debug, Clone, Copy, PartialEq)]

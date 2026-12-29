@@ -121,6 +121,7 @@ fn value_based_training_configs_round_trip_via_json() {
             replay_buffer_capacity: 25_000,
             learning_starts: 500,
             train_frequency: 2,
+            n_step: 3,
             double_q: true,
             clip_grad: Some(GradientClippingConfig::Norm(10.0)),
             optimizer: custom_adam.clone(),
@@ -132,6 +133,7 @@ fn value_based_training_configs_round_trip_via_json() {
         "C51TrainingConfig",
         &C51TrainingConfig {
             batch_size: 64,
+            n_step: 3,
             num_atoms: 101,
             support: Bounds::new(0.0, 500.0),
             target_update: TargetUpdate::hard(250),
@@ -146,6 +148,7 @@ fn value_based_training_configs_round_trip_via_json() {
         "QrDqnTrainingConfig",
         &QrDqnTrainingConfig {
             batch_size: 64,
+            n_step: 3,
             num_quantiles: 64,
             kappa: 1.5,
             target_update: TargetUpdate::polyak(0.01, 4),

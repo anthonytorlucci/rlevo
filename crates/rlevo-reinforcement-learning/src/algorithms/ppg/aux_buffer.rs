@@ -34,9 +34,8 @@
 use burn::tensor::TensorData;
 use burn::tensor::{Device, Tensor};
 
-use crate::algorithms::ppo::losses::LengthMismatch;
-use crate::algorithms::ppo::rollout::{RolloutError, check_indices};
-use crate::algorithms::shared::{row_len, upload_rows};
+use crate::algorithms::shared::{LengthMismatch, row_len, upload_rows};
+use crate::rollout::{RolloutError, check_indices};
 use rlevo_core::base::HostRow;
 
 /// Accumulates finished rollouts' observations and returns until the

@@ -77,7 +77,7 @@ critical subset):
 | `ppo_value.rs` | `PpoValue` trait. |
 | `policies/categorical.rs` | `CategoricalPolicyHead` built-in. |
 | `policies/gaussian.rs` | `TanhGaussianPolicyHead` built-in. |
-| `rollout.rs` | `RolloutBuffer` + free `compute_gae`. |
+| `../../rollout/buffer.rs` | `RolloutBuffer` + free `compute_gae` (crate-internal `rollout` module). |
 | `losses.rs` | Stateless loss / diagnostic functions. |
 | `ppo_agent.rs` | `PpoAgent` and its `Agent` impls, one per shipped head. |
 

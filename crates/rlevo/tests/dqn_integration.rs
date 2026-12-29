@@ -442,3 +442,39 @@ fn dqn_run_suite_reports_the_agents_counters() {
         );
     }
 }
+
+#[test]
+fn dqn_n_step_harness_train_and_eval_flushes_open_episodes() {
+    use rlevo_core::agent::Agent as _;
+
+    let _guard = flex_guard();
+    let device = seeded_device(42);
+    let config = DqnTrainingConfig {
+        batch_size: 8,
+        learning_starts: 10,
+        train_frequency: 1,
+        n_step: 3,
+        replay_buffer_capacity: 256,
+        ..Default::default()
+    };
+    let mut agent: Agent = DqnAgent::new(q_network(&device), config, device).expect("valid config");
+    let mut env = cartpole_seeded(42);
+    let mut rng = StdRng::seed_from_u64(42);
+
+    // Budget 13 with max_steps 5 leaves an episode open after 3 steps; a second
+    // `train()` calls `set_training(true)` on entry and must flush that tail
+    // rather than stitching it into the next episode.
+    train(&mut env, &mut agent, 13, 5, &mut rng).expect("first train chunk");
+    train(&mut env, &mut agent, 13, 5, &mut rng).expect("second train chunk");
+    agent.set_training(false);
+
+    assert_eq!(agent.step(), 26);
+    assert_eq!(
+        agent.buffer_len(),
+        26,
+        "every training step must flush into replay across max_steps cuts and phase switches"
+    );
+    assert!(agent.gradient_updates() > 0);
+    assert_eq!(agent.skipped_updates(), 0);
+    assert_eq!(agent.dropped_transitions(), 0);
+}
