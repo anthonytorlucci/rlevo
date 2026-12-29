@@ -18,6 +18,7 @@ target
 # project specific
 .scratchpad
 .env
+.licenses
 .claude
 .agents
 # CLAUDE.md is committed (public guidance); local-only overrides are not:
