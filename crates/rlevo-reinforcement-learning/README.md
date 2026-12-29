@@ -137,7 +137,7 @@ Key components:
 | `ppo_value.rs` | `PpoValue` trait; the default network `MlpValue` |
 | `policies/categorical.rs` | `CategoricalPolicyHead` (discrete) |
 | `policies/gaussian.rs` | `TanhGaussianPolicyHead` (continuous) |
-| `rollout.rs` | `RolloutBuffer` + free `compute_gae` |
+| `../../rollout/buffer.rs` | `RolloutBuffer` + free `compute_gae` (shared crate-internal `rollout` module) |
 | `losses.rs` | `clipped_surrogate_loss`, `clipped_value_loss`, `approx_kl`, `clip_fraction` |
 | `ppo_agent.rs` | `PpoAgent` and its `Agent` impls, one per shipped head: it collects a rollout from `on_transition` and updates when the rollout is full |
 

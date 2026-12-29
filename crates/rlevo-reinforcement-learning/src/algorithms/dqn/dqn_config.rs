@@ -36,6 +36,7 @@ use crate::target::TargetUpdate;
 /// - `learning_rate <= 0.0` or non-finite
 /// - `replay_buffer_capacity == 0` or `> MAX_BUFFER_CAPACITY`
 /// - `train_frequency == 0`
+/// - `n_step == 0`
 /// - invalid [`PrioritizedReplaySettings`] when `prioritized_replay` is `Some`
 ///
 /// [`target_update`](Self::target_update) is validated by construction via
@@ -150,6 +151,15 @@ pub struct DqnTrainingConfig {
     /// matching the Nature-DQN setting.
     pub train_frequency: usize,
 
+    /// Number of steps over which rewards are accumulated into a multi-step
+    /// Bellman return (`$n$`-step DQN / Rainbow, Hessel et al. 2018).
+    ///
+    /// `n_step = 1` (the default) is standard one-step TD learning. Values
+    /// `$n > 1$` fold `$k$`-step returns `$\sum_{j=0}^{k-1} \gamma^j r_{t+j}$`
+    /// with effective bootstrap discount `$\gamma^k$` and flush remaining
+    /// `$1 \le k < n$` partial tails at episode boundaries. Must be `>= 1`.
+    pub n_step: usize,
+
     /// If `true`, compute bootstrap targets using Double-DQN
     /// (`a* = argmax_a Q_online(s', a)`, then `y = Q_target(s', a*)`).
     ///
@@ -193,7 +203,7 @@ impl Default for DqnTrainingConfig {
     /// `target_update = polyak(0.005, 1)`, `learning_rate = 1e-3`,
     /// `epsilon_start = 1.0` decaying to `0.01` at rate `0.995`,
     /// `replay_buffer_capacity = 10_000`, `learning_starts = 1_000`,
-    /// `train_frequency = 4`, `double_q = false`, element-wise gradient value
+    /// `train_frequency = 4`, `n_step = 1`, `double_q = false`, element-wise gradient value
     /// clipping at `$\pm 100$` (`GradientClippingConfig::Value(100.0)`).
     ///
     /// The target rule is a `$\tau$` = 0.005 Polyak step on **every** gradient update. That is
@@ -214,6 +224,7 @@ impl Default for DqnTrainingConfig {
             replay_buffer_capacity: 10_000,
             learning_starts: 1000,
             train_frequency: 4,
+            n_step: 1,
             double_q: false,
             clip_grad: Some(GradientClippingConfig::Value(100.0)),
             optimizer: AdamConfig::new(),
@@ -259,6 +270,7 @@ impl Validate for DqnTrainingConfig {
             self.replay_buffer_capacity,
         )?;
         config::nonzero(C, "train_frequency", self.train_frequency)?;
+        config::nonzero(C, "n_step", self.n_step)?;
         if let Some(per) = &self.prioritized_replay {
             per.validate()?;
         }
@@ -449,5 +461,29 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn test_dqn_config_validates_n_step_nonzero() {
+        let err = DqnTrainingConfig {
+            n_step: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("n_step = 0 must be rejected");
+        assert_eq!(err.field, "n_step");
+        assert_eq!(err.kind, ConstraintKind::Zero);
+
+        for valid in [1, 3, usize::MAX] {
+            assert!(
+                DqnTrainingConfig {
+                    n_step: valid,
+                    ..Default::default()
+                }
+                .validate()
+                .is_ok(),
+                "n_step = {valid} must be accepted"
+            );
+        }
     }
 }

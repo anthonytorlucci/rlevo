@@ -99,6 +99,15 @@ pub struct QrDqnTrainingConfig {
     /// Period, in env steps, between gradient updates.
     pub train_frequency: usize,
 
+    /// Number of steps over which rewards are accumulated into a multi-step
+    /// quantile Bellman backup (`$n$`-step QR-DQN).
+    ///
+    /// `n_step = 1` (the default) is standard one-step QR-DQN. Values `$n > 1$`
+    /// fold `$k$`-step returns `$\sum_{j=0}^{k-1} \gamma^j r_{t+j}$` with
+    /// effective bootstrap discount `$\gamma^k$` and flush remaining
+    /// `$1 \le k < n$` partial tails at episode boundaries. Must be `>= 1`.
+    pub n_step: usize,
+
     /// Number of quantiles `N` used to represent the return distribution.
     ///
     /// The default is 200 — the value from Dabney et al. (2018). Quantile
@@ -223,6 +232,7 @@ impl Default for QrDqnTrainingConfig {
             replay_buffer_capacity: 10_000,
             learning_starts: 1_000,
             train_frequency: 4,
+            n_step: 1,
             num_quantiles: 200,
             kappa: 1.0,
             clip_grad: Some(GradientClippingConfig::Value(100.0)),
@@ -269,6 +279,7 @@ impl Validate for QrDqnTrainingConfig {
             self.replay_buffer_capacity,
         )?;
         config::nonzero(C, "train_frequency", self.train_frequency)?;
+        config::nonzero(C, "n_step", self.n_step)?;
         config::nonzero(C, "num_quantiles", self.num_quantiles)?;
         // `$\kappa$` is the *divisor* of Dabney et al. (2018) Eq. (10), so the whole open interval
         // is required — not the closed `$[0, \infty]$` an `in_range` would accept. `$\kappa = 0$`
@@ -548,5 +559,29 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn test_qrdqn_config_validates_n_step_nonzero() {
+        let err = QrDqnTrainingConfig {
+            n_step: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("n_step = 0 must be rejected");
+        assert_eq!(err.field, "n_step");
+        assert_eq!(err.kind, ConstraintKind::Zero);
+
+        for valid in [1, 3, usize::MAX] {
+            assert!(
+                QrDqnTrainingConfig {
+                    n_step: valid,
+                    ..Default::default()
+                }
+                .validate()
+                .is_ok(),
+                "n_step = {valid} must be accepted"
+            );
+        }
     }
 }

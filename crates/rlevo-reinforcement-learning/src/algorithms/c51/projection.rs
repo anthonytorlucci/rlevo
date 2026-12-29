@@ -245,10 +245,6 @@ pub fn project_distribution(
         return Tensor::zeros([0, num_atoms], &device);
     }
 
-    let v_min = support.v_min();
-    let v_max = support.v_max();
-    let delta_z = support.delta_z();
-
     // Broadcast each argument to (B, N).
     let rewards_bn: Tensor<2> = rewards.unsqueeze_dim::<2>(1); // (B, 1)
     let terminated_bn: Tensor<2> = terminated.unsqueeze_dim::<2>(1); // (B, 1)
@@ -257,6 +253,79 @@ pub fn project_distribution(
     // Bellman shift: `$Tz = \max \left ( v_\min , \min (r + \gamma \cdot (1 - \text{terminated}) \cdot z, v_\max \right )$`.
     let keep = terminated_bn.neg().add_scalar(1.0); // 1 − terminated
     let tz = rewards_bn + keep * support_bn * gamma;
+    project_shifted_atoms(next_probs, tz, support)
+}
+
+/// Projects the target distribution onto the fixed categorical support using a
+/// per-sample effective discount `$\gamma^{k_i}$` (for `$n$`-step returns with
+/// variable tail lengths `$1 \le k_i \le n$`).
+///
+/// Mirrors [`project_distribution`], replacing the scalar `gamma` with an
+/// element-wise `(batch_size,)` `discounts` tensor while sharing the exact same
+/// NaN-preserving clamp and bounds-clamped scatter projection.
+///
+/// # Panics
+/// - If `next_probs.dims()[1] != support.num_atoms()`.
+/// - If `rewards.dims()`, `terminated.dims()`, or `discounts.dims()` differs
+///   from `[batch_size]`.
+#[must_use]
+pub fn project_distribution_with_discounts(
+    next_probs: Tensor<2>,
+    rewards: Tensor<1>,
+    terminated: Tensor<1>,
+    support: &C51Support,
+    discounts: Tensor<1>,
+) -> Tensor<2> {
+    let [batch_size, n_atoms] = next_probs.dims();
+    let num_atoms = support.num_atoms();
+    assert_eq!(
+        n_atoms, num_atoms,
+        "next_probs atom axis ({n_atoms}) must match support.num_atoms() ({num_atoms})",
+    );
+    assert_eq!(
+        rewards.dims(),
+        [batch_size],
+        "rewards shape ({:?}) must match next_probs batch size ({batch_size})",
+        rewards.dims(),
+    );
+    assert_eq!(
+        terminated.dims(),
+        [batch_size],
+        "terminated shape ({:?}) must match next_probs batch size ({batch_size})",
+        terminated.dims(),
+    );
+    assert_eq!(
+        discounts.dims(),
+        [batch_size],
+        "discounts shape ({:?}) must match next_probs batch size ({batch_size})",
+        discounts.dims(),
+    );
+
+    let device = next_probs.device();
+    if batch_size == 0 {
+        return Tensor::zeros([0, num_atoms], &device);
+    }
+
+    let rewards_bn: Tensor<2> = rewards.unsqueeze_dim::<2>(1); // (B, 1)
+    let terminated_bn: Tensor<2> = terminated.unsqueeze_dim::<2>(1); // (B, 1)
+    let discounts_bn: Tensor<2> = discounts.unsqueeze_dim::<2>(1); // (B, 1)
+    let support_bn: Tensor<2> = support.tensor().clone().unsqueeze_dim::<2>(0); // (1, N)
+
+    let keep = terminated_bn.neg().add_scalar(1.0); // 1 − terminated
+    let tz = rewards_bn + (keep * discounts_bn) * support_bn;
+    project_shifted_atoms(next_probs, tz, support)
+}
+
+/// Clamps Bellman-shifted atoms `tz` into `[v_min, v_max]` and distributes
+/// `next_probs` onto neighbouring support bins via bounded scatter-add.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)]
+fn project_shifted_atoms(next_probs: Tensor<2>, tz: Tensor<2>, support: &C51Support) -> Tensor<2> {
+    let [batch_size, num_atoms] = next_probs.dims();
+    let device = next_probs.device();
+    let v_min = support.v_min();
+    let v_max = support.v_max();
+    let delta_z = support.delta_z();
+
     // `clamp_preserving_nan`, not `clamp`: under Burn 0.21 the plain clamp on wgpu/Metal rescued a
     // NaN reward to `v_min`, producing a projected row that sums to exactly 1.0 and asserts
     // certainty of the worst return, with no NaN left for any downstream guard to catch. `$\pm$`inf is untouched by
@@ -861,6 +930,70 @@ mod tests {
         assert!(
             atom_spacing(0.0, 1.0, 0).is_nan(),
             "spacing is undefined for an empty support"
+        );
+    }
+
+    #[test]
+    fn test_projection_with_discounts_matches_per_row_scalar_projection() {
+        let device = Device::flex();
+        let support = make_support(-2.0, 2.0, 5, &device);
+        let probs_rows = [
+            [0.1_f32, 0.2, 0.4, 0.2, 0.1],
+            [0.0, 0.3, 0.3, 0.4, 0.0],
+            [0.5, 0.0, 0.0, 0.0, 0.5],
+        ];
+        let rewards = [0.25_f32, -0.5, 1.0];
+        let terminated = [0.0_f32, 0.0, 1.0];
+        let discounts = [0.9_f32, 0.81, 0.729];
+
+        let batch_probs = Tensor::<2>::from_data(
+            TensorData::new(
+                probs_rows.iter().flatten().copied().collect::<Vec<_>>(),
+                vec![3, 5],
+            ),
+            &device,
+        );
+        let got = into_vec(project_distribution_with_discounts(
+            batch_probs,
+            Tensor::<1>::from_data(TensorData::new(rewards.to_vec(), vec![3]), &device),
+            Tensor::<1>::from_data(TensorData::new(terminated.to_vec(), vec![3]), &device),
+            &support,
+            Tensor::<1>::from_data(TensorData::new(discounts.to_vec(), vec![3]), &device),
+        ));
+
+        for row in 0..3 {
+            let want = into_vec(project_distribution(
+                Tensor::<2>::from_data(
+                    TensorData::new(probs_rows[row].to_vec(), vec![1, 5]),
+                    &device,
+                ),
+                Tensor::<1>::from_data(TensorData::new(vec![rewards[row]], vec![1]), &device),
+                Tensor::<1>::from_data(TensorData::new(vec![terminated[row]], vec![1]), &device),
+                &support,
+                discounts[row],
+            ));
+            for atom in 0..5 {
+                let g = got[row * 5 + atom];
+                let w = want[atom];
+                assert!(
+                    (g - w).abs() < 1e-6,
+                    "row {row} atom {atom}: got {g} != want {w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "discounts shape ([1]) must match next_probs batch size (2)")]
+    fn test_projection_with_discounts_refuses_broadcast_discounts() {
+        let device = Device::flex();
+        let support = make_support(-1.0, 1.0, 3, &device);
+        let _ = project_distribution_with_discounts(
+            Tensor::<2>::ones([2, 3], &device),
+            Tensor::<1>::zeros([2], &device),
+            Tensor::<1>::zeros([2], &device),
+            &support,
+            Tensor::<1>::ones([1], &device),
         );
     }
 }

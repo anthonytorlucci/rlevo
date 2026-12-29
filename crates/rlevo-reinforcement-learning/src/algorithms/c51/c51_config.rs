@@ -96,6 +96,15 @@ pub struct C51TrainingConfig {
     /// Period, in env steps, between gradient updates.
     pub train_frequency: usize,
 
+    /// Number of steps over which rewards are accumulated into a multi-step
+    /// distributional Bellman backup (`$n$`-step C51 / Rainbow, Hessel et al. 2018).
+    ///
+    /// `n_step = 1` (the default) is standard one-step C51. Values `$n > 1$`
+    /// fold `$k$`-step returns `$\sum_{j=0}^{k-1} \gamma^j r_{t+j}$` with
+    /// effective bootstrap discount `$\gamma^k$` and flush remaining
+    /// `$1 \le k < n$` partial tails at episode boundaries. Must be `>= 1`.
+    pub n_step: usize,
+
     /// Number of atoms `N` in the categorical return distribution.
     ///
     /// The default is 51 — the value from the original C51 paper, from which
@@ -184,6 +193,7 @@ impl Default for C51TrainingConfig {
             replay_buffer_capacity: 10_000,
             learning_starts: 1_000,
             train_frequency: 4,
+            n_step: 1,
             num_atoms: 51,
             support: Bounds::new(-10.0, 10.0),
             clip_grad: Some(GradientClippingConfig::Value(100.0)),
@@ -230,6 +240,7 @@ impl Validate for C51TrainingConfig {
             self.replay_buffer_capacity,
         )?;
         config::nonzero(C, "train_frequency", self.train_frequency)?;
+        config::nonzero(C, "n_step", self.n_step)?;
         config::at_least(C, "num_atoms", self.num_atoms, 2)?;
         config::nondegenerate_bounds(C, "support", self.support)?;
         // `nondegenerate_bounds` checks finite, distinct endpoints in `f64`,
@@ -486,5 +497,29 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn test_c51_config_validates_n_step_nonzero() {
+        let err = C51TrainingConfig {
+            n_step: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("n_step = 0 must be rejected");
+        assert_eq!(err.field, "n_step");
+        assert_eq!(err.kind, ConstraintKind::Zero);
+
+        for valid in [1, 3, usize::MAX] {
+            assert!(
+                C51TrainingConfig {
+                    n_step: valid,
+                    ..Default::default()
+                }
+                .validate()
+                .is_ok(),
+                "n_step = {valid} must be accepted"
+            );
+        }
     }
 }

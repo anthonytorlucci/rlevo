@@ -17,7 +17,10 @@ use burn::tensor::{Device, Int, Tensor, TensorData};
 use rand::{Rng, RngExt};
 
 use crate::algorithms::shared::{assert_batch_rank, row_len, upload_one, upload_rows};
-use crate::replay::{DiscreteTransition, ReplayKind, ReplayStrategy, UniformReplayConfig};
+use crate::replay::{
+    DiscountedDiscreteTransition, ReplayKind, ReplayStrategy, UniformReplayConfig,
+};
+use crate::rollout::NStepAccumulator;
 use rlevo_core::action::DiscreteAction;
 use rlevo_core::base::HostRow;
 use rlevo_core::config::Validate;
@@ -30,7 +33,9 @@ use crate::algorithms::shared::{
     FiniteLossGuard, FiniteObsGuard, FiniteRewardGuard, Slot, UNIFORM_REPLAY_BETA,
     reduce_weighted_loss, rl_counter,
 };
-use crate::utils::{PolyakError, compute_target_q_values, polyak_update};
+use crate::utils::{
+    PolyakError, compute_target_q_values, compute_target_q_values_with_discounts, polyak_update,
+};
 
 /// Summary values returned by a single [`DqnAgent::learn_step`].
 #[derive(Debug, Clone, Copy)]
@@ -96,7 +101,8 @@ where
     policy_snapshot: M,
     target_net: M,
     optimizer: ModuleOptimizer,
-    buffer: ReplayKind<DiscreteTransition<O>>,
+    buffer: ReplayKind<DiscountedDiscreteTransition<O>>,
+    n_step_buffer: NStepAccumulator<O>,
     exploration: EpsilonGreedy,
     config: DqnTrainingConfig,
     /// The training device: the caller's device with autodiff on.
@@ -237,6 +243,7 @@ where
             })?,
             Some(per) => ReplayKind::prioritized(per.buffer_config(config.replay_buffer_capacity))?,
         };
+        let n_step_buffer = NStepAccumulator::new(config.n_step, config.gamma);
         Ok(Self {
             training: true,
             policy_net: Slot::new(policy_net),
@@ -244,6 +251,7 @@ where
             target_net,
             optimizer,
             buffer,
+            n_step_buffer,
             exploration,
             config,
             device,
@@ -547,6 +555,18 @@ where
     /// A non-finite **observation** — a `NaN` or `$\pm\infty$` anywhere in the host row of *either*
     /// `obs` or `next_obs` — is discarded on the same terms, and counted separately by
     /// [`dropped_observations`](Self::dropped_observations) (ADR 0067).
+    ///
+    /// When [`DqnTrainingConfig::n_step`] is greater than `1`, `Running` steps
+    /// are buffered until a full `$n$`-step window completes (so
+    /// [`buffer_len`](Self::buffer_len) lags [`step`](Self::step) by up to
+    /// `n_step - 1` mid-episode). Passing a terminal or truncated `status`
+    /// automatically flushes all remaining `$1 \le k \le n$` windows into
+    /// replay. A mid-episode non-finite drop flushes any valid prior partial
+    /// windows as [`EpisodeStatus::Truncated`] before discarding the bad step;
+    /// any folded `$n$`-step return that overflows `f32` is also discarded and
+    /// counted under [`dropped_transitions`](Self::dropped_transitions). Direct
+    /// `remember` callers that cut an episode after a `Running` step must call
+    /// [`Agent::on_episode_end`] before starting the next episode.
     pub fn remember(
         &mut self,
         obs: O,
@@ -559,6 +579,7 @@ where
         // the replay schedule read environment steps, not stored transitions.
         self.step += 1;
         if !self.reward_guard.admit(reward) {
+            self.flush_n_step(EpisodeStatus::Truncated);
             return;
         }
         // Ordering is load-bearing and is documented on both counters: the
@@ -567,14 +588,27 @@ where
         let rows_finite = obs.row_is_finite(&mut self.obs_scratch)
             && next_obs.row_is_finite(&mut self.obs_scratch);
         if !self.obs_guard.admit(rows_finite) {
+            self.flush_n_step(EpisodeStatus::Truncated);
             return;
         }
-        self.buffer.push(DiscreteTransition {
-            obs,
-            action: action.to_index(),
-            reward,
-            next_obs,
-            status,
+        let buffer = &mut self.buffer;
+        let reward_guard = &mut self.reward_guard;
+        let is_n_step = self.config.n_step > 1;
+        self.n_step_buffer
+            .push(obs, action.to_index(), reward, next_obs, status, |t| {
+                if !is_n_step || reward_guard.admit(t.reward) {
+                    buffer.push(t);
+                }
+            });
+    }
+
+    fn flush_n_step(&mut self, status: EpisodeStatus) {
+        let buffer = &mut self.buffer;
+        let reward_guard = &mut self.reward_guard;
+        self.n_step_buffer.flush(status, |t| {
+            if reward_guard.admit(t.reward) {
+                buffer.push(t);
+            }
         });
     }
 
@@ -704,6 +738,13 @@ where
         self.buffer.iter().map(|t| t.reward).collect()
     }
 
+    /// Test-only view of the effective bootstrap discounts (`$\gamma^k$`) held
+    /// in the replay buffer, oldest first.
+    #[cfg(test)]
+    pub(crate) fn replay_discounts(&self) -> Vec<f32> {
+        self.buffer.iter().map(|t| t.discount).collect()
+    }
+
     /// Decays `$\epsilon$` by one step.
     fn decay_exploration(&mut self) {
         self.exploration.decay();
@@ -798,8 +839,14 @@ where
         let mut obs_flat: Vec<f32> = Vec::with_capacity(batch_size * numel_per_obs);
         let mut next_flat: Vec<f32> = Vec::with_capacity(batch_size * numel_per_obs);
         let mut action_idxs: Vec<i64> = Vec::with_capacity(batch_size);
+        let is_n_step = self.config.n_step > 1;
         let mut rewards: Vec<f32> = Vec::with_capacity(batch_size);
         let mut terminated: Vec<f32> = Vec::with_capacity(batch_size);
+        let mut discounts: Vec<f32> = if is_n_step {
+            Vec::with_capacity(batch_size)
+        } else {
+            Vec::new()
+        };
 
         for &id in batch.ids() {
             let t = self.buffer.get(id).expect("a freshly sampled id is live");
@@ -810,6 +857,9 @@ where
             action_idxs.push(t.action as i64);
             rewards.push(t.reward);
             terminated.push(f32::from(t.status.is_terminated()));
+            if is_n_step {
+                discounts.push(t.discount);
+            }
         }
 
         let device = self.device.clone();
@@ -853,12 +903,23 @@ where
             next_q_target_inner.max_dim(1).squeeze_dim::<1>(1)
         };
 
-        let target_inner: Tensor<1> = compute_target_q_values(
-            rewards_inner,
-            next_q_max_inner,
-            terminated_inner,
-            self.config.gamma as f32,
-        );
+        let target_inner: Tensor<1> = if is_n_step {
+            let discounts_inner: Tensor<1> =
+                Tensor::from_data(TensorData::new(discounts, vec![batch_size]), &plain);
+            compute_target_q_values_with_discounts(
+                rewards_inner,
+                next_q_max_inner,
+                terminated_inner,
+                discounts_inner,
+            )
+        } else {
+            compute_target_q_values(
+                rewards_inner,
+                next_q_max_inner,
+                terminated_inner,
+                self.config.gamma as f32,
+            )
+        };
         // Keep plain-device handles for PER priority writeback only when PER is
         // enabled, so uniform replay pays zero extra clones and PER TD errors
         // never build an autodiff graph.
@@ -1013,7 +1074,12 @@ where
         self.decay_exploration();
     }
 
+    fn on_episode_end(&mut self, status: EpisodeStatus) {
+        self.flush_n_step(status);
+    }
+
     fn set_training(&mut self, training: bool) {
+        self.flush_n_step(EpisodeStatus::Truncated);
         self.training = training;
     }
 
@@ -2590,6 +2656,171 @@ mod driven_tests {
         assert!(
             gated.learn_step(&mut rng).expect("polyak ok").is_none(),
             "can_learn must gate on buffer_len >= batch_size"
+        );
+    }
+
+    #[test]
+    fn test_dqn_n_step_folds_returns_flushes_on_episode_end_and_learns() {
+        let device = Device::flex();
+        let mut agent = DqnAgent::<MlpQNetwork, MaskObservation, MaskDiscreteAction, 2>::new(
+            flat_net(&device),
+            DqnTrainingConfig {
+                replay_buffer_capacity: 16,
+                batch_size: 4,
+                learning_starts: 1,
+                train_frequency: 1,
+                gamma: 0.5,
+                n_step: 3,
+                ..DqnTrainingConfig::default()
+            },
+            device,
+        )
+        .expect("valid n_step config");
+
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let act = MaskDiscreteAction::from_index(0);
+        // 4 Running steps followed by a driver max_steps cut (`on_episode_end(Truncated)`).
+        for r in [1.0_f32, 2.0, 4.0, 8.0] {
+            agent.remember(obs, &act, r, obs, EpisodeStatus::Running);
+        }
+        assert_eq!(agent.step(), 4);
+        assert_eq!(
+            agent.buffer_len(),
+            2,
+            "two 3-step windows emit mid-episode while two tail steps wait"
+        );
+
+        agent.on_episode_end(EpisodeStatus::Truncated);
+        assert_eq!(agent.buffer_len(), 4);
+        assert_eq!(agent.replay_rewards(), vec![3.0, 6.0, 8.0, 8.0]);
+        assert_eq!(agent.replay_discounts(), vec![0.125, 0.125, 0.25, 0.5]);
+        assert_eq!(
+            agent.replay_terminated_flags(),
+            vec![false, false, false, false]
+        );
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let outcome = agent
+            .learn_step(&mut rng)
+            .expect("polyak ok")
+            .expect("primed n-step DQN must learn");
+        assert!(outcome.loss.is_finite());
+        assert_eq!(agent.gradient_updates(), 1);
+    }
+
+    #[test]
+    fn test_dqn_n_step_set_training_flushes_both_true_and_false() {
+        let device = Device::flex();
+        let mut agent = DqnAgent::<MlpQNetwork, MaskObservation, MaskDiscreteAction, 2>::new(
+            flat_net(&device),
+            DqnTrainingConfig {
+                replay_buffer_capacity: 16,
+                batch_size: 2,
+                learning_starts: 1,
+                gamma: 0.5,
+                n_step: 3,
+                ..DqnTrainingConfig::default()
+            },
+            device,
+        )
+        .expect("valid config");
+
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let act = MaskDiscreteAction::from_index(0);
+        agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, 2.0, obs, EpisodeStatus::Running);
+        assert_eq!(agent.buffer_len(), 0);
+
+        // Consecutive `train()` calls invoke `set_training(true)` on entry even
+        // when the prior training budget left an episode open.
+        agent.set_training(true);
+        assert_eq!(agent.buffer_len(), 2);
+        assert_eq!(agent.replay_rewards(), vec![2.0, 2.0]);
+        assert_eq!(agent.replay_discounts(), vec![0.25, 0.5]);
+        assert_eq!(agent.replay_terminated_flags(), vec![false, false]);
+
+        // Phase switch to evaluation also flushes any pending tail.
+        agent.remember(obs, &act, 5.0, obs, EpisodeStatus::Running);
+        assert_eq!(agent.buffer_len(), 2);
+        agent.set_training(false);
+        assert_eq!(agent.buffer_len(), 3);
+        assert_eq!(agent.replay_rewards(), vec![2.0, 2.0, 5.0]);
+        assert_eq!(agent.replay_discounts(), vec![0.25, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_dqn_n_step_non_finite_drop_flushes_prior_and_guards_folded_overflow() {
+        let device = Device::flex();
+        let mut agent = DqnAgent::<MlpQNetwork, MaskObservation, MaskDiscreteAction, 2>::new(
+            flat_net(&device),
+            DqnTrainingConfig {
+                replay_buffer_capacity: 16,
+                batch_size: 2,
+                learning_starts: 1,
+                gamma: 0.5,
+                n_step: 3,
+                ..DqnTrainingConfig::default()
+            },
+            device.clone(),
+        )
+        .expect("valid config");
+
+        let obs = MaskObservation::new([0.1, 0.2]);
+        let nan_obs = MaskObservation::new([f32::NAN, 0.0]);
+        let act = MaskDiscreteAction::from_index(0);
+
+        // Mid-episode non-finite reward flushes valid prior partial windows first.
+        agent.remember(obs, &act, 1.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, 2.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, f32::NAN, obs, EpisodeStatus::Running);
+        assert_eq!(agent.dropped_transitions(), 1);
+        assert_eq!(agent.buffer_len(), 2);
+        assert_eq!(agent.replay_rewards(), vec![2.0, 2.0]);
+        assert_eq!(agent.replay_discounts(), vec![0.25, 0.5]);
+        assert_eq!(agent.replay_terminated_flags(), vec![false, false]);
+
+        // Mid-episode non-finite observation flushes prior valid step too.
+        agent.remember(obs, &act, 3.0, obs, EpisodeStatus::Running);
+        agent.remember(obs, &act, 4.0, nan_obs, EpisodeStatus::Running);
+        assert_eq!(agent.dropped_observations(), 1);
+        assert_eq!(agent.buffer_len(), 3);
+        assert_eq!(agent.replay_rewards(), vec![2.0, 2.0, 3.0]);
+
+        // Folded f32 overflow on individually finite rewards is caught by reward_guard.
+        let mut overflow_agent =
+            DqnAgent::<MlpQNetwork, MaskObservation, MaskDiscreteAction, 2>::new(
+                flat_net(&device),
+                DqnTrainingConfig {
+                    replay_buffer_capacity: 16,
+                    batch_size: 2,
+                    learning_starts: 1,
+                    gamma: 1.0,
+                    n_step: 3,
+                    ..DqnTrainingConfig::default()
+                },
+                device,
+            )
+            .expect("valid config");
+        let big = 0.6 * f32::MAX;
+        overflow_agent.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow_agent.remember(obs, &act, big, obs, EpisodeStatus::Running);
+        overflow_agent.remember(obs, &act, big, obs, EpisodeStatus::Terminated);
+        assert_eq!(
+            overflow_agent.dropped_transitions(),
+            2,
+            "3-step and 2-step folded sums overflow f32 and must be dropped"
+        );
+        assert_eq!(
+            overflow_agent.buffer_len(),
+            1,
+            "only the finite 1-step suffix enters replay"
+        );
+        assert!(
+            overflow_agent
+                .replay_rewards()
+                .iter()
+                .all(|r| r.is_finite()),
+            "no non-finite folded reward may enter replay"
         );
     }
 }

@@ -11,6 +11,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Multi-step (`n_step`) returns for DQN, C51, and QR-DQN and consolidated
+  crate-internal `rollout` module** (`rlevo-reinforcement-learning`):
+  - Added `pub n_step: usize` (default `1`, validated `>= 1`) to
+    `DqnTrainingConfig`, `C51TrainingConfig`, and `QrDqnTrainingConfig`.
+  - When `n_step > 1`, `DqnAgent`, `C51Agent`, and `QrDqnAgent` accumulate
+    `$k$`-step discounted returns in `f64` (narrowed once to `f32`) with exact
+    per-transition effective bootstrap discounts `$\gamma^k$` (`$1 \le k \le n$`),
+    flushing partial tails in `$O(L)$` time on `status.is_done()`,
+    `Agent::on_episode_end`, unconditional `Agent::set_training` (preventing
+    cross-episode stitching across consecutive `train()` calls), and
+    mid-episode non-finite step drops (guarding folded `f32` overflow via
+    `reward_guard`). `n_step == 1` keeps the zero-allocation scalar-`gamma`
+    fast path unchanged.
+  - Consolidated `RolloutBuffer` / GAE (`buffer.rs`) and `NStepAccumulator`
+    (`n_step.rs`) under crate-private `rollout/` (ADR 0095 Decision 6).
 - **`Frozen<M, Obs, Act>` policy-to-agent bridge and parallel CRN rollout scoring**
   (`rlevo-hybrid`, `rlevo-evolution`; ADR 0119):
   - Added `rlevo_hybrid::Frozen<M, Obs, Act>` (`rlevo_hybrid::frozen`), a
@@ -288,6 +303,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`n_step` field added to value-based RL training configs**
+  (`rlevo-reinforcement-learning`): `DqnTrainingConfig`, `C51TrainingConfig`,
+  and `QrDqnTrainingConfig` each gain `pub n_step: usize` (default `1`).
+  Exhaustive struct literals without `..Default::default()` and serialized
+  config fixtures must include `n_step`.
 - **`ModuleEvalFn`, `RolloutFitness::new`, and `SeedPurpose` signatures**
   (`rlevo-evolution`, `rlevo-hybrid`; ADR 0119):
   - `ModuleEvalFn` scorers now take `(&M, usize)` (module plus row index) and
