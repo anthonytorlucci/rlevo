@@ -44,7 +44,7 @@ use rlevo_environments::toy_text::blackjack::Blackjack;
 use rlevo_environments::toy_text::cliff_walking::CliffWalking;
 use rlevo_environments::toy_text::frozen_lake::{FrozenLake, FrozenLakeConfig};
 use rlevo_environments::toy_text::taxi::Taxi;
-use rlevo_environments::wrappers::TimeLimit;
+use rlevo_environments::wrappers::{FrameStack, TimeLimit};
 
 use common::{path, read, trial_file};
 
@@ -267,9 +267,17 @@ fn tabular_physics_and_wrappers(dir: &Path, swept: &mut Vec<String>) {
     go(dir, swept, "inverted_pendulum", &|d, n| {
         sweep(d, n, InvertedPendulum::default(), zeros())
     });
-    // The wrapper, around one of them.
+    // The wrappers, around one of them.
     go(dir, swept, "time_limit", &|d, n| {
         sweep(d, n, TimeLimit::new(CartPole::default(), 10), first())
+    });
+    go(dir, swept, "frame_stack", &|d, n| {
+        sweep(
+            d,
+            n,
+            FrameStack::<CartPole, 4>::new(CartPole::default()),
+            first(),
+        )
     });
 }
 

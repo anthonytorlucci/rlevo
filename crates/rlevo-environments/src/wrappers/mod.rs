@@ -1,9 +1,12 @@
 //! Environment wrappers that augment existing environments without modifying them.
 //!
-//! The only wrapper currently shipped is [`TimeLimit`], which truncates episodes
-//! after a configurable step cap. More wrappers (frame-stacking, observation
-//! normalization, reward clipping) may be added incrementally.
+//! Shipped wrappers:
+//! - [`TimeLimit`]: truncates episodes after a configurable step cap.
+//! - [`FrameStack`]: stacks the `K` most recent observations oldest-first along
+//!   a new leading axis (`[K, ..O::SHAPE]`) as [`FrameStackObservation`].
 
+pub mod frame_stack;
 pub mod time_limit;
 
+pub use frame_stack::{FrameStack, FrameStackObservation, MAX_INNER_RANK};
 pub use time_limit::TimeLimit;
