@@ -206,6 +206,115 @@ pub trait Strategy: Send + Sync {
     fn best(&self, state: &Self::State) -> Option<(Self::Genome, f32)>;
 }
 
+/// Opt-in capability for [`Strategy`] implementations that can warm-start a
+/// new search from a previous run's state (ADR 0121).
+///
+/// Designed for receding-horizon planning (such as evolutionary MPC), where a
+/// flat genome encodes a horizon of `$H$` consecutive actions of width `shift`
+/// (`A::COMPONENTS`, total length `$D = H \cdot \text{shift}$`). After
+/// executing the first planned action, [`warm_start`](Self::warm_start) builds
+/// the next decision step's initial [`Strategy::State`] by shifting the prior
+/// search center left by `shift` coordinates and resetting adaptive search
+/// state (covariance, evolution paths, step size, generation counter, and
+/// best-so-far tracking) for the new objective.
+///
+/// This is a separate capability trait rather than a method on [`Strategy`]:
+/// strategies that do not support warm-starting simply omit it, and outside
+/// strategy authors are unaffected. Pair the returned state with
+/// [`EvolutionaryLoop::with_initial_state`] to drive the warm-started run
+/// through the standard loop and
+/// [`GenerationProbe`](rlevo_core::evaluation::GenerationProbe) seams.
+///
+/// # Invariants
+///
+/// - `warm_start` returns a valid initial `Self::State` compatible with
+///   `params` and `device`, ready to be passed directly to [`Strategy::ask`]
+///   or [`EvolutionaryLoop::with_initial_state`].
+/// - Adaptive run bookkeeping (covariance, evolution paths, step size,
+///   generation counter, and best-so-far tracking) is reset for the new
+///   planning step (`generation == 0`, `Strategy::best == None`) so stale
+///   fitness from the previous objective cannot pollute the next step.
+/// - All stochastic fallback draws (e.g. when `shift >= D`) flow through the
+///   explicit `rng` parameter, preserving host-RNG determinism (ADR 0029).
+///
+/// # Examples
+///
+/// ```no_run
+/// use burn::tensor::Device;
+/// use rand::{SeedableRng, rngs::StdRng};
+/// use rlevo_evolution::algorithms::cma_es::{CmaEs, CmaEsConfig};
+/// use rlevo_evolution::{Strategy, WarmStartStrategy};
+///
+/// let device = Device::flex();
+/// let strategy = CmaEs::new();
+/// // Horizon H = 3 of 2-component actions => D = 6, shift = 2.
+/// let params = CmaEsConfig::with_pop_size(8, 6);
+/// let mut rng = StdRng::seed_from_u64(0);
+/// let prev = strategy.init(&params, &mut rng, &device);
+/// let warm = strategy.warm_start(&params, &prev, 2, &mut rng, &device);
+/// assert_eq!(warm.generation(), 0);
+/// assert!(strategy.best(&warm).is_none());
+/// ```
+pub trait WarmStartStrategy: Strategy {
+    /// Builds an initial state for the next planning step from `prev`,
+    /// shifting the search center left by `shift` coordinates.
+    ///
+    /// `shift` is typically the action component count (`A::COMPONENTS`), though
+    /// any `usize` is accepted:
+    ///
+    /// - `shift == 0` retains the previous search center unshifted while
+    ///   resetting adaptive state (useful for re-optimising a stationary
+    ///   problem with a fresh step size and covariance).
+    /// - `$0 < \text{shift} < D$` shifts the search center left by `shift`
+    ///   coordinates and populates the trailing `shift` coordinates (shipped
+    ///   evolution strategies use zero-order hold over the surviving suffix).
+    /// - `$\text{shift} \ge D$` (for example a single-step horizon `$H = 1$`),
+    ///   or a non-finite prior center, falls back to a fresh
+    ///   [`Strategy::init`], drawing from `rng` and inheriting `init`'s
+    ///   finite-bounds expectation. When `$0 \le \text{shift} < D$` with a
+    ///   finite prior center, shipped ES implementations are purely
+    ///   deterministic and draw nothing from `rng`.
+    fn warm_start(
+        &self,
+        params: &Self::Params,
+        prev: &Self::State,
+        shift: usize,
+        rng: &mut dyn Rng,
+        device: &Device,
+    ) -> Self::State;
+}
+
+/// Shifts a host mean vector left by `shift` coordinates using zero-order hold
+/// on the surviving suffix.
+///
+/// Returns `None` when `shift >= prev_mean.len()` (no entry of the prior plan
+/// survives) or when any entry of `prev_mean` is non-finite, signalling that
+/// the caller should fall back to [`Strategy::init`].
+///
+/// - When `shift == 0`, returns `prev_mean` unchanged.
+/// - When `$0 < \text{shift} < d$`, returns `prev_mean[shift..]` followed by
+///   `shift` entries cycled from the surviving tail block
+///   `&prev_mean[d - shift.min(d - shift)..]`. For `$2 \cdot \text{shift} \le d$`
+///   this repeats the final `shift`-element action block verbatim; for
+///   `$d / 2 < \text{shift} < d$` it cycles only the surviving suffix without
+///   resurrecting discarded prefix elements.
+pub(crate) fn shift_mean_zoh(prev_mean: &[f32], shift: usize) -> Option<Vec<f32>> {
+    let d = prev_mean.len();
+    if shift >= d || !prev_mean.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if shift == 0 {
+        return Some(prev_mean.to_vec());
+    }
+    let rem = d - shift;
+    let tail_block = &prev_mean[d - shift.min(rem)..];
+    let mut shifted = Vec::with_capacity(d);
+    shifted.extend_from_slice(&prev_mean[shift..]);
+    shifted.extend(tail_block.iter().copied().cycle().take(shift));
+    debug_assert_eq!(shifted.len(), d);
+    Some(shifted)
+}
+
 /// Per-generation summary reported by [`Strategy::tell`].
 ///
 /// All statistics refer to the generation that just finished evaluating.
@@ -702,8 +811,7 @@ fn five_numbers(sorted: &[f32]) -> [f32; 5] {
 /// 5. [`Strategy::tell`] consumes the population and that fitness, and
 ///    returns the next state.
 /// 6. The loop maps the generation's metrics back to the objective's sense,
-///    stores them, emits a `tracing` event and calls the observer, if one is
-///    attached.
+///    stores them, and emits a `tracing` event.
 ///
 /// Steps 3 and 4 are the reason to use the loop instead of calling `ask` and
 /// `tell` by hand. For a [`Strategy`] they happen here and nowhere else, so a
@@ -754,6 +862,7 @@ where
     params: S::Params,
     fitness_fn: F,
     state: Option<S::State>,
+    initial_state: Option<S::State>,
     rng: StdRng,
     seed: u64,
     device: Device,
@@ -821,6 +930,7 @@ where
             params,
             fitness_fn,
             state: None,
+            initial_state: None,
             rng: StdRng::seed_from_u64(seed),
             seed,
             device,
@@ -828,6 +938,46 @@ where
             max_generations,
             latest_metrics: None,
         })
+    }
+
+    /// Configures a pre-built initial strategy state used by
+    /// [`reset`](Self::reset) (and
+    /// [`GenerationProbe::begin`](rlevo_core::evaluation::GenerationProbe::begin))
+    /// instead of calling [`Strategy::init`].
+    ///
+    /// Typical use is receding-horizon warm-starting with
+    /// [`WarmStartStrategy::warm_start`]. The supplied state is stored
+    /// separately and **cloned** on every [`reset`](Self::reset) call, so
+    /// repeated `reset()` / `begin()` runs replay bit-identically from the
+    /// same initial state and loop seed.
+    ///
+    /// Calling `with_initial_state` clears any active run state, generation
+    /// count, and latest metrics; call [`reset`](Self::reset) before the first
+    /// [`step`](Self::step) just as after [`new`](Self::new).
+    ///
+    /// # Caller obligations
+    ///
+    /// - `initial_state` must be compatible with the `params` and `device`
+    ///   passed to [`new`](Self::new) (for example, matching `genome_dim` and,
+    ///   for strategies whose state holds device-resident tensors, living on
+    ///   `device`). Because `EvolutionaryLoop` is generic over `S::State`, a
+    ///   mismatch is not caught here and will surface on the first
+    ///   [`step`](Self::step).
+    /// - [`EvolutionaryLoop::generation`] always resets to `0` on
+    ///   [`reset`](Self::reset) and counts generations run by *this* loop
+    ///   against `max_generations`, whereas [`StrategyMetrics::generation`]
+    ///   comes from `S::State`. States returned by
+    ///   [`WarmStartStrategy::warm_start`] reset their internal generation
+    ///   counter to `0` so both agree; injecting a mid-run state with a
+    ///   non-zero internal counter will offset `StrategyMetrics::generation`
+    ///   by that count.
+    #[must_use]
+    pub fn with_initial_state(mut self, initial_state: S::State) -> Self {
+        self.initial_state = Some(initial_state);
+        self.state = None;
+        self.generation = 0;
+        self.latest_metrics = None;
+        self
     }
 
     /// Snapshot of the most recent generation's metrics, if any.
@@ -902,12 +1052,18 @@ where
             .map(|(genome, canonical)| (genome, sense.from_canonical(canonical)))
     }
 
-    /// Start a run: seed the RNG, zero the generation count and build the
-    /// strategy's first state with [`Strategy::init`].
+    /// Start a run: seed the RNG, zero the generation count, and materialize
+    /// the strategy's initial state.
+    ///
+    /// If an initial state was attached with
+    /// [`with_initial_state`](Self::with_initial_state), `reset` clones that
+    /// stored state instead of calling [`Strategy::init`]; otherwise it builds
+    /// a fresh state via [`Strategy::init`].
     ///
     /// Call it once before the first [`step`](Self::step). Calling it again
-    /// starts over: the RNG is re-seeded from the loop's seed, so two
-    /// `reset`-to-budget runs of the same loop are byte-identical replays.
+    /// starts over: the RNG is re-seeded from the loop's seed (and any
+    /// configured initial state is cloned again), so two `reset`-to-budget
+    /// runs of the same loop are byte-identical replays.
     ///
     /// Infallible: the configuration was validated in [`new`](Self::new), and
     /// nothing else here can fail.
@@ -917,10 +1073,12 @@ where
         self.rng = StdRng::seed_from_u64(self.seed);
         self.generation = 0;
         self.latest_metrics = None;
-        self.state = Some(
-            self.strategy
+        self.state = Some(match &self.initial_state {
+            Some(initial) => initial.clone(),
+            None => self
+                .strategy
                 .init(&self.params, &mut self.rng, &self.device),
-        );
+        });
     }
 
     /// Run one generation: ask, evaluate, tell.
@@ -940,9 +1098,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if [`reset`](Self::reset) has not been called first. Also panics
-    /// if an observer is attached and the natural-fitness tensor cannot be read
-    /// back to host as `f32` (a device→host transfer failure).
+    /// Panics if [`reset`](Self::reset) has not been called first.
     pub fn step(&mut self) {
         let state = self
             .state
@@ -1769,5 +1925,194 @@ mod tests {
                 m.mean_fitness()
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // EvolutionaryLoop::with_initial_state & shift_mean_zoh
+    // ------------------------------------------------------------------
+
+    /// Strategy whose `init` panics if called — proves `with_initial_state`
+    /// bypasses `Strategy::init` on every `reset()`.
+    #[derive(Debug, Clone, Copy)]
+    struct InitForbidden;
+
+    impl Strategy for InitForbidden {
+        type Params = Params;
+        type State = State;
+        type Genome = Tensor<2>;
+
+        fn init(&self, _params: &Params, _: &mut dyn Rng, _device: &Device) -> State {
+            panic!("Strategy::init must not be called when initial_state is configured");
+        }
+
+        fn ask(
+            &self,
+            params: &Params,
+            state: &State,
+            rng: &mut dyn Rng,
+            device: &Device,
+        ) -> (Tensor<2>, State) {
+            Constant.ask(params, state, rng, device)
+        }
+
+        fn tell(
+            &self,
+            params: &Params,
+            pop: Tensor<2>,
+            fitness: Tensor<1>,
+            state: State,
+            rng: &mut dyn Rng,
+        ) -> (State, StrategyMetrics) {
+            Constant.tell(params, pop, fitness, state, rng)
+        }
+
+        fn best(&self, state: &State) -> Option<(Tensor<2>, f32)> {
+            Constant.best(state)
+        }
+    }
+
+    #[test]
+    fn with_initial_state_skips_init_and_replays_identically_across_resets() {
+        let device = Device::flex();
+        let seeded_state = State {
+            generation: 0,
+            best: -10.0,
+        };
+        let mut evo_loop = EvolutionaryLoop::new(
+            InitForbidden,
+            Params {
+                pop_size: 4,
+                dim: 3,
+            },
+            FortyTwo,
+            99,
+            device,
+            3,
+        )
+        .expect("valid params")
+        .with_initial_state(seeded_state);
+
+        // First run: starts from `best = -10.0` (larger than `-42.0`, so it
+        // dominates `best_fitness_ever` and proves the supplied state was used).
+        evo_loop.reset();
+        while !evo_loop.is_done() {
+            evo_loop.step();
+        }
+        let first_state = evo_loop.state().expect("state after run").clone();
+        let first_metrics = evo_loop
+            .latest_metrics()
+            .expect("metrics after run")
+            .clone();
+        assert_eq!(first_state.generation, 3);
+        assert_eq!(first_state.best.to_bits(), (-10.0_f32).to_bits());
+        assert_eq!(
+            first_metrics.best_fitness_ever().to_bits(),
+            10.0_f32.to_bits()
+        );
+
+        // Second `reset()`: clones `initial_state` again without calling `init`
+        // and replays bit-identically.
+        evo_loop.reset();
+        assert_eq!(evo_loop.generation(), 0);
+        assert!(evo_loop.latest_metrics().is_none());
+        assert_eq!(evo_loop.state().expect("state after reset").generation, 0);
+        while !evo_loop.is_done() {
+            evo_loop.step();
+        }
+        let second_metrics = evo_loop.latest_metrics().expect("metrics after second run");
+        assert_eq!(
+            first_metrics.best_fitness_ever().to_bits(),
+            second_metrics.best_fitness_ever().to_bits()
+        );
+        assert_eq!(first_metrics.generation(), second_metrics.generation());
+    }
+
+    #[test]
+    #[should_panic(expected = "EvolutionaryLoop::reset must be called before step")]
+    fn with_initial_state_still_requires_reset_before_step() {
+        let device = Device::flex();
+        let mut evo_loop = EvolutionaryLoop::new(
+            Constant,
+            Params {
+                pop_size: 2,
+                dim: 2,
+            },
+            FortyTwo,
+            1,
+            device,
+            2,
+        )
+        .expect("valid params")
+        .with_initial_state(State {
+            generation: 0,
+            best: f32::NEG_INFINITY,
+        });
+        evo_loop.step();
+    }
+
+    #[test]
+    #[should_panic(expected = "EvolutionaryLoop::reset must be called before step")]
+    fn with_initial_state_after_reset_clears_active_state_and_requires_reset() {
+        let device = Device::flex();
+        let mut evo_loop = EvolutionaryLoop::new(
+            Constant,
+            Params {
+                pop_size: 2,
+                dim: 2,
+            },
+            FortyTwo,
+            1,
+            device,
+            2,
+        )
+        .expect("valid params");
+        evo_loop.reset();
+        evo_loop.step();
+        let mut evo_loop = evo_loop.with_initial_state(State {
+            generation: 0,
+            best: -5.0,
+        });
+        assert_eq!(evo_loop.generation(), 0);
+        assert!(evo_loop.state().is_none());
+        assert!(evo_loop.latest_metrics().is_none());
+        evo_loop.step();
+    }
+
+    #[test]
+    fn shift_mean_zoh_handles_zero_mid_large_and_non_finite() {
+        // shift == 0 preserves mean verbatim.
+        assert_eq!(
+            shift_mean_zoh(&[1.0, 2.0, 3.0], 0),
+            Some(vec![1.0, 2.0, 3.0])
+        );
+        // 2 * shift <= d: repeats last `shift`-element block.
+        assert_eq!(
+            shift_mean_zoh(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2),
+            Some(vec![3.0, 4.0, 5.0, 6.0, 5.0, 6.0])
+        );
+        // Non-divisible d with 2 * shift <= d.
+        assert_eq!(
+            shift_mean_zoh(&[1.0, 2.0, 3.0, 4.0, 5.0], 2),
+            Some(vec![3.0, 4.0, 5.0, 4.0, 5.0])
+        );
+        // d / 2 < shift < d: cycles only surviving suffix, never resurrects discarded prefix.
+        assert_eq!(
+            shift_mean_zoh(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 4),
+            Some(vec![5.0, 6.0, 5.0, 6.0, 5.0, 6.0])
+        );
+        assert_eq!(
+            shift_mean_zoh(&[1.0, 2.0, 3.0, 4.0, 5.0], 3),
+            Some(vec![4.0, 5.0, 4.0, 5.0, 4.0])
+        );
+        assert_eq!(
+            shift_mean_zoh(&[1.0, 2.0, 3.0], 2),
+            Some(vec![3.0, 3.0, 3.0])
+        );
+        // shift >= d or non-finite returns None (caller falls back to init).
+        assert_eq!(shift_mean_zoh(&[1.0, 2.0, 3.0], 3), None);
+        assert_eq!(shift_mean_zoh(&[1.0, 2.0, 3.0], 9), None);
+        assert_eq!(shift_mean_zoh(&[], 0), None);
+        assert_eq!(shift_mean_zoh(&[1.0, f32::NAN, 3.0], 1), None);
+        assert_eq!(shift_mean_zoh(&[1.0, f32::INFINITY, 3.0], 0), None);
     }
 }

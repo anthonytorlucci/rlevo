@@ -625,4 +625,78 @@ mod tests {
             ]
         );
     }
+
+    /// `GenerationProbe::begin` preserves an `initial_state` attached to
+    /// `EvolutionaryLoop` and replays bit-identically across consecutive runs.
+    #[test]
+    fn begin_replays_identically_with_initial_state() {
+        use crate::algorithms::cma_es::{CmaEs, CmaEsConfig, CmaEsState};
+
+        let device = Device::flex();
+        let params = CmaEsConfig::with_pop_size(6, 3);
+        let init_state = CmaEsState::try_new(
+            vec![0.25, -0.5, 0.75],
+            vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            vec![0.0; 3],
+            vec![0.0; 3],
+            0.2,
+            0,
+            None,
+            f32::NEG_INFINITY,
+        )
+        .expect("valid initial state");
+
+        let mut p = EvolutionaryLoop::new(
+            CmaEs::new(),
+            params.clone(),
+            SphereCost,
+            77,
+            device.clone(),
+            4,
+        )
+        .expect("valid params")
+        .with_initial_state(init_state);
+
+        p.begin();
+        assert_eq!(
+            p.state().expect("state after first begin").mean(),
+            &[0.25, -0.5, 0.75],
+            "GenerationProbe::begin must materialize the attached initial_state"
+        );
+        let first: Vec<f32> = drain(&mut p, 4 + 4)
+            .iter()
+            .map(super::StrategyMetrics::best_fitness)
+            .collect();
+
+        p.begin();
+        assert_eq!(
+            p.state().expect("state after second begin").mean(),
+            &[0.25, -0.5, 0.75],
+            "a second begin must clone the preserved initial_state again"
+        );
+        let second: Vec<f32> = drain(&mut p, 4 + 4)
+            .iter()
+            .map(super::StrategyMetrics::best_fitness)
+            .collect();
+
+        let mut cold = EvolutionaryLoop::new(CmaEs::new(), params, SphereCost, 77, device, 4)
+            .expect("valid params");
+        cold.begin();
+        let cold_run: Vec<f32> = drain(&mut cold, 4 + 4)
+            .iter()
+            .map(super::StrategyMetrics::best_fitness)
+            .collect();
+
+        assert_eq!(first.len(), 4);
+        assert_eq!(
+            first.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            second.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "GenerationProbe::begin must clone initial_state and replay bit-identically"
+        );
+        assert_ne!(
+            first.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            cold_run.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "warm-started trajectory must diverge from a cold-started loop on the same seed"
+        );
+    }
 }

@@ -40,7 +40,7 @@ use rlevo_core::config::{self, ConfigError, ConstraintKind, Validate};
 
 use crate::ops::linalg::{SymEigen, jacobi_eigen, matvec, symmetrize};
 use crate::rng::{SeedPurpose, seed_stream};
-use crate::strategy::{Strategy, StrategyMetrics};
+use crate::strategy::{Strategy, StrategyMetrics, WarmStartStrategy, shift_mean_zoh};
 
 /// Absolute backstop floor for eigenvalues (guards against an all-zero `C`).
 const EIGENVALUE_FLOOR: f32 = 1e-20;
@@ -782,6 +782,59 @@ impl Strategy for CmaEs {
             .best_genome
             .as_ref()
             .map(|g| (g.clone(), state.best_fitness))
+    }
+}
+
+impl WarmStartStrategy for CmaEs {
+    /// Shifts `prev.mean()` left by `shift` coordinates using zero-order hold
+    /// on the surviving suffix, and resets `cov` to `$I$`, both evolution paths
+    /// to zero, `$\sigma$` to `params.initial_sigma`, `generation` to `0`,
+    /// `best_genome` to `None`, `best_fitness` to `$-\infty$`, and the cached
+    /// eigendecomposition to `None`.
+    ///
+    /// Falls back to [`Strategy::init`] when `shift >= params.genome_dim` or
+    /// any entry of `prev.mean()` is non-finite.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prev.mean().len() != params.genome_dim`.
+    fn warm_start(
+        &self,
+        params: &CmaEsConfig,
+        prev: &CmaEsState,
+        shift: usize,
+        rng: &mut dyn Rng,
+        device: &Device,
+    ) -> CmaEsState {
+        debug_assert!(
+            params.validate().is_ok(),
+            "invalid CmaEsConfig reached warm_start: {params:?}"
+        );
+        let d = params.genome_dim;
+        assert_eq!(
+            prev.mean().len(),
+            d,
+            "CmaEs::warm_start: prev.mean().len() ({}) != params.genome_dim ({d})",
+            prev.mean().len()
+        );
+        let Some(mean) = shift_mean_zoh(prev.mean(), shift) else {
+            return self.init(params, rng, device);
+        };
+        let mut cov: Vec<f32> = vec![0.0; d * d];
+        for i in 0..d {
+            cov[i * d + i] = 1.0;
+        }
+        CmaEsState {
+            mean,
+            cov,
+            p_sigma: vec![0.0; d],
+            p_c: vec![0.0; d],
+            sigma: params.initial_sigma,
+            generation: 0,
+            best_genome: None,
+            best_fitness: f32::NEG_INFINITY,
+            eig: None,
+        }
     }
 }
 
@@ -1530,5 +1583,349 @@ mod tests {
             next_vals.iter().all(|v| v.is_finite()),
             "offspring after capped off-distribution injection must all be finite"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // WarmStartStrategy for CmaEs
+    // ------------------------------------------------------------------
+
+    fn cma_state_with_mean(mean: Vec<f32>, device: &Device) -> CmaEsState {
+        let d = mean.len();
+        let mut cov = vec![0.25_f32; d * d];
+        for i in 0..d {
+            cov[i * d + i] = 2.0;
+        }
+        let best_genome = Tensor::<2>::from_data(TensorData::new(mean.clone(), [1, d]), device);
+        let mut st = CmaEsState::try_new(
+            mean,
+            cov,
+            vec![0.5; d],
+            vec![-0.5; d],
+            0.05,
+            17,
+            Some(best_genome),
+            42.0,
+        )
+        .expect("valid test state");
+        // Populate eig memo to verify warm_start clears it.
+        st.eig = Some(jacobi_eigen(st.cov(), d));
+        st
+    }
+
+    fn assert_cma_reset_fields(state: &CmaEsState, params: &CmaEsConfig) {
+        let d = params.genome_dim;
+        let mut identity = vec![0.0_f32; d * d];
+        for i in 0..d {
+            identity[i * d + i] = 1.0;
+        }
+        assert_eq!(state.cov(), identity.as_slice(), "cov must reset to I");
+        assert_eq!(state.p_sigma(), vec![0.0_f32; d].as_slice());
+        assert_eq!(state.p_c(), vec![0.0_f32; d].as_slice());
+        assert_eq!(state.sigma().to_bits(), params.initial_sigma.to_bits());
+        assert_eq!(state.generation(), 0);
+        assert!(state.best_genome().is_none());
+        assert_eq!(state.best_fitness().to_bits(), f32::NEG_INFINITY.to_bits());
+        assert!(state.eig.is_none());
+    }
+
+    #[test]
+    fn warm_start_shifts_mean_and_resets_adaptive_state() {
+        let device = Device::flex();
+        let strategy = CmaEs::new();
+        let mut rng = StdRng::seed_from_u64(10);
+
+        // shift == 0 preserves mean verbatim.
+        let params6 = CmaEsConfig::with_pop_size(6, 6);
+        let prev6 = cma_state_with_mean(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &device);
+        let ws0 = strategy.warm_start(&params6, &prev6, 0, &mut rng, &device);
+        assert_eq!(ws0.mean(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_cma_reset_fields(&ws0, &params6);
+
+        // shift == 1.
+        let ws1 = strategy.warm_start(&params6, &prev6, 1, &mut rng, &device);
+        assert_eq!(ws1.mean(), &[2.0, 3.0, 4.0, 5.0, 6.0, 6.0]);
+        assert_cma_reset_fields(&ws1, &params6);
+
+        // shift == 2 on D = 6 (multi-component action, H = 3).
+        let ws2 = strategy.warm_start(&params6, &prev6, 2, &mut rng, &device);
+        assert_eq!(ws2.mean(), &[3.0, 4.0, 5.0, 6.0, 5.0, 6.0]);
+        assert_cma_reset_fields(&ws2, &params6);
+
+        // Non-divisible (D = 5, shift = 2).
+        let params5 = CmaEsConfig::with_pop_size(6, 5);
+        let prev5 = cma_state_with_mean(vec![1.0, 2.0, 3.0, 4.0, 5.0], &device);
+        let ws5_2 = strategy.warm_start(&params5, &prev5, 2, &mut rng, &device);
+        assert_eq!(ws5_2.mean(), &[3.0, 4.0, 5.0, 4.0, 5.0]);
+        assert_cma_reset_fields(&ws5_2, &params5);
+
+        // shift > D / 2: (D = 6, shift = 4) and (D = 5, shift = 3) must cycle
+        // only the surviving suffix without resurrecting discarded prefix entries.
+        let ws6_4 = strategy.warm_start(&params6, &prev6, 4, &mut rng, &device);
+        assert_eq!(ws6_4.mean(), &[5.0, 6.0, 5.0, 6.0, 5.0, 6.0]);
+        assert_cma_reset_fields(&ws6_4, &params6);
+
+        let ws5_3 = strategy.warm_start(&params5, &prev5, 3, &mut rng, &device);
+        assert_eq!(ws5_3.mean(), &[4.0, 5.0, 4.0, 5.0, 4.0]);
+        assert_cma_reset_fields(&ws5_3, &params5);
+
+        // Non-fallback path (0 <= shift < D, finite prev.mean()) draws nothing
+        // from `rng` and never touches `params.bounds` (safe on unbounded Bounds).
+        let mut unbounded_params = CmaEsConfig::with_pop_size(6, 6);
+        unbounded_params.bounds = Bounds::new(f32::NEG_INFINITY, f32::INFINITY);
+        let mut rng_used = StdRng::seed_from_u64(0x1234);
+        let mut rng_untouched = StdRng::seed_from_u64(0x1234);
+        let ws_unbounded =
+            strategy.warm_start(&unbounded_params, &prev6, 2, &mut rng_used, &device);
+        assert_eq!(ws_unbounded.mean(), &[3.0, 4.0, 5.0, 6.0, 5.0, 6.0]);
+        assert!(ws_unbounded.mean().iter().all(|v| v.is_finite()));
+        assert_cma_reset_fields(&ws_unbounded, &unbounded_params);
+        assert_eq!(
+            rand::Rng::next_u64(&mut rng_used),
+            rand::Rng::next_u64(&mut rng_untouched),
+            "non-fallback CmaEs::warm_start must not consume from rng"
+        );
+    }
+
+    #[test]
+    fn warm_start_falls_back_to_init_on_full_shift_or_non_finite_mean() {
+        let device = Device::flex();
+        let strategy = CmaEs::new();
+        let params = CmaEsConfig::with_pop_size(6, 4);
+        let prev = cma_state_with_mean(vec![10.0, 20.0, 30.0, 40.0], &device);
+
+        // shift == D matches init bit-for-bit on the same RNG seed.
+        let mut rng_ws = StdRng::seed_from_u64(123);
+        let mut rng_init = StdRng::seed_from_u64(123);
+        let ws_eq = strategy.warm_start(&params, &prev, 4, &mut rng_ws, &device);
+        let fresh = strategy.init(&params, &mut rng_init, &device);
+        assert_eq!(ws_eq.mean(), fresh.mean());
+        assert_cma_reset_fields(&ws_eq, &params);
+
+        // shift > D also falls back to init.
+        let mut rng_ws = StdRng::seed_from_u64(456);
+        let mut rng_init = StdRng::seed_from_u64(456);
+        let ws_gt = strategy.warm_start(&params, &prev, 9, &mut rng_ws, &device);
+        let fresh = strategy.init(&params, &mut rng_init, &device);
+        assert_eq!(ws_gt.mean(), fresh.mean());
+        assert_cma_reset_fields(&ws_gt, &params);
+
+        // Non-finite prev.mean() falls back cleanly to finite init.
+        let prev_nan = cma_state_with_mean(vec![1.0, f32::NAN, 3.0, 4.0], &device);
+        let mut rng_ws = StdRng::seed_from_u64(789);
+        let mut rng_init = StdRng::seed_from_u64(789);
+        let ws_nan = strategy.warm_start(&params, &prev_nan, 1, &mut rng_ws, &device);
+        let fresh = strategy.init(&params, &mut rng_init, &device);
+        assert_eq!(ws_nan.mean(), fresh.mean());
+        assert!(ws_nan.mean().iter().all(|v| v.is_finite()));
+        assert_cma_reset_fields(&ws_nan, &params);
+    }
+
+    #[test]
+    #[should_panic(expected = "CmaEs::warm_start")]
+    fn warm_start_panics_on_dimension_mismatch() {
+        let device = Device::flex();
+        let strategy = CmaEs::new();
+        let params = CmaEsConfig::with_pop_size(6, 4);
+        let prev = cma_state_with_mean(vec![1.0, 2.0, 3.0], &device);
+        let mut rng = StdRng::seed_from_u64(0);
+        let _ = strategy.warm_start(&params, &prev, 1, &mut rng, &device);
+    }
+
+    /// Quadratic tracking objective centered at `target` (cost → `Minimize`).
+    struct ShiftedQuadratic {
+        target: Vec<f32>,
+    }
+
+    impl crate::fitness::BatchFitnessFn<Tensor<2>> for ShiftedQuadratic {
+        fn evaluate_batch(&mut self, population: &Tensor<2>, device: &Device) -> Tensor<1> {
+            let [n, d] = population.dims();
+            let flat: Vec<f32> = population
+                .clone()
+                .into_data()
+                .try_into_vec::<f32>()
+                .expect("population host read");
+            let mut costs = Vec::with_capacity(n);
+            for row in 0..n {
+                let mut sum = 0.0_f32;
+                for j in 0..d {
+                    let diff = flat[row * d + j] - self.target[j];
+                    sum += diff * diff;
+                }
+                costs.push(sum);
+            }
+            Tensor::<1>::from_data(TensorData::new(costs, [n]), device)
+        }
+
+        fn sense(&self) -> rlevo_core::objective::ObjectiveSense {
+            rlevo_core::objective::ObjectiveSense::Minimize
+        }
+    }
+
+    /// End-to-end receding-horizon MPC smoke test: warm-starting a shifted
+    /// quadratic horizon from the previous step's converged CMA-ES state beats
+    /// cold-start under a tight generation budget and replays bit-identically.
+    #[test]
+    fn receding_horizon_warm_start_beats_cold_start_and_replays() {
+        use crate::strategy::EvolutionaryLoop;
+
+        let device = Device::flex();
+        let strategy = CmaEs::new();
+        // Horizon H = 4, action width shift = 2 => D = 8.
+        let mut step0_params = CmaEsConfig::with_pop_size(12, 8);
+        step0_params.bounds = Bounds::new(-5.0, 5.0);
+        step0_params.initial_sigma = 1.5;
+
+        // Step 0 target: 4 consecutive 2-D actions.
+        let target0 = vec![2.5, -2.5, 2.6, -2.4, 2.7, -2.3, 2.8, -2.2];
+        let mut loop0 = EvolutionaryLoop::new(
+            strategy,
+            step0_params,
+            ShiftedQuadratic { target: target0 },
+            11,
+            device.clone(),
+            40,
+        )
+        .expect("valid params");
+        loop0.reset();
+        while !loop0.is_done() {
+            loop0.step();
+        }
+        let prev_state = loop0.state().expect("state after step 0").clone();
+
+        // Step 1 shifts the horizon forward by 1 action (shift = 2).
+        let target1 = vec![2.6, -2.4, 2.7, -2.3, 2.8, -2.2, 2.9, -2.1];
+        let mut step1_params = CmaEsConfig::with_pop_size(12, 8);
+        step1_params.bounds = Bounds::new(-5.0, 5.0);
+        step1_params.initial_sigma = 0.25;
+
+        let mut ws_rng = StdRng::seed_from_u64(22);
+        let warm_state = strategy.warm_start(&step1_params, &prev_state, 2, &mut ws_rng, &device);
+
+        // Warm-started loop with a tight budget of 5 generations.
+        let mut warm_loop = EvolutionaryLoop::new(
+            strategy,
+            step1_params.clone(),
+            ShiftedQuadratic {
+                target: target1.clone(),
+            },
+            33,
+            device.clone(),
+            5,
+        )
+        .expect("valid params")
+        .with_initial_state(warm_state);
+        warm_loop.reset();
+        while !warm_loop.is_done() {
+            warm_loop.step();
+        }
+        let warm_cost = warm_loop
+            .latest_metrics()
+            .expect("metrics")
+            .best_fitness_ever();
+
+        // Replay the warm-started loop via reset() — must be bit-identical.
+        warm_loop.reset();
+        while !warm_loop.is_done() {
+            warm_loop.step();
+        }
+        let warm_cost_replay = warm_loop
+            .latest_metrics()
+            .expect("metrics on replay")
+            .best_fitness_ever();
+        assert_eq!(warm_cost.to_bits(), warm_cost_replay.to_bits());
+
+        // Cold-started control with identical budget and seed.
+        let mut cold_loop = EvolutionaryLoop::new(
+            strategy,
+            step1_params,
+            ShiftedQuadratic { target: target1 },
+            33,
+            device,
+            5,
+        )
+        .expect("valid params");
+        cold_loop.reset();
+        while !cold_loop.is_done() {
+            cold_loop.step();
+        }
+        let cold_cost = cold_loop
+            .latest_metrics()
+            .expect("metrics")
+            .best_fitness_ever();
+
+        assert!(
+            warm_cost < cold_cost * 0.25,
+            "warm-start cost ({warm_cost}) should strongly beat cold-start cost ({cold_cost})"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, max_shrink_iters: 64, ..ProptestConfig::default() })]
+
+        #[test]
+        fn prop_cma_es_warm_start_preserves_invariants_and_drives_cleanly(
+            d in 1usize..=8,
+            shift in 0usize..=10,
+            seed in any::<u64>(),
+        ) {
+            let device = Device::flex();
+            let strategy = CmaEs::new();
+            let params = CmaEsConfig::with_pop_size(6, d);
+            let mut rng = StdRng::seed_from_u64(seed);
+            // Advance `prev` through ask -> tell -> ask so generation, cov,
+            // paths, sigma, best tracking, and the eig memo are all non-reset.
+            let init_state = strategy.init(&params, &mut rng, &device);
+            let (pop0, asked0) = strategy.ask(&params, &init_state, &mut rng, &device);
+            let fit0 = Tensor::<1>::from_data(
+                TensorData::new(vec![6.0_f32, 5.0, 4.0, 3.0, 2.0, 1.0], [6]),
+                &device,
+            );
+            let (told0, _) = strategy.tell(&params, pop0, fit0, asked0, &mut rng);
+            let (_, prev) = strategy.ask(&params, &told0, &mut rng, &device);
+            prop_assert_eq!(prev.generation(), 1);
+            prop_assert!(prev.best_genome().is_some());
+            prop_assert!(prev.eig.is_some());
+
+            let warm = strategy.warm_start(&params, &prev, shift, &mut rng, &device);
+
+            prop_assert_eq!(warm.mean().len(), d);
+            prop_assert_eq!(warm.cov().len(), d * d);
+            prop_assert!(warm.mean().iter().all(|v| v.is_finite()));
+            let zeros = vec![0.0_f32; d];
+            prop_assert_eq!(warm.p_sigma(), zeros.as_slice());
+            prop_assert_eq!(warm.p_c(), zeros.as_slice());
+            prop_assert_eq!(warm.generation(), 0);
+            prop_assert!(warm.best_genome().is_none());
+            prop_assert_eq!(warm.best_fitness().to_bits(), f32::NEG_INFINITY.to_bits());
+            prop_assert!(warm.eig.is_none());
+            prop_assert_eq!(warm.sigma().to_bits(), params.initial_sigma.to_bits());
+            if shift < d {
+                prop_assert_eq!(&warm.mean()[..d - shift], &prev.mean()[shift..]);
+                let tail_block = &prev.mean()[d - shift.min(d - shift)..];
+                let expected_tail: Vec<f32> =
+                    tail_block.iter().copied().cycle().take(shift).collect();
+                prop_assert_eq!(&warm.mean()[d - shift..], expected_tail.as_slice());
+            }
+            for i in 0..d {
+                for j in 0..d {
+                    let expected = if i == j { 1.0_f32 } else { 0.0_f32 };
+                    prop_assert_eq!(warm.cov()[i * d + j].to_bits(), expected.to_bits());
+                }
+            }
+            let eig = jacobi_eigen(warm.cov(), d);
+            prop_assert!(eig.values.iter().all(|&v| v > 0.0));
+
+            // Clean ask -> tell cycle succeeds with finite outputs.
+            let (pop, asked) = strategy.ask(&params, &warm, &mut rng, &device);
+            let fitness = Tensor::<1>::from_data(
+                TensorData::new(vec![6.0_f32, 5.0, 4.0, 3.0, 2.0, 1.0], [6]),
+                &device,
+            );
+            let (told, metrics) = strategy.tell(&params, pop, fitness, asked, &mut rng);
+            prop_assert_eq!(told.generation(), 1);
+            prop_assert_eq!(metrics.generation(), 1);
+            prop_assert!(told.mean().iter().all(|v| v.is_finite()));
+            prop_assert!(told.sigma().is_finite() && told.sigma() > 0.0);
+        }
     }
 }

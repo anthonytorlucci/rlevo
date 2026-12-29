@@ -332,6 +332,16 @@ replayed: call it again and the same seed produces the same run. Skip it and the
 first `step()` panics. The seed is fixed at `new`, so a different seed means a
 new loop, not another `reset()`.
 
+**Warm-starting a receding-horizon loop.** Strategies that support
+receding-horizon warm-starting implement the opt-in `WarmStartStrategy`
+capability trait (`CmaEs`, `CmsaEs`, and `MemeticWrapper` over them; ADR 0121).
+After a planning step finishes, read the final state via `evo_loop.state()`,
+shift it left by one action width (`shift = A::COMPONENTS`) with
+`strategy.warm_start(&params, prev, shift, &mut rng, &device)`, and attach it
+to the next step's loop with `.with_initial_state(warm)`. `reset()` (and
+`GenerationProbe::begin()`) clones that stored initial state instead of calling
+`Strategy::init`, preserving bit-identical replay.
+
 **Stopping on your own condition.** The loop stops on nothing but the budget.
 There is no early stopping built in. Read the metrics after a step and leave:
 

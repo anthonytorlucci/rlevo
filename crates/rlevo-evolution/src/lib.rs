@@ -11,7 +11,8 @@
 //!
 //! # Surface area
 //!
-//! - [`strategy`] — the central [`Strategy`] trait, and
+//! - [`strategy`] — the central [`Strategy`] trait, the opt-in
+//!   [`WarmStartStrategy`] capability for receding-horizon planning, and
 //!   [`EvolutionaryLoop`], which holds a run's state and drives a strategy
 //!   with `reset`, `step` and `is_done`.
 //! - [`probe`] — how the evaluation harness drives a loop, through
@@ -78,4 +79,4 @@ pub use neuroevolution::{
 pub use param_reshaper::ModuleReshaper;
 pub use probability_model::ProbabilityModel;
 pub use rlevo_core::evaluation::GenerationProbe;
-pub use strategy::{EvolutionaryLoop, Strategy, StrategyMetrics};
+pub use strategy::{EvolutionaryLoop, Strategy, StrategyMetrics, WarmStartStrategy};
