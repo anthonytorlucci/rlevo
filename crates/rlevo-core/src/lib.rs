@@ -13,6 +13,7 @@
 //! | [`action`] | [`DiscreteAction`], [`ContinuousAction`], [`BoundedAction`] — layered action-space extensions |
 //! | [`state`] | [`StateError`] — why a value is not a legal state |
 //! | [`environment`] | [`Environment`], [`Snapshot`], [`EpisodeStatus`], [`EnvironmentError`] — the agent/environment protocol |
+//! | [`dynamics`] | [`TransitionDynamics`], [`ModelStep`] — sampling transition-dynamics model contract for planning and model-based RL |
 //! | [`episode`] | [`EpisodeGuard`] — the state machine behind `Environment::step`'s post-terminal contract, held by every implementor |
 //! | [`reward`] | [`ScalarReward`] — the standard single-value reward concrete type |
 //! | [`evaluation`] | [`GenerationProbe`] — drive seam for self-paced work (evolutionary generation loops) |
@@ -82,6 +83,8 @@
 //! [`EpisodeStatus::Terminated`]: crate::environment::EpisodeStatus::Terminated
 //! [`EpisodeStatus::Truncated`]: crate::environment::EpisodeStatus::Truncated
 //! [`EnvironmentError`]: crate::environment::EnvironmentError
+//! [`TransitionDynamics`]: crate::dynamics::TransitionDynamics
+//! [`ModelStep`]: crate::dynamics::ModelStep
 //! [`EpisodeGuard`]: crate::episode::EpisodeGuard
 //! [`ScalarReward`]: crate::reward::ScalarReward
 //! [`GenerationProbe`]: crate::evaluation::GenerationProbe
@@ -103,6 +106,7 @@ pub mod agent;
 pub mod base;
 pub mod bounds;
 pub mod config;
+pub mod dynamics;
 pub mod environment;
 pub mod episode;
 pub mod evaluation;
