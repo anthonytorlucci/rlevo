@@ -34,8 +34,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     bidirectional elite sync $\tau = 0.1$) against standalone `Td3Agent` and
     pure EA (`EvolutionaryLoop` + `RolloutFitness` over a `StatefulPolicy`
     wrapper) under shared configs, strict `erl_updates <= td3_updates` UTD
-    parity, and 10 unseen held-out `Pendulum` episodes (`erl_beats_td3 = 3/5`,
-    `erl_beats_ea = 4/5`, median `11,000` steps vs. `unsolved` / `unsolved` on
+    parity, and 10 unseen held-out `Pendulum` episodes (`erl_solved = 7/9` vs.
+    `td3_solved = 4/9` and `ea_solved = 0/9`, `erl_beats_td3 = 5/9`,
+    `erl_beats_ea = 7/9`, median `12,000` steps vs. `unsolved` / `unsolved` on
     Flex CPU).
   - Added standalone consumer-copyable example `memetic_grad_rosenbrock`
     (`crates/rlevo/examples/hybrid/memetic_grad_rosenbrock.rs`), comparing

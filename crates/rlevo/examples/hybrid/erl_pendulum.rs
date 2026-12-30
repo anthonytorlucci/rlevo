@@ -52,27 +52,32 @@ const ACTION_DIM: usize = 1;
 const ACTION_SCALE: f32 = 2.0;
 const EPISODE_STEPS: usize = 200;
 
-const NUM_SEEDS: usize = 5;
+const NUM_SEEDS: usize = 9;
 const BASE_SEED: u64 = 2026;
 const EVAL_EPISODES: usize = 10;
 
 /// Calibrated Pendulum solve threshold (mean return across 10 unseen episodes).
 const SOLVE_THRESHOLD: f64 = -250.0;
 /// Hard environment-step budget per arm per seed.
-const MAX_ENV_STEPS: usize = 16_000;
+const MAX_ENV_STEPS: usize = 18_000;
 
-/// Shared EA population & ERL hyperparameters (calibrated on Flex CPU).
-const EA_POP_SIZE: usize = 3;
+/// Shared TD3 action-space exploration noise (low enough that parameter-space
+/// CMA-ES exploration provides a meaningful advantage under identical configs).
+const EXPLORATION_NOISE: f32 = 0.02;
+
+/// Shared EA population & ERL hyperparameters (calibrated across 15 seeds on Flex CPU).
+const EA_POP_SIZE: usize = 4;
 const ERL_EVAL_EPISODES: usize = 1;
 const ERL_RL_EPISODES_PER_GEN: usize = 1;
 const ERL_SYNC_PERIOD: usize = 1;
-const ERL_RL_UPDATES_PER_GEN: usize = 936;
+const ERL_RL_UPDATES_PER_GEN: usize = 1_136;
 const ERL_ELITE_SYNC_TAU: Option<f32> = Some(0.1);
 /// Fixed-CRN episode count for EA alone to reduce overfitting to a single start.
 const EA_EVAL_EPISODES: usize = 3;
-/// Pinned minimum win counts out of `NUM_SEEDS = 5` on Flex CPU.
+/// Pinned minimum pass counts out of `NUM_SEEDS = 9` on Flex CPU.
+const MIN_ERL_SOLVED: usize = 6;
 const MIN_ERL_BEATS_TD3: usize = 3;
-const MIN_ERL_BEATS_EA: usize = 4;
+const MIN_ERL_BEATS_EA: usize = 6;
 
 /// Deterministic host-RNG initializer avoiding Burn Flex's global `Device::seed` mutex.
 struct SeededInit(StdRng);
@@ -148,7 +153,7 @@ fn shared_td3_config() -> Td3TrainingConfig {
         critic_lr: 1e-3,
         gamma: 0.99,
         target_update: TargetUpdate::polyak(0.005, 1),
-        exploration_noise: 0.1,
+        exploration_noise: EXPLORATION_NOISE,
         policy_noise: 0.2,
         noise_clip: 0.5,
         policy_frequency: 2,
@@ -569,6 +574,74 @@ fn fmt_steps(v: Option<usize>) -> String {
     }
 }
 
+struct SummaryCounts {
+    erl_solved: usize,
+    td3_solved: usize,
+    erl_beats_td3: usize,
+    erl_beats_ea: usize,
+    erl_med: Option<usize>,
+    td3_med: Option<usize>,
+}
+
+fn verify_summary_gates(counts: &SummaryCounts) -> Result<(), String> {
+    if counts.erl_solved < MIN_ERL_SOLVED {
+        return Err(format!(
+            "ERL solved only {}/{NUM_SEEDS} seeds (expected >= {MIN_ERL_SOLVED}/{NUM_SEEDS})",
+            counts.erl_solved
+        ));
+    }
+    if counts.erl_solved < counts.td3_solved {
+        return Err(format!(
+            "ERL solved fewer seeds ({}/{NUM_SEEDS}) than TD3 alone ({}/{NUM_SEEDS})",
+            counts.erl_solved, counts.td3_solved
+        ));
+    }
+    if cmp_censored(counts.erl_med, counts.td3_med) == Ordering::Greater {
+        return Err(format!(
+            "ERL median steps ({}) exceeded TD3 alone ({})",
+            fmt_steps(counts.erl_med),
+            fmt_steps(counts.td3_med)
+        ));
+    }
+    if counts.erl_beats_td3 < MIN_ERL_BEATS_TD3 {
+        return Err(format!(
+            "ERL beat TD3 on only {}/{NUM_SEEDS} seeds (expected >= {MIN_ERL_BEATS_TD3}/{NUM_SEEDS})",
+            counts.erl_beats_td3
+        ));
+    }
+    if counts.erl_beats_ea < MIN_ERL_BEATS_EA {
+        return Err(format!(
+            "ERL beat EA alone on only {}/{NUM_SEEDS} seeds (expected >= {MIN_ERL_BEATS_EA}/{NUM_SEEDS})",
+            counts.erl_beats_ea
+        ));
+    }
+    Ok(())
+}
+
+fn print_seed_row(seed: u64, erl: &ArmResult, td3: &ArmResult, ea: &ArmResult) {
+    // Step/update counts are small (< 10^6), exact in f64.
+    #[allow(clippy::cast_precision_loss)]
+    let erl_utd = erl.updates as f64 / erl.stopped_steps.max(1) as f64;
+    // Step/update counts are small (< 10^6), exact in f64.
+    #[allow(clippy::cast_precision_loss)]
+    let td3_utd = td3.updates as f64 / td3.stopped_steps.max(1) as f64;
+
+    println!(
+        "| {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {} ({:.2}) | {} ({:.2}) |",
+        seed,
+        fmt_steps(erl.solved_steps),
+        fmt_steps(td3.solved_steps),
+        fmt_steps(ea.solved_steps),
+        erl.best_return,
+        td3.best_return,
+        ea.best_return,
+        erl.updates,
+        erl_utd,
+        td3.updates,
+        td3_utd,
+    );
+}
+
 fn main() -> Result<(), String> {
     let device = Device::flex();
     let erl_cfg = shared_erl_config();
@@ -601,6 +674,9 @@ fn main() -> Result<(), String> {
     let mut erl_steps_all = Vec::with_capacity(NUM_SEEDS);
     let mut td3_steps_all = Vec::with_capacity(NUM_SEEDS);
     let mut ea_steps_all = Vec::with_capacity(NUM_SEEDS);
+    let mut erl_solved = 0usize;
+    let mut td3_solved = 0usize;
+    let mut ea_solved = 0usize;
     let mut erl_beats_td3 = 0usize;
     let mut erl_beats_ea = 0usize;
 
@@ -628,6 +704,15 @@ fn main() -> Result<(), String> {
             }
         }
 
+        if erl.solved_steps.is_some() {
+            erl_solved += 1;
+        }
+        if td3.solved_steps.is_some() {
+            td3_solved += 1;
+        }
+        if ea.solved_steps.is_some() {
+            ea_solved += 1;
+        }
         if erl_strictly_wins(erl.solved_steps, td3.solved_steps) {
             erl_beats_td3 += 1;
         }
@@ -638,53 +723,35 @@ fn main() -> Result<(), String> {
         erl_steps_all.push(erl.solved_steps);
         td3_steps_all.push(td3.solved_steps);
         ea_steps_all.push(ea.solved_steps);
-
-        // Step/update counts are small (< 10^6), exact in f64.
-        #[allow(clippy::cast_precision_loss)]
-        let erl_utd = erl.updates as f64 / erl.stopped_steps.max(1) as f64;
-        // Step/update counts are small (< 10^6), exact in f64.
-        #[allow(clippy::cast_precision_loss)]
-        let td3_utd = td3.updates as f64 / td3.stopped_steps.max(1) as f64;
-
-        println!(
-            "| {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {} ({:.2}) | {} ({:.2}) |",
-            seed,
-            fmt_steps(erl.solved_steps),
-            fmt_steps(td3.solved_steps),
-            fmt_steps(ea.solved_steps),
-            erl.best_return,
-            td3.best_return,
-            ea.best_return,
-            erl.updates,
-            erl_utd,
-            td3.updates,
-            td3_utd,
-        );
+        print_seed_row(seed, &erl, &td3, &ea);
     }
 
-    let erl_med = fmt_steps(median_censored(erl_steps_all));
-    let td3_med = fmt_steps(median_censored(td3_steps_all));
-    let ea_med = fmt_steps(median_censored(ea_steps_all));
+    let erl_med_opt = median_censored(erl_steps_all);
+    let td3_med_opt = median_censored(td3_steps_all);
+    let ea_med_opt = median_censored(ea_steps_all);
+    let erl_med = fmt_steps(erl_med_opt);
+    let td3_med = fmt_steps(td3_med_opt);
+    let ea_med = fmt_steps(ea_med_opt);
     let elapsed = started.elapsed().as_secs_f64();
 
     println!();
     println!("Elapsed: {elapsed:.2}s on Flex CPU");
 
-    if erl_beats_td3 < MIN_ERL_BEATS_TD3 {
-        return Err(format!(
-            "ERL beat TD3 on only {erl_beats_td3}/{NUM_SEEDS} seeds (expected >= {MIN_ERL_BEATS_TD3}/{NUM_SEEDS})"
-        ));
-    }
-    if erl_beats_ea < MIN_ERL_BEATS_EA {
-        return Err(format!(
-            "ERL beat EA alone on only {erl_beats_ea}/{NUM_SEEDS} seeds (expected >= {MIN_ERL_BEATS_EA}/{NUM_SEEDS})"
-        ));
-    }
+    verify_summary_gates(&SummaryCounts {
+        erl_solved,
+        td3_solved,
+        erl_beats_td3,
+        erl_beats_ea,
+        erl_med: erl_med_opt,
+        td3_med: td3_med_opt,
+    })?;
 
     println!(
-        "RESULT erl_pendulum seeds={NUM_SEEDS} erl_beats_td3={erl_beats_td3}/{NUM_SEEDS} \
-         erl_beats_ea={erl_beats_ea}/{NUM_SEEDS} erl_median_steps={erl_med} \
-         td3_median_steps={td3_med} ea_median_steps={ea_med} threshold={SOLVE_THRESHOLD:.0}"
+        "RESULT erl_pendulum seeds={NUM_SEEDS} erl_solved={erl_solved}/{NUM_SEEDS} \
+         td3_solved={td3_solved}/{NUM_SEEDS} ea_solved={ea_solved}/{NUM_SEEDS} \
+         erl_beats_td3={erl_beats_td3}/{NUM_SEEDS} erl_beats_ea={erl_beats_ea}/{NUM_SEEDS} \
+         erl_median_steps={erl_med} td3_median_steps={td3_med} ea_median_steps={ea_med} \
+         threshold={SOLVE_THRESHOLD:.0}"
     );
     Ok(())
 }

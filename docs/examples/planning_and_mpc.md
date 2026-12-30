@@ -19,7 +19,7 @@ Both programs import exclusively from `rlevo::*` and `std::*` (no workspace-inte
 - **Sampling dynamics seam (`rlevo::core::dynamics`):** `TransitionDynamics<S, A>` exposes `step(&mut self, state: &S, action: &A, rng: &mut dyn Rng) -> ModelStep<S>` and a pure `reward(&self, state: &S, action: &A, next_state: &S) -> ScalarReward`. `ModelStep<S>` carries `EpisodeStatus` (`Running`, `Terminated`, `Truncated`) rather than a boolean `done` flag so planners distinguish true termination from step-limit truncation (Pardo et al., 2018), while keeping `reward` separate so the same trait supports future hindsight relabelling (Andrychowicz et al., 2017) and stochastic MCTS.
 - **Lookahead planner (`frozen_lake_planner`):** `FrozenLakeModel` implements `TransitionDynamics<u16, FrozenLakeAction>` with absorbing zero-reward self-loops on terminal tiles (`Hole`/`Goal`) and out-of-range state ids so `step` and `reward` stay total and mutually consistent. A generic `LookaheadPlanner<M>` implements `Agent` with `act` only, memoizing value backups strictly by `(state_id, remaining_depth)` at depth $8$ ($\gamma = 0.99$) and stopping recursion immediately on `step.status.is_done()`. Evaluation runs through `Evaluator::run_suite`.
 - **Physics checkpoint/rewind (`InvertedPendulum::{checkpoint, rewind}`):** `InvertedPendulum::checkpoint` returns an opaque `PhysicsSnapshot` cloning all nine stateful `Rapier3D` arenas and parameters (`RigidBodySet`, `ColliderSet`, `ImpulseJointSet`, `MultibodyJointSet`, `IntegrationParameters`, `BroadPhaseBvh`, `NarrowPhase`, `IslandManager`, `CCDSolver`, gravity, and `frame_skip`) plus `InvertedPendulumState` (body/joint handles and `last_obs`), `InvertedPendulumConfig`, `steps`, `EpisodeGuard`, and the ratcheted RNG key. `InvertedPendulum::rewind` restores all of them and resets `PhysicsPipeline` scratch buffers for bit-identical branching on both the live instance and a scratch rollout copy.
-- **Warm-started CMA-ES MPC (`inverted_pendulum_mpc`):** `MpcRolloutFitness` implements `BatchFitnessFn<Tensor<2>>` (`ObjectiveSense::Maximize`), rewinding a reusable scratch `InvertedPendulum` to `&PhysicsSnapshot` for each candidate sequence. Unbounded CMA-ES coordinates $u \in \mathbb{R}^H$ are squashed smoothly via $3.0 \tanh(u)$ (preventing mean drift onto `action_clip`'s hard plateau), with narrowed initial `bounds = [-0.5, 0.5]` and $\sigma_0 = 0.3$ so step $0$ stays in the linear region of $\tanh$. On each healthy step, the planner adds a horizon-scaled posture bonus:
+- **Warm-started CMA-ES MPC (`inverted_pendulum_mpc`):** `MpcRolloutFitness` implements `BatchFitnessFn<Tensor<2>>` (`ObjectiveSense::Maximize`), rewinding a reusable scratch `InvertedPendulum` to `&PhysicsSnapshot` for each candidate sequence. Unbounded CMA-ES coordinates $u \in \mathbb{R}^H$ are squashed smoothly via $3.0 \tanh(u)$ (preventing mean drift onto `action_clip`'s hard plateau), with narrowed initial `bounds = [-0.5, 0.5]` and $\sigma_0 = 0.25$ so step $0$ stays in the linear region of $\tanh$. On each healthy step, the planner adds a horizon-scaled posture bonus:
 
 $$
 r_{\text{plan}}(s) = 1.0 + \frac{1}{H + 1} \cdot \frac{1}{1 + 10\theta^2 + \dot{\theta}^2 + 0.01 x^2} \in \left(1.0,\; 1.0 + \frac{1}{H + 1}\right]
@@ -52,7 +52,7 @@ cargo run --release -p rlevo --features locomotion --example inverted_pendulum_m
 | Example | Settings | Observed result | Machine / Backend |
 |---|---|---|---|
 | `frozen_lake_planner` | $4 \times 4$ deterministic `FrozenLake`, depth $8$, $\gamma = 0.99$, $2$ trials $\times$ $5$ episodes (`base_seed = 2026`) | `mean_return=1.000`, `min_return=1.000`, `mean_length=6.0`, `episodes=10` | Apple M2 Pro, Flex CPU |
-| `inverted_pendulum_mpc` | Default `InvertedPendulum` (`max_steps = 1000`), $5$ seeded episodes (`base_seed = 2026`), $H = 12$, $\lambda = 14$, $4$ gens/step, $\sigma_0 = 0.3$ | `mean_return=1000.0`, `min_return=1000.0`, `solved=5/5` vs. zero-action baseline mean `95.0` (~`7.4 s` total) | Apple M2 Pro, Flex CPU |
+| `inverted_pendulum_mpc` | Default `InvertedPendulum` (`max_steps = 1000`), $5$ seeded episodes (`base_seed = 2026`), $H = 12$, $\lambda = 20$, $6$ gens/step, $\sigma_0 = 0.25$ | `mean_return=1000.0`, `min_return=1000.0`, `solved=5/5` vs. zero-action baseline mean `95.0` (~`15.9 s` total) | Apple M2 Pro, Flex CPU |
 
 Expected sentinel lines:
 
@@ -61,7 +61,7 @@ RESULT frozen_lake_planner mean_return=1.000 min_return=1.000 episodes=10
 RESULT inverted_pendulum_mpc mean_return=1000.0 min_return=1000.0 solved=5/5 max_steps=1000
 ```
 
-Both programs run on `Device::flex()` by design: `frozen_lake_planner` uses no tensors, and `inverted_pendulum_mpc` spends nearly all wall-clock time stepping Rapier3D physics on CPU while CMA-ES evolves small $[14, 12]$ tensors that pull to host every generation (and `Flex` guarantees bit-exact replay determinism).
+Both programs run on `Device::flex()` by design: `frozen_lake_planner` uses no tensors, and `inverted_pendulum_mpc` spends nearly all wall-clock time stepping Rapier3D physics on CPU while CMA-ES evolves small $[20, 12]$ tensors that pull to host every generation (and `Flex` guarantees bit-exact replay determinism).
 
 ## Next
 

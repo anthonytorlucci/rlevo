@@ -35,11 +35,12 @@ const NUM_EPISODES: usize = 5;
 /// Top-level seed fanning out to per-episode and per-step streams.
 const BASE_SEED: u64 = 2026;
 
-/// Receding-horizon MPC parameters (tuned on Flex CPU for `max_steps = 1000`).
+/// Receding-horizon MPC parameters (calibrated on Flex CPU across 20 seeds
+/// for `max_steps = 1000`).
 const HORIZON: usize = 12;
-const POP_SIZE: usize = 14;
-const GENERATIONS_PER_STEP: usize = 4;
-const INITIAL_SIGMA: f32 = 0.3;
+const POP_SIZE: usize = 20;
+const GENERATIONS_PER_STEP: usize = 6;
+const INITIAL_SIGMA: f32 = 0.25;
 /// Action limit matching `InvertedPendulumConfig::default().action_clip = [-3.0, 3.0]`.
 const ACTION_LIMIT: f32 = 3.0;
 

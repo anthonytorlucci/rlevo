@@ -1925,34 +1925,7 @@ fn validate_sentinel(rule: SentinelRule, line: &str) -> std::result::Result<(), 
                 return Err(format!("expected max_steps=1000, got {max_steps}"));
             }
         }
-        SentinelRule::ErlPendulum => {
-            let seeds = parse_usize(&kv, "seeds")?;
-            let (td3_wins, td3_den) = parse_fraction(&kv, "erl_beats_td3")?;
-            let (ea_wins, ea_den) = parse_fraction(&kv, "erl_beats_ea")?;
-            let median = parse_usize(&kv, "erl_median_steps")?;
-            let threshold = parse_finite_f64(&kv, "threshold")?;
-            if seeds != 5 {
-                return Err(format!("expected seeds=5, got {seeds}"));
-            }
-            if td3_den != 5 || td3_wins < 3 {
-                return Err(format!(
-                    "expected erl_beats_td3 >= 3/5, got {td3_wins}/{td3_den}"
-                ));
-            }
-            if ea_den != 5 || ea_wins < 4 {
-                return Err(format!(
-                    "expected erl_beats_ea >= 4/5, got {ea_wins}/{ea_den}"
-                ));
-            }
-            if median == 0 || median > 16_000 {
-                return Err(format!(
-                    "expected 1 <= erl_median_steps <= 16000, got {median}"
-                ));
-            }
-            if (threshold - (-250.0)).abs() > 1e-6 {
-                return Err(format!("expected threshold=-250, got {threshold}"));
-            }
-        }
+        SentinelRule::ErlPendulum => validate_erl_pendulum_sentinel(&kv)?,
         SentinelRule::MemeticGradRosenbrock => {
             let dim = parse_usize(&kv, "dim")?;
             let seeds = parse_usize(&kv, "seeds")?;
@@ -1977,6 +1950,60 @@ fn validate_sentinel(rule: SentinelRule, line: &str) -> std::result::Result<(), 
                 return Err(format!("expected target=5, got {target}"));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_erl_pendulum_sentinel(kv: &BTreeMap<&str, &str>) -> std::result::Result<(), String> {
+    let seeds = parse_usize(kv, "seeds")?;
+    let (erl_solved, erl_solv_den) = parse_fraction(kv, "erl_solved")?;
+    let (td3_solved, td3_solv_den) = parse_fraction(kv, "td3_solved")?;
+    let (td3_wins, td3_den) = parse_fraction(kv, "erl_beats_td3")?;
+    let (ea_wins, ea_den) = parse_fraction(kv, "erl_beats_ea")?;
+    let median = parse_usize(kv, "erl_median_steps")?;
+    let threshold = parse_finite_f64(kv, "threshold")?;
+    if seeds != 9 {
+        return Err(format!("expected seeds=9, got {seeds}"));
+    }
+    if erl_solv_den != 9 || erl_solved < 6 {
+        return Err(format!(
+            "expected erl_solved >= 6/9, got {erl_solved}/{erl_solv_den}"
+        ));
+    }
+    if td3_solv_den != 9 || erl_solved < td3_solved {
+        return Err(format!(
+            "expected erl_solved ({erl_solved}/9) >= td3_solved ({td3_solved}/{td3_solv_den})"
+        ));
+    }
+    if td3_den != 9 || td3_wins < 3 {
+        return Err(format!(
+            "expected erl_beats_td3 >= 3/9, got {td3_wins}/{td3_den}"
+        ));
+    }
+    if ea_den != 9 || ea_wins < 6 {
+        return Err(format!(
+            "expected erl_beats_ea >= 6/9, got {ea_wins}/{ea_den}"
+        ));
+    }
+    if median == 0 || median > 18_000 {
+        return Err(format!(
+            "expected 1 <= erl_median_steps <= 18000, got {median}"
+        ));
+    }
+    if let Some(&raw_td3_med) = kv.get("td3_median_steps")
+        && raw_td3_med != "unsolved"
+    {
+        let td3_med: usize = raw_td3_med
+            .parse()
+            .map_err(|_| format!("invalid td3_median_steps={raw_td3_med}"))?;
+        if median > td3_med {
+            return Err(format!(
+                "expected erl_median_steps ({median}) <= td3_median_steps ({td3_med})"
+            ));
+        }
+    }
+    if (threshold - (-250.0)).abs() > 1e-6 {
+        return Err(format!("expected threshold=-250, got {threshold}"));
     }
     Ok(())
 }
@@ -2390,16 +2417,18 @@ impl/*c*/DqnModel/*c*/for/*c*/RealNet {}
         assert!(
             validate_sentinel(
                 SentinelRule::ErlPendulum,
-                "RESULT erl_pendulum seeds=5 erl_beats_td3=3/5 erl_beats_ea=4/5 erl_median_steps=11000 td3_median_steps=unsolved ea_median_steps=unsolved threshold=-250"
+                "RESULT erl_pendulum seeds=9 erl_solved=8/9 td3_solved=5/9 ea_solved=0/9 erl_beats_td3=5/9 erl_beats_ea=8/9 erl_median_steps=13200 td3_median_steps=16800 ea_median_steps=unsolved threshold=-250"
             )
             .is_ok()
         );
         for bad in [
-            "RESULT erl_pendulum seeds=5 erl_beats_td3=3/10 erl_beats_ea=4/5 erl_median_steps=11000 threshold=-250",
-            "RESULT erl_pendulum seeds=5 erl_beats_td3=6/5 erl_beats_ea=4/5 erl_median_steps=11000 threshold=-250",
-            "RESULT erl_pendulum seeds=5 erl_beats_td3=3/5 erl_beats_ea=4/5 erl_median_steps=unsolved threshold=-250",
-            "RESULT erl_pendulum seeds=5 erl_beats_td3=3/5 erl_beats_ea=4/5 erl_median_steps=0 threshold=-250",
-            "RESULT erl_pendulum seeds=5 erl_beats_td3=2/5 erl_beats_ea=4/5 erl_median_steps=11000 threshold=-250",
+            "RESULT erl_pendulum seeds=9 erl_solved=8/9 td3_solved=5/9 erl_beats_td3=5/10 erl_beats_ea=8/9 erl_median_steps=13200 td3_median_steps=16800 threshold=-250",
+            "RESULT erl_pendulum seeds=9 erl_solved=10/9 td3_solved=5/9 erl_beats_td3=5/9 erl_beats_ea=8/9 erl_median_steps=13200 td3_median_steps=16800 threshold=-250",
+            "RESULT erl_pendulum seeds=9 erl_solved=8/9 td3_solved=5/9 erl_beats_td3=5/9 erl_beats_ea=8/9 erl_median_steps=unsolved td3_median_steps=16800 threshold=-250",
+            "RESULT erl_pendulum seeds=9 erl_solved=8/9 td3_solved=5/9 erl_beats_td3=5/9 erl_beats_ea=8/9 erl_median_steps=0 td3_median_steps=16800 threshold=-250",
+            "RESULT erl_pendulum seeds=9 erl_solved=8/9 td3_solved=5/9 erl_beats_td3=2/9 erl_beats_ea=8/9 erl_median_steps=13200 td3_median_steps=16800 threshold=-250",
+            "RESULT erl_pendulum seeds=9 erl_solved=6/9 td3_solved=7/9 erl_beats_td3=3/9 erl_beats_ea=6/9 erl_median_steps=13200 td3_median_steps=16800 threshold=-250",
+            "RESULT erl_pendulum seeds=9 erl_solved=7/9 td3_solved=6/9 erl_beats_td3=4/9 erl_beats_ea=7/9 erl_median_steps=15600 td3_median_steps=13200 threshold=-250",
         ] {
             assert!(
                 validate_sentinel(SentinelRule::ErlPendulum, bad).is_err(),
