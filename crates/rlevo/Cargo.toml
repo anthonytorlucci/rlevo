@@ -208,6 +208,16 @@ name = "inverted_pendulum_mpc"
 path = "examples/planning/inverted_pendulum_mpc.rs"
 required-features = ["locomotion"]
 
+# Examples — evolutionary RL and gradient-assisted memetic optimization (E13).
+# Consumer-copyable: import only `rlevo::*` and `std::*`.
+[[example]]
+name = "erl_pendulum"
+path = "examples/hybrid/erl_pendulum.rs"
+
+[[example]]
+name = "memetic_grad_rosenbrock"
+path = "examples/hybrid/memetic_grad_rosenbrock.rs"
+
 # Random-baseline-vs-learned benches. Each prints a reward/success quality
 # comparison, then times per-step rollout throughput for both policies.
 # Every agent's network is one of the RL crate's defaults.
@@ -258,6 +268,10 @@ path = "tests/dqn_integration.rs"
 name = "e6_planning_and_mpc"
 path = "tests/e6_planning_and_mpc.rs"
 required-features = ["locomotion"]
+
+[[test]]
+name = "e13_erl_and_memetic_grad"
+path = "tests/e13_erl_and_memetic_grad.rs"
 
 [[test]]
 name = "evaluator_smoke"
