@@ -11,6 +11,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`learner-examples` outside-in probe (`xtask`; ADR 0094):**
+  - Registered `learner-examples` in `PROBES` (`xtask/src/commands/probe/mod.rs`),
+    dynamically scheduled in parallel by `.github/workflows/crate-tests.yml`
+    via `cargo xtask probe --list`.
+  - Extended `listing::check_versions` to verify every `docs/examples/*.md`
+    chapter's `rlevo` version pin matches the checkout's release (ignoring any
+    directory `README.md`), and populated `Workspace::rlevo_examples` from the
+    single existing `cargo metadata` pass.
+  - Added pre-stage chapter, manifest/source-hygiene, and ADR 0094
+    hand-rolled-model rule checks, followed by single-stage shared-`target_dir`
+    `--release` builds and parsed `RESULT` sentinel verification of E6
+    (`frozen_lake_planner`, `inverted_pendulum_mpc`) and E13 (`erl_pendulum`,
+    `memetic_grad_rosenbrock`) copied byte-for-byte unedited as `src/main.rs`.
+  - Added `xtask/probes/learner-examples/{Cargo.toml.template,README.md}` and a
+    top-level `xtask/probes/README.md` probe taxonomy index.
 - **E13 hybrid ERL and gradient-assisted memetic examples & chapter**
   (`rlevo`; ADR 0120, ADR 0016, ADR 0119):
   - Added standalone consumer-copyable example `erl_pendulum`

@@ -725,7 +725,7 @@ fn record_built(outcomes: &mut Outcomes, level: &Level) {
 }
 
 /// Step 2: the crates an author adds by hand beyond the ones `allowed` names.
-fn hand_added(resolved: &Resolved, allowed: &[&str]) -> Outcome {
+pub(super) fn hand_added(resolved: &Resolved, allowed: &[&str]) -> Outcome {
     if !resolved.direct.contains(ASKED_FOR) {
         return Outcome::Fail(format!("the probe does not depend on {ASKED_FOR}"));
     }
@@ -867,7 +867,7 @@ fn test_outcome(ok: bool, stdout: &str, stderr: &str) -> Outcome {
 }
 
 /// The first line of `stderr` that starts with `error`, or `otherwise`.
-fn first_error_line(stderr: &str, otherwise: &str) -> String {
+pub(super) fn first_error_line(stderr: &str, otherwise: &str) -> String {
     stderr
         .lines()
         .find(|line| line.starts_with("error"))
@@ -898,7 +898,7 @@ fn build(
 
 /// The first error in `cargo build --message-format=json` output: its code,
 /// when it has one, and the first line of its message.
-fn first_error(messages: &str) -> Option<String> {
+pub(super) fn first_error(messages: &str) -> Option<String> {
     messages
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -974,7 +974,7 @@ fn find_test_executable(messages: &str, name: &str) -> Option<PathBuf> {
 /// beside the probe, which a kept run keeps. The process is killed at
 /// [`RUN_LIMIT`]: a defect in a probe must fail the run, and a hang reads as
 /// flake. The exit status is `None` when it was killed.
-fn run_process(
+pub(super) fn run_process(
     executable: &Path,
     args: &[&str],
     probe_dir: &Path,
@@ -1019,7 +1019,7 @@ fn run_process(
 }
 
 /// How the binary ended, in words.
-fn describe(ended: Option<ExitStatus>) -> String {
+pub(super) fn describe(ended: Option<ExitStatus>) -> String {
     ended.map_or_else(
         || format!("it was killed after {} s", RUN_LIMIT.as_secs()),
         |status| format!("it exited with {status}"),

@@ -28,6 +28,17 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tracel_xtask::prelude::*;
 
+/// An `[[example]]` target declared by the `rlevo` umbrella crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExampleTarget {
+    /// Cargo target name (`--example <name>`).
+    pub name: String,
+    /// Absolute source path reported by `cargo metadata`.
+    pub src_path: PathBuf,
+    /// Sorted `required-features` declared on the `[[example]]` entry.
+    pub required_features: Vec<String>,
+}
+
 /// What a probe needs to know about the checkout it is run from.
 #[derive(Debug)]
 pub struct Workspace {
@@ -46,6 +57,8 @@ pub struct Workspace {
     /// share the umbrella's; a crate on its own release line (`rlevo-rerun`)
     /// does not.
     pub published: Vec<(String, String)>,
+    /// `[[example]]` targets declared in `crates/rlevo/Cargo.toml`.
+    pub rlevo_examples: Vec<ExampleTarget>,
 }
 
 impl Workspace {
@@ -211,6 +224,7 @@ pub fn workspace() -> Result<Workspace> {
     let mut rerun_version = None;
     let mut unpublished = Vec::new();
     let mut published = Vec::new();
+    let mut rlevo_examples = Vec::new();
     for package in json["packages"].as_array().into_iter().flatten() {
         let name = package["name"].as_str().unwrap_or_default().to_string();
         // `publish = false` is reported as an empty registry list.
@@ -219,6 +233,28 @@ pub fn workspace() -> Result<Workspace> {
             .is_some_and(std::vec::Vec::is_empty);
         if name == "rlevo" {
             version = package["version"].as_str().map(str::to_string);
+            for target in package["targets"].as_array().into_iter().flatten() {
+                let is_example = target["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|k| k == "example"));
+                if !is_example {
+                    continue;
+                }
+                let target_name = target["name"].as_str().unwrap_or_default().to_string();
+                let src_path = PathBuf::from(target["src_path"].as_str().unwrap_or_default());
+                let mut required_features: Vec<String> = target["required-features"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|feat| feat.as_str().map(str::to_string))
+                    .collect();
+                required_features.sort();
+                rlevo_examples.push(ExampleTarget {
+                    name: target_name,
+                    src_path,
+                    required_features,
+                });
+            }
         }
         if name == "rlevo-rerun" {
             rerun_sink_version = package["version"].as_str().map(str::to_string);
@@ -245,6 +281,7 @@ pub fn workspace() -> Result<Workspace> {
         rerun_version: rerun_version.context("`rlevo-rerun` has no normal `rerun` dependency")?,
         unpublished,
         published,
+        rlevo_examples,
     })
 }
 

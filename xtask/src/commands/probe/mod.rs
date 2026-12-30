@@ -13,13 +13,16 @@
 //! the package compiles.
 //!
 //! [`PROBES`] is the source of truth, and `--list` prints it for the workflow
-//! matrix, as the test tiers do. There are four kinds:
+//! matrix, as the test tiers do. There are five kinds:
 //!
 //! - **A walk** ([`walk`]) is a numbered path one persona takes. A step that
 //!   fails names the defect: `BYOE-1/thermostat fails at step 3 of 6`.
 //! - **A listing** ([`listing`]) is a walk whose code is a listing in the
 //!   documentation, copied as written: what a learner pastes into a new
 //!   crate.
+//! - **Examples** ([`examples`]) validates the release-gating chapters under
+//!   `docs/examples/` and their `.rs` programs, staging once and building/running
+//!   every unedited example in `--release` with a shared `target_dir`.
 //! - **A template** ([`template`]) is a walk whose code is a seam of the
 //!   `rlevo-algo` template, rendered as `cargo generate` renders it: the
 //!   crate an author starts from, built, linted, tested and run.
@@ -103,6 +106,7 @@
 //! RLEVO_PROBE_SCRATCH=~/scratch cargo xtask probe consumer-umbrella
 //! ```
 
+mod examples;
 mod listing;
 mod measure;
 mod stage;
@@ -150,6 +154,9 @@ enum Kind {
         walk: &'static walk::Walk,
         listing: &'static listing::Listing,
     },
+    /// The consumer-copyable example chapters under `docs/examples/` and their
+    /// `--release` outside-in builds and sentinel runs sharing one `target_dir`.
+    Examples,
     /// The seam `templates/rlevo-algo/<seam>/`, rendered and walked. Its run
     /// passes when it exits zero having printed a line that starts with
     /// `sentinel`: the last row of its table.
@@ -180,8 +187,9 @@ const TEMPLATE_NOTE: &str = "the seam is rendered by xtask, not by cargo-generat
                              generate once per seam";
 
 /// What a green Learner-1 walk does not yet show.
-const LEARNER1_NOTE: &str = "Learner-1 copies the README's Quick Start alone: the umbrella's \
-                             examples are not copied until each builds with rlevo alone";
+const LEARNER1_NOTE: &str = "Learner-1 copies the README's Quick Start alone; E6 and E13 examples \
+                             are walked by learner-examples, while legacy showcase and harness \
+                             examples stay outside until each builds with rlevo alone";
 
 /// The probes. Keep in step with `xtask/probes/`:
 /// `assert_probes_are_registered` enforces it.
@@ -241,8 +249,9 @@ const PROBES: &[Probe] = &[
         },
         note: None,
     },
-    // A learner: the README's Quick Start, pasted into a new crate. The
-    // README's and the crate docs' `rlevo` lines must name this release.
+    // A learner: the README's Quick Start, pasted into a new crate. Every
+    // `rlevo` line in the README, crate docs, `docs/examples/*.md`, and
+    // template manifests must name this release.
     Probe {
         name: "learner-1",
         title: "Learner-1",
@@ -251,6 +260,15 @@ const PROBES: &[Probe] = &[
             listing: &listing::QUICK_START,
         },
         note: Some(LEARNER1_NOTE),
+    },
+    // A learner running the release-gating example chapters (`docs/examples/`):
+    // chapter structure, manifest & ADR 0094 model checks, then shared-target
+    // `--release` builds and sentinel verification of E6 & E13 copied unedited.
+    Probe {
+        name: "learner-examples",
+        title: "Learner-examples",
+        kind: Kind::Examples,
+        note: None,
     },
     // The `rlevo-algo` template: the crate `cargo generate` gives an author,
     // one row per seam. The sentinel is the start of the table's last row.
@@ -520,10 +538,16 @@ fn attempt(
     templates: &Path,
     run_dir: &Path,
 ) -> Result<Report> {
-    // A listing or a template that cannot be copied, or that names another
-    // release, is known before anything is packaged.
-    if matches!(probe.kind, Kind::Listing { .. } | Kind::Template { .. }) {
+    // A listing, example chapter, or template that cannot be copied, or that
+    // names another release, is known before anything is packaged.
+    if matches!(
+        probe.kind,
+        Kind::Listing { .. } | Kind::Examples | Kind::Template { .. }
+    ) {
         listing::check_versions(&workspace.root, &workspace.version)?;
+    }
+    if matches!(probe.kind, Kind::Examples) {
+        return examples::run(workspace, &templates.join(probe.name), run_dir);
     }
     let copied = match &probe.kind {
         Kind::Listing { listing, .. } => Some(listing::read(&workspace.root, listing)?),
@@ -595,6 +619,7 @@ fn attempt(
         Kind::Walk { walk, contract } => (*walk, *contract, None),
         Kind::Listing { walk, listing } => (*walk, None, Some(listing.sentinel)),
         Kind::Template { sentinel, .. } => (&walk::TEMPLATE, None, Some(*sentinel)),
+        Kind::Examples => unreachable!("Kind::Examples returns before shared staging"),
     };
     let mut outcomes = walk::run(
         walk,
@@ -843,7 +868,7 @@ mod tests {
             let walk = match &probe.kind {
                 Kind::Walk { walk, .. } | Kind::Listing { walk, .. } => *walk,
                 Kind::Template { .. } => &walk::TEMPLATE,
-                Kind::Measurement { .. } => continue,
+                Kind::Measurement { .. } | Kind::Examples => continue,
             };
             let labels: Vec<&str> = walk.steps.iter().map(|step| step.label).collect();
             assert_eq!(labels[..2], ["scaffold", "add-deps"], "{}", probe.name);
