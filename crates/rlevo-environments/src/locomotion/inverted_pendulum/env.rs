@@ -1,7 +1,7 @@
 //! `InvertedPendulum` environment implementation.
 
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rapier3d::prelude::*;
 use rlevo_core::config::{ConfigError, Validate};
 use rlevo_core::environment::{
@@ -9,6 +9,7 @@ use rlevo_core::environment::{
 };
 use rlevo_core::reward::ScalarReward;
 
+use crate::locomotion::backend::rapier3d::Rapier3DSnapshot;
 use crate::locomotion::backend::{Rapier3DBackend, Rapier3DWorld};
 use crate::locomotion::common::wrap_to_pi;
 use rlevo_core::episode::EpisodeGuard;
@@ -21,6 +22,30 @@ use super::state::InvertedPendulumState;
 /// Reward-component metadata key: `+1` if alive at this step, `0` otherwise.
 pub const METADATA_KEY_ALIVE: &str = "alive";
 
+/// Opaque simulation checkpoint for [`InvertedPendulum`] (ADR 0090 Decision 6).
+///
+/// Captures the full simulation state needed for deterministic branching and
+/// receding-horizon planning (such as evolutionary MPC): every stateful
+/// `Rapier3D` arena, body and joint handles, the cached observation, the
+/// environment configuration, the episode step counter, the [`EpisodeGuard`],
+/// and the persistent RNG stream.
+///
+/// Obtain a snapshot with [`InvertedPendulum::checkpoint`] and restore it with
+/// [`InvertedPendulum::rewind`]. Because the configuration and body handles
+/// travel inside the snapshot, rewinding is sound both on the original
+/// environment (even across `reset()` calls or after episode termination) and
+/// on a separate scratch [`InvertedPendulum`] instance used for candidate
+/// rollouts.
+#[derive(Debug, Clone)]
+pub struct PhysicsSnapshot {
+    world: Rapier3DSnapshot,
+    state: InvertedPendulumState,
+    config: InvertedPendulumConfig,
+    steps: usize,
+    guard: EpisodeGuard,
+    rng_key: [u8; 32],
+}
+
 /// `InvertedPendulum` — cart-pole balance in 3D, with the cart restricted to
 /// the world-x axis and the pole free to rotate about the world-y axis.
 ///
@@ -31,7 +56,12 @@ pub struct InvertedPendulum {
     world: Rapier3DWorld,
     state: InvertedPendulumState,
     config: InvertedPendulumConfig,
-    rng: StdRng,
+    /// Persistent 256-bit key ratcheted by `StdRng` on every `reset()`.
+    ///
+    /// `rand` 0.10 removed `Clone` from `StdRng`; keeping the 32-byte key
+    /// explicit preserves full `StdRng` quality across resets while allowing
+    /// [`PhysicsSnapshot`] to clone and restore the exact stream state.
+    rng_key: [u8; 32],
     steps: usize,
     /// Rejects a `step()` taken after the pole fell (or the episode was
     /// truncated). Neither status is a latch the physics enforces: the
@@ -55,11 +85,13 @@ impl InvertedPendulum {
         config.validate()?;
         let mut rng = StdRng::seed_from_u64(config.seed);
         let (world, state) = Self::build_world(&config, &mut rng);
+        let mut rng_key = [0u8; 32];
+        rng.fill_bytes(&mut rng_key);
         Ok(Self {
             world,
             state,
             config,
-            rng,
+            rng_key,
             steps: 0,
             guard: EpisodeGuard::new(),
         })
@@ -83,8 +115,45 @@ impl InvertedPendulum {
         &mut self,
         seed: u64,
     ) -> Result<Snapshot<InvertedPendulumObservation>, EnvironmentError> {
-        self.rng = StdRng::seed_from_u64(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
+        rng.fill_bytes(&mut self.rng_key);
         self.reset()
+    }
+
+    /// Captures a complete, self-contained [`PhysicsSnapshot`] of the
+    /// environment's current physics world, handles, configuration, step
+    /// counter, [`EpisodeGuard`], and RNG stream (ADR 0090 Decision 6).
+    ///
+    /// Pass the returned snapshot to [`rewind`](Self::rewind) on this instance
+    /// (or on a scratch [`InvertedPendulum`] used for model-based rollouts) to
+    /// resume bit-identically from this exact state.
+    #[must_use]
+    pub fn checkpoint(&self) -> PhysicsSnapshot {
+        PhysicsSnapshot {
+            world: self.world.snapshot(),
+            state: self.state.clone(),
+            config: self.config.clone(),
+            steps: self.steps,
+            guard: self.guard,
+            rng_key: self.rng_key,
+        }
+    }
+
+    /// Restores the environment to a previously captured [`PhysicsSnapshot`]
+    /// (ADR 0090 Decision 6).
+    ///
+    /// Restores every stateful `Rapier3D` arena (resetting pipeline scratch
+    /// buffers), body/joint handles and `last_obs`, configuration, `steps`,
+    /// [`EpisodeGuard`], and the persistent RNG stream. Subsequent `step()`,
+    /// `scene()`, and `reset()` calls match the checkpointed trajectory
+    /// bit-for-bit.
+    pub fn rewind(&mut self, snapshot: &PhysicsSnapshot) {
+        self.world.restore(&snapshot.world);
+        self.state = snapshot.state.clone();
+        self.config = snapshot.config.clone();
+        self.steps = snapshot.steps;
+        self.guard = snapshot.guard;
+        self.rng_key = snapshot.rng_key;
     }
 
     // Justified: paired per-joint initial values differ only by joint index.
@@ -282,7 +351,9 @@ impl Environment for InvertedPendulum {
     /// This implementation is currently infallible, but returns `Result` for
     /// trait conformance.
     fn reset(&mut self) -> Result<Snapshot<InvertedPendulumObservation>, EnvironmentError> {
-        let (world, mut state) = Self::build_world(&self.config, &mut self.rng);
+        let mut rng = StdRng::from_seed(self.rng_key);
+        let (world, mut state) = Self::build_world(&self.config, &mut rng);
+        rng.fill_bytes(&mut self.rng_key);
         self.world = world;
         state.last_obs = InvertedPendulumObservation::default();
         self.state = state;
@@ -1041,6 +1112,293 @@ mod tests {
                 "`{handle}` stale: the panic must name the invariant, got {message:?}"
             );
         }
+    }
+
+    // ── PhysicsSnapshot checkpoint / rewind (ADR 0090 Decision 6) ─────────────
+
+    #[test]
+    fn test_inverted_pendulum_checkpoint_rewind_is_bit_identical_after_branching() {
+        let mut env = InvertedPendulum::with_config(InvertedPendulumConfig {
+            seed: 42,
+            ..Default::default()
+        })
+        .expect("valid config");
+        env.reset().expect("reset");
+        for &a in &[0.4, -0.2, 0.1, 0.3, -0.5] {
+            env.step(InvertedPendulumAction::new(a)).expect("step");
+        }
+        let cp = env.checkpoint();
+        assert!(
+            format!("{cp:?}").contains("PhysicsSnapshot"),
+            "PhysicsSnapshot Debug formatting must succeed"
+        );
+
+        let branch_a_actions = [1.2, -0.8, 0.5, 0.9, -1.1, 0.2, -0.4, 0.7];
+        let mut branch_a = Vec::with_capacity(branch_a_actions.len());
+        for &a in &branch_a_actions {
+            let snap = env.step(InvertedPendulumAction::new(a)).expect("branch A");
+            branch_a.push((snap.observation, snap.reward, snap.status));
+        }
+
+        // Rewind and explore a diverging branch B.
+        env.rewind(&cp);
+        let mut last_b = None;
+        for &a in &[-2.5, -2.5, -2.5, 2.5, 2.5] {
+            let snap = env.step(InvertedPendulumAction::new(a)).expect("branch B");
+            last_b = Some(snap.observation);
+        }
+        assert_ne!(
+            last_b.unwrap(),
+            branch_a[4].0,
+            "divergent action sequence must diverge from branch A"
+        );
+
+        // Rewind again and replay branch A: every observation, reward, and status must match bit-for-bit.
+        env.rewind(&cp);
+        for (i, (&a, expected)) in branch_a_actions.iter().zip(branch_a.iter()).enumerate() {
+            let snap = env.step(InvertedPendulumAction::new(a)).expect("replay A");
+            assert_eq!(
+                (snap.observation, snap.reward, snap.status),
+                *expected,
+                "step {i} after rewind must match original branch A bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inverted_pendulum_rewind_after_terminated_and_truncated_reopens_guard() {
+        // Terminated case.
+        let mut env = InvertedPendulum::with_config(terminating_cfg()).expect("valid config");
+        env.reset().expect("reset");
+        let cp_running = env.checkpoint();
+        let steps_before = env.steps;
+        let obs_before = env.state.last_obs;
+
+        let terminal = drive_to_pole_fall(&mut env);
+        assert!(terminal.status.is_terminated());
+        assert!(env.step(InvertedPendulumAction::new(0.0)).is_err());
+
+        env.rewind(&cp_running);
+        assert_eq!(env.steps, steps_before, "rewind must restore steps");
+        assert_eq!(
+            env.state.last_obs, obs_before,
+            "rewind must restore last_obs"
+        );
+        assert_eq!(
+            env.guard.status(),
+            EpisodeStatus::Running,
+            "rewind to Running snapshot must reopen EpisodeGuard after Terminated"
+        );
+        let resumed = env
+            .step(InvertedPendulumAction::new(0.0))
+            .expect("rewound env must accept step again");
+        assert_eq!(resumed.status, EpisodeStatus::Running);
+
+        // Truncated case.
+        let mut trunc_env = InvertedPendulum::with_config(InvertedPendulumConfig {
+            max_steps: 4,
+            termination: TerminationMode::Never,
+            reset_noise_scale: 0.0,
+            ..Default::default()
+        })
+        .expect("valid config");
+        trunc_env.reset().expect("reset");
+        trunc_env
+            .step(InvertedPendulumAction::new(0.1))
+            .expect("step 1");
+        let cp_mid = trunc_env.checkpoint();
+        for _ in 0..3 {
+            let _ = trunc_env
+                .step(InvertedPendulumAction::new(0.1))
+                .expect("step");
+        }
+        assert_eq!(trunc_env.guard.status(), EpisodeStatus::Truncated);
+        assert!(trunc_env.step(InvertedPendulumAction::new(0.0)).is_err());
+
+        trunc_env.rewind(&cp_mid);
+        assert_eq!(
+            trunc_env.steps, 1,
+            "rewind must restore pre-truncation step count"
+        );
+        assert_eq!(
+            trunc_env.guard.status(),
+            EpisodeStatus::Running,
+            "rewind to Running snapshot must reopen EpisodeGuard after Truncated"
+        );
+        let step2 = trunc_env
+            .step(InvertedPendulumAction::new(0.1))
+            .expect("rewound env must step past prior truncation");
+        assert_eq!(step2.status, EpisodeStatus::Running);
+    }
+
+    #[test]
+    fn test_inverted_pendulum_rewind_to_done_snapshot_recloses_guard() {
+        // Terminated snapshot re-closes a Running (post-reset) environment.
+        let mut env = InvertedPendulum::with_config(terminating_cfg()).expect("valid config");
+        let term_snap = drive_to_pole_fall(&mut env);
+        assert_eq!(term_snap.status, EpisodeStatus::Terminated);
+        let cp_terminated = env.checkpoint();
+
+        env.reset().expect("reset reopens guard");
+        assert_eq!(env.guard.status(), EpisodeStatus::Running);
+
+        env.rewind(&cp_terminated);
+        let err = env
+            .step(InvertedPendulumAction::new(0.0))
+            .expect_err("rewinding to a Terminated snapshot must re-close EpisodeGuard");
+        assert!(
+            matches!(
+                err,
+                EnvironmentError::StepAfterEpisodeEnd {
+                    status: EpisodeStatus::Terminated
+                }
+            ),
+            "expected StepAfterEpisodeEnd(Terminated), got {err:?}"
+        );
+
+        // Truncated snapshot re-closes a Running (post-reset) environment.
+        let mut trunc_env = InvertedPendulum::with_config(InvertedPendulumConfig {
+            max_steps: 3,
+            termination: TerminationMode::Never,
+            reset_noise_scale: 0.0,
+            ..Default::default()
+        })
+        .expect("valid config");
+        trunc_env.reset().expect("reset");
+        let mut last_status = EpisodeStatus::Running;
+        for _ in 0..3 {
+            last_status = trunc_env
+                .step(InvertedPendulumAction::new(0.0))
+                .expect("step")
+                .status;
+        }
+        assert_eq!(last_status, EpisodeStatus::Truncated);
+        let cp_truncated = trunc_env.checkpoint();
+
+        trunc_env.reset().expect("reset reopens guard");
+        assert_eq!(trunc_env.guard.status(), EpisodeStatus::Running);
+
+        trunc_env.rewind(&cp_truncated);
+        let err = trunc_env
+            .step(InvertedPendulumAction::new(0.0))
+            .expect_err("rewinding to a Truncated snapshot must re-close EpisodeGuard");
+        assert!(
+            matches!(
+                err,
+                EnvironmentError::StepAfterEpisodeEnd {
+                    status: EpisodeStatus::Truncated
+                }
+            ),
+            "expected StepAfterEpisodeEnd(Truncated), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_inverted_pendulum_rewind_restores_rng_and_handles_across_reset() {
+        let mut env = InvertedPendulum::with_config(InvertedPendulumConfig {
+            seed: 77,
+            ..Default::default()
+        })
+        .expect("valid config");
+        env.reset().expect("reset 1");
+        env.step(InvertedPendulumAction::new(0.6)).expect("step 1");
+        let cp = env.checkpoint();
+
+        // Capture reference continuation and reference next reset.
+        let ref_step = env
+            .step(InvertedPendulumAction::new(-0.4))
+            .expect("ref step");
+        let ref_reset_obs = env.reset().expect("ref reset").observation;
+
+        // Mutate RNG and rebuild the world several times via resets.
+        for _ in 0..3 {
+            env.reset().expect("extra reset");
+        }
+
+        // Rewind across those resets: body/joint handles and RNG must both match bit-for-bit.
+        env.rewind(&cp);
+        let replayed_step = env
+            .step(InvertedPendulumAction::new(-0.4))
+            .expect("step after rewind across reset");
+        assert_eq!(
+            replayed_step.observation, ref_step.observation,
+            "checkpoint -> reset -> rewind must reproduce trajectory bit-for-bit"
+        );
+        let replayed_reset_obs = env.reset().expect("replayed reset").observation;
+        assert_eq!(
+            replayed_reset_obs, ref_reset_obs,
+            "rewind must restore the persistent RNG stream so next reset matches bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn test_inverted_pendulum_cross_instance_and_cross_config_rewind_coherence() {
+        use rlevo_core::render::SceneSource;
+
+        let cfg_a = InvertedPendulumConfig {
+            seed: 11,
+            gear: Gear::new([120.0]),
+            pole_length: 0.8,
+            max_steps: 50,
+            ..Default::default()
+        };
+        let cfg_b = InvertedPendulumConfig {
+            seed: 99,
+            gear: Gear::new([40.0]),
+            pole_length: 0.4,
+            max_steps: 10,
+            ..Default::default()
+        };
+
+        let mut live = InvertedPendulum::with_config(cfg_a.clone()).expect("valid cfg_a");
+        live.reset().expect("reset live");
+        for &a in &[0.3, -0.5, 0.2] {
+            live.step(InvertedPendulumAction::new(a))
+                .expect("step live");
+        }
+        let cp = live.checkpoint();
+
+        // Matching-config scratch instance.
+        let mut scratch_same = InvertedPendulum::with_config(cfg_a).expect("valid cfg_a");
+        scratch_same.rewind(&cp);
+
+        // Distinct-config scratch instance: rewind must restore cfg_a coherently too.
+        let mut scratch_diff = InvertedPendulum::with_config(cfg_b).expect("valid cfg_b");
+        scratch_diff.rewind(&cp);
+
+        assert_eq!(
+            scratch_diff.config.max_steps, 50,
+            "cross-config rewind must restore snapshot config"
+        );
+        assert_eq!(
+            format!("{:?}", scratch_diff.scene()),
+            format!("{:?}", live.scene()),
+            "cross-config rewind must produce identical Scene geometry"
+        );
+
+        for &a in &[1.1, -0.7, 0.4, -0.9, 0.2] {
+            let live_snap = live
+                .step(InvertedPendulumAction::new(a))
+                .expect("live step");
+            let same_snap = scratch_same
+                .step(InvertedPendulumAction::new(a))
+                .expect("scratch_same step");
+            let diff_snap = scratch_diff
+                .step(InvertedPendulumAction::new(a))
+                .expect("scratch_diff step");
+            assert_eq!(same_snap.observation, live_snap.observation);
+            assert_eq!(diff_snap.observation, live_snap.observation);
+            assert_eq!(diff_snap.reward, live_snap.reward);
+            assert_eq!(diff_snap.status, live_snap.status);
+        }
+
+        // Subsequent reset() on scratch_diff must also draw identically to live under cfg_a.
+        let live_next = live.reset().expect("live reset");
+        let diff_next = scratch_diff.reset().expect("scratch_diff reset");
+        assert_eq!(
+            diff_next.observation, live_next.observation,
+            "post-rewind reset on cross-config instance must match live instance bit-for-bit"
+        );
     }
 }
 

@@ -197,6 +197,17 @@ path = "examples/harness/neuroevolution_vs_gradient.rs"
 name = "bipedal_course"
 path = "examples/harness/bipedal_course.rs"
 
+# Examples — model-based planning and evolutionary MPC (E6).
+# Consumer-copyable: import only `rlevo::*` and `std::*`.
+[[example]]
+name = "frozen_lake_planner"
+path = "examples/planning/frozen_lake_planner.rs"
+
+[[example]]
+name = "inverted_pendulum_mpc"
+path = "examples/planning/inverted_pendulum_mpc.rs"
+required-features = ["locomotion"]
+
 # Random-baseline-vs-learned benches. Each prints a reward/success quality
 # comparison, then times per-step rollout throughput for both policies.
 # Every agent's network is one of the RL crate's defaults.
@@ -242,6 +253,11 @@ path = "tests/ddpg_integration.rs"
 [[test]]
 name = "dqn_integration"
 path = "tests/dqn_integration.rs"
+
+[[test]]
+name = "e6_planning_and_mpc"
+path = "tests/e6_planning_and_mpc.rs"
+required-features = ["locomotion"]
 
 [[test]]
 name = "evaluator_smoke"

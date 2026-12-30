@@ -11,6 +11,31 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Sampling transition dynamics (`TransitionDynamics`), `InvertedPendulum`
+  `PhysicsSnapshot` checkpoint/rewind, and E6 planning/MPC examples**
+  (`rlevo-core`, `rlevo-environments`, `rlevo`; ADR 0090 Decision 6, ADR 0121):
+  - Added Burn-free `rlevo_core::dynamics::{TransitionDynamics, ModelStep}`
+    (re-exported at `rlevo::core::dynamics`): plain-data `ModelStep<S>`
+    (`next_state`, `reward: ScalarReward`, `status: EpisodeStatus`) with
+    `running`/`terminated`/`truncated` constructors, and object-safe
+    `TransitionDynamics<S, A>` exposing infallible
+    `step(&mut self, state, action, rng) -> ModelStep<S>` and pure
+    `reward(&self, state, action, next_state) -> ScalarReward`.
+  - Added opaque `rlevo_environments::locomotion::inverted_pendulum::PhysicsSnapshot`
+    with `InvertedPendulum::checkpoint(&self) -> PhysicsSnapshot` and
+    `InvertedPendulum::rewind(&mut self, &PhysicsSnapshot)`, cloning all nine
+    stateful `Rapier3DWorld` sets/parameters (resetting `PhysicsPipeline`
+    scratch buffers on restore) plus `InvertedPendulumState`,
+    `InvertedPendulumConfig`, `steps`, `EpisodeGuard`, and the ratcheted reset
+    RNG key for bit-identical branching and cross-instance MPC rollouts.
+  - Added standalone consumer-copyable examples
+    `frozen_lake_planner` (depth-limited lookahead `Agent` over
+    `TransitionDynamics`, optimal `+1.0` return in 6 steps) and
+    `inverted_pendulum_mpc` (`required-features = ["locomotion"]`, receding-horizon
+    warm-started CMA-ES MPC over `PhysicsSnapshot` achieving `1000.0` mean
+    return / `5/5` solved on Flex CPU), plus cross-crate integration tests in
+    `crates/rlevo/tests/e6_planning_and_mpc.rs` and the first `docs/examples/`
+    chapter in `docs/examples/planning_and_mpc.md`.
 - **Leading-axis observation frame stacking (`FrameStack<E, const K: usize>`)**
   (`rlevo-environments`; ADR 0122):
   - Added `rlevo_environments::wrappers::{FrameStack, FrameStackObservation, MAX_INNER_RANK}`

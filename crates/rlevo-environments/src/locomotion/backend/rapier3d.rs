@@ -18,6 +18,41 @@ use rapier3d::prelude::*;
 
 use super::{BackendError, Pose, Twist};
 
+/// Crate-internal snapshot of every stateful `Rapier3D` arena and solver
+/// parameter inside [`Rapier3DWorld`].
+///
+/// Rebuilding `PhysicsPipeline::new()` on [`Rapier3DWorld::restore`] resets
+/// transient scratch buffers while restoring every persistent solver state
+/// (bodies, colliders, joints, broad/narrow-phase manifolds, islands, and CCD
+/// state) bit-for-bit.
+#[derive(Clone)]
+pub(crate) struct Rapier3DSnapshot {
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulse_joints: ImpulseJointSet,
+    multibody_joints: MultibodyJointSet,
+    integration_parameters: IntegrationParameters,
+    broad_phase: BroadPhaseBvh,
+    narrow_phase: NarrowPhase,
+    islands: IslandManager,
+    ccd_solver: CCDSolver,
+    gravity: Vector,
+    frame_skip: u32,
+}
+
+impl std::fmt::Debug for Rapier3DSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rapier3DSnapshot")
+            .field("num_bodies", &self.bodies.len())
+            .field("num_colliders", &self.colliders.len())
+            .field("num_impulse_joints", &self.impulse_joints.len())
+            .field("gravity", &[self.gravity.x, self.gravity.y, self.gravity.z])
+            .field("dt", &self.integration_parameters.dt)
+            .field("frame_skip", &self.frame_skip)
+            .finish_non_exhaustive()
+    }
+}
+
 /// `Rapier3D` scene for one locomotion environment.
 ///
 /// Holds every set the rapier3d pipeline needs, plus env-level bookkeeping
@@ -150,6 +185,43 @@ impl Rapier3DWorld {
             body.reset_forces(false);
             body.reset_torques(false);
         }
+    }
+
+    /// Capture every stateful `Rapier3D` arena and parameter for deterministic
+    /// rewind.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> Rapier3DSnapshot {
+        Rapier3DSnapshot {
+            bodies: self.bodies.clone(),
+            colliders: self.colliders.clone(),
+            impulse_joints: self.impulse_joints.clone(),
+            multibody_joints: self.multibody_joints.clone(),
+            integration_parameters: self.integration_parameters,
+            broad_phase: self.broad_phase.clone(),
+            narrow_phase: self.narrow_phase.clone(),
+            islands: self.islands.clone(),
+            ccd_solver: self.ccd_solver.clone(),
+            gravity: self.gravity,
+            frame_skip: self.frame_skip,
+        }
+    }
+
+    /// Restore the world to a previously captured [`Rapier3DSnapshot`],
+    /// resetting `PhysicsPipeline` scratch buffers so subsequent steps match
+    /// the original trajectory bit-for-bit.
+    pub(crate) fn restore(&mut self, snap: &Rapier3DSnapshot) {
+        self.bodies = snap.bodies.clone();
+        self.colliders = snap.colliders.clone();
+        self.impulse_joints = snap.impulse_joints.clone();
+        self.multibody_joints = snap.multibody_joints.clone();
+        self.integration_parameters = snap.integration_parameters;
+        self.pipeline = PhysicsPipeline::new();
+        self.broad_phase = snap.broad_phase.clone();
+        self.narrow_phase = snap.narrow_phase.clone();
+        self.islands = snap.islands.clone();
+        self.ccd_solver = snap.ccd_solver.clone();
+        self.gravity = snap.gravity;
+        self.frame_skip = snap.frame_skip;
     }
 
     // ─── Insertion helpers (used by env skeleton builders) ───────────────────
@@ -1281,5 +1353,88 @@ mod tests {
     fn test_rapier3d_backend_contact_force_panics_on_a_handle_that_names_nothing() {
         let (world, _, stale) = world_and_stale_handle();
         let _ = Rapier3DBackend::contact_force(&world, stale);
+    }
+
+    #[test]
+    fn test_rapier3d_world_snapshot_restore_is_bit_identical_after_branching() {
+        let mut world = make_world();
+        // Start 0.1 m above the ground cuboid's top face (z = 0.5) so the ball
+        // establishes active ground contact before `snapshot()` is taken,
+        // exercising `NarrowPhase` manifolds and solver warm-start restoration.
+        let body = world.add_body(
+            RigidBodyBuilder::dynamic()
+                .translation(Vector::new(0.0, 0.0, 1.0))
+                .additional_mass(1.5),
+        );
+        world.add_collider(ColliderBuilder::ball(0.4), body);
+        world.add_ground_collider(ColliderBuilder::cuboid(10.0, 10.0, 0.5));
+
+        for _ in 0..20 {
+            world.step_once();
+        }
+        let contact_at_snap = Rapier3DBackend::contact_force(&world, body);
+        assert!(
+            contact_at_snap[2] > 0.0,
+            "ball must be in ground contact at snapshot time to exercise NarrowPhase restore \
+             (contact_force={contact_at_snap:?})"
+        );
+        let snap = world.snapshot();
+        assert!(
+            format!("{snap:?}").contains("Rapier3DSnapshot"),
+            "snapshot Debug output must name Rapier3DSnapshot"
+        );
+
+        // Branch A: strong impulse for 25 steps.
+        for _ in 0..25 {
+            world.step_actuated(|w| {
+                w.body_mut(body)
+                    .add_force(Vector::new(20.0, 0.0, 0.0), true);
+            });
+        }
+        let pose_branch_a = Rapier3DBackend::get_pose(&world, body);
+        let vel_branch_a = Rapier3DBackend::get_vel(&world, body);
+        let contact_branch_a = Rapier3DBackend::contact_force(&world, body);
+
+        // Rewind and take Branch B (opposite impulse), then rewind again and replay Branch A.
+        world.restore(&snap);
+        for _ in 0..25 {
+            world.step_actuated(|w| {
+                w.body_mut(body)
+                    .add_force(Vector::new(-15.0, 0.0, 0.0), true);
+            });
+        }
+        let pose_branch_b = Rapier3DBackend::get_pose(&world, body);
+        assert_ne!(
+            pose_branch_a.position, pose_branch_b.position,
+            "divergent actuation branches must produce distinct poses"
+        );
+
+        world.restore(&snap);
+        assert_eq!(
+            Rapier3DBackend::contact_force(&world, body),
+            contact_at_snap,
+            "restored world must restore NarrowPhase contact wrench bit-for-bit"
+        );
+        for _ in 0..25 {
+            world.step_actuated(|w| {
+                w.body_mut(body)
+                    .add_force(Vector::new(20.0, 0.0, 0.0), true);
+            });
+        }
+        assert_eq!(
+            Rapier3DBackend::get_pose(&world, body),
+            pose_branch_a,
+            "restored world must replay Branch A pose bit-for-bit"
+        );
+        assert_eq!(
+            Rapier3DBackend::get_vel(&world, body),
+            vel_branch_a,
+            "restored world must replay Branch A velocity bit-for-bit"
+        );
+        assert_eq!(
+            Rapier3DBackend::contact_force(&world, body),
+            contact_branch_a,
+            "restored world must replay Branch A contact wrench bit-for-bit"
+        );
     }
 }
