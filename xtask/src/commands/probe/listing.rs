@@ -66,20 +66,61 @@ pub struct Copied {
     program: String,
 }
 
+/// Sorted relative paths (`docs/examples/<name>.md`) of every example chapter
+/// under `root`, excluding a directory index `README.md` if present.
+///
+/// # Errors
+///
+/// Returns an error if `docs/examples` exists and cannot be read.
+pub fn example_chapters(root: &Path) -> Result<Vec<String>> {
+    let dir = root.join("docs").join("examples");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", dir.display()));
+        }
+    };
+    let mut chapters = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name == "README.md" {
+            continue;
+        }
+        if Path::new(&file_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            chapters.push(format!("docs/examples/{file_name}"));
+        }
+    }
+    chapters.sort();
+    Ok(chapters)
+}
+
 /// Fail unless every version an author copies from the checkout at `root`
 /// names `version`, the release it builds.
 ///
 /// # Errors
 ///
-/// Returns an error if a file in [`VERSIONED`], or a template's manifest,
-/// names another release, or does not name the one it must. An author who
-/// copies it would build against another release, or generate a template
-/// from one.
+/// Returns an error if a file in [`VERSIONED`], an example chapter under
+/// `docs/examples/`, or a template's manifest names another release, or does
+/// not name the one it must. An author who copies it would build against
+/// another release, or generate a template from one.
 pub fn check_versions(root: &Path, version: &str) -> Result<()> {
     let mut files: Vec<(String, Names)> = VERSIONED
         .iter()
         .map(|(file, names)| ((*file).to_string(), *names))
         .collect();
+    files.extend(
+        example_chapters(root)?
+            .into_iter()
+            .map(|file| (file, Names::Dependency)),
+    );
     files.extend(
         template::manifests(root)?
             .into_iter()
@@ -371,5 +412,75 @@ cargo generate --tag=v0.5.0 `x`
         assert!(!names_release("0.5.0", "0.5.0.1"));
         assert!(!names_release("0.5.0", ""));
         assert!(!names_release("0.5.0", "0.x"));
+    }
+
+    #[test]
+    fn test_example_chapters_lists_sorted_md_and_skips_readme() {
+        let root = std::env::temp_dir().join(format!(
+            "rlevo-xtask-listing-chapters-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("docs/examples");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("README.md"), "# Index\n").unwrap();
+        fs::write(dir.join("zeta.md"), "rlevo = \"0.6\"\n").unwrap();
+        fs::write(dir.join("alpha.md"), "rlevo = \"0.6\"\n").unwrap();
+        fs::write(dir.join("notes.txt"), "ignored\n").unwrap();
+
+        assert_eq!(
+            example_chapters(&root).unwrap(),
+            vec![
+                "docs/examples/alpha.md".to_string(),
+                "docs/examples/zeta.md".to_string(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_check_versions_checks_example_chapters_and_ignores_readme() {
+        let root = std::env::temp_dir().join(format!(
+            "rlevo-xtask-listing-versions-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("crates/rlevo/src")).unwrap();
+        fs::create_dir_all(root.join("templates/rlevo-algo/agent")).unwrap();
+        fs::create_dir_all(root.join("docs/examples")).unwrap();
+        fs::write(root.join("README.md"), "rlevo = \"0.6\"\n").unwrap();
+        fs::write(
+            root.join("crates/rlevo/src/lib.rs"),
+            "//! rlevo = \"0.6\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("templates/rlevo-algo/README.md"),
+            "cargo generate --tag v0.6.1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("templates/rlevo-algo/agent/Cargo.toml.liquid"),
+            "rlevo = \"0.6\"\n",
+        )
+        .unwrap();
+        // Directory index without any rlevo line must not trip check_versions.
+        fs::write(root.join("docs/examples/README.md"), "# Examples\n").unwrap();
+        fs::write(
+            root.join("docs/examples/ch.md"),
+            "rlevo = { version = \"0.6\", features = [\"locomotion\"] }\n",
+        )
+        .unwrap();
+
+        check_versions(&root, "0.6.1").expect("matching chapter passes");
+
+        fs::write(root.join("docs/examples/ch.md"), "rlevo = \"0.5\"\n").unwrap();
+        let err = check_versions(&root, "0.6.1").expect_err("stale chapter must fail");
+        assert!(
+            err.to_string().contains("docs/examples/ch.md"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

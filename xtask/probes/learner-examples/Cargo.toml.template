@@ -1,0 +1,11 @@
+[package]
+name = "{{example_name}}"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Keeps cargo from adopting the probe into a workspace above the scratch root.
+[workspace]
+
+# `xtask` appends `[dependencies]` below with `rlevo` (plus any required features
+# declared on the example's `[[example]]` entry in `crates/rlevo/Cargo.toml`).

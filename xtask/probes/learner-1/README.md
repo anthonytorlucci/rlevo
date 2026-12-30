@@ -24,12 +24,14 @@ block to `src/main.rs`, as written. Neither is edited, so a change to the
 README is a change to the probe.
 
 Before anything is packaged, `xtask` also reads every `rlevo` dependency
-line in `README.md` and in the crate docs of `crates/rlevo/src/lib.rs`, the
-two places a learner copies one from: `rlevo = "0.6"`, or
+line in `README.md`, `crates/rlevo/src/lib.rs`, `docs/examples/*.md`, and
+`templates/rlevo-algo/*/Cargo.toml.liquid` (plus every `--tag` in
+`templates/rlevo-algo/README.md`): `rlevo = "0.6"`, or
 `rlevo = { version = "0.6", .. }`. Each must name the release this checkout
 builds, by its leading components (`0.6` names 0.6.0). A line that does not
 aborts the run, and the verdict names the file and the version. The version
-bump of a release therefore turns this probe red until both files follow it.
+bump of a release therefore turns this probe red until every versioned file
+follows it.
 
 ## The steps
 
@@ -57,12 +59,13 @@ Learner-1 passes.
 
 ## What it does not copy yet
 
-The umbrella's examples. A learner who clones the repository runs them with
-`cargo run -p rlevo --example <name>`; one who copies an example into a
-crate of their own cannot yet, because most include a sibling module or name
-a member crate (`rlevo_environments`, `rlevo_core`) that `rlevo` alone does
-not give them. Each joins this probe when it builds with `rlevo` alone. The
-note line says so on every run.
+The README Quick Start alone is walked here. The release-gating example
+chapters under `docs/examples/` (E6 and E13) are walked in parallel by
+[`learner-examples`](../learner-examples/README.md), sharing one `--release`
+target directory. Legacy showcase and harness examples under
+`crates/rlevo/examples/` stay outside until each builds with `rlevo` alone
+without sibling modules or direct member-crate imports. The note line says so
+on every run.
 
 ## Files
 

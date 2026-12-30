@@ -11,6 +11,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **`learner-examples` outside-in probe (`xtask`; ADR 0094):**
+  - Registered `learner-examples` in `PROBES` (`xtask/src/commands/probe/mod.rs`),
+    dynamically scheduled in parallel by `.github/workflows/crate-tests.yml`
+    via `cargo xtask probe --list`.
+  - Extended `listing::check_versions` to verify every `docs/examples/*.md`
+    chapter's `rlevo` version pin matches the checkout's release (ignoring any
+    directory `README.md`), and populated `Workspace::rlevo_examples` from the
+    single existing `cargo metadata` pass.
+  - Added pre-stage chapter, manifest/source-hygiene, and ADR 0094
+    hand-rolled-model rule checks, followed by single-stage shared-`target_dir`
+    `--release` builds and parsed `RESULT` sentinel verification of E6
+    (`frozen_lake_planner`, `inverted_pendulum_mpc`) and E13 (`erl_pendulum`,
+    `memetic_grad_rosenbrock`) copied byte-for-byte unedited as `src/main.rs`.
+  - Added `xtask/probes/learner-examples/{Cargo.toml.template,README.md}` and a
+    top-level `xtask/probes/README.md` probe taxonomy index.
 - **E13 hybrid ERL and gradient-assisted memetic examples & chapter**
   (`rlevo`; ADR 0120, ADR 0016, ADR 0119):
   - Added standalone consumer-copyable example `erl_pendulum`
@@ -19,8 +34,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     bidirectional elite sync $\tau = 0.1$) against standalone `Td3Agent` and
     pure EA (`EvolutionaryLoop` + `RolloutFitness` over a `StatefulPolicy`
     wrapper) under shared configs, strict `erl_updates <= td3_updates` UTD
-    parity, and 10 unseen held-out `Pendulum` episodes (`erl_beats_td3 = 3/5`,
-    `erl_beats_ea = 4/5`, median `11,000` steps vs. `unsolved` / `unsolved` on
+    parity, and 10 unseen held-out `Pendulum` episodes (`erl_solved = 7/9` vs.
+    `td3_solved = 4/9` and `ea_solved = 0/9`, `erl_beats_td3 = 5/9`,
+    `erl_beats_ea = 7/9`, median `12,000` steps vs. `unsolved` / `unsolved` on
     Flex CPU).
   - Added standalone consumer-copyable example `memetic_grad_rosenbrock`
     (`crates/rlevo/examples/hybrid/memetic_grad_rosenbrock.rs`), comparing
