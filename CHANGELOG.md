@@ -11,6 +11,29 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **E13 hybrid ERL and gradient-assisted memetic examples & chapter**
+  (`rlevo`; ADR 0120, ADR 0016, ADR 0119):
+  - Added standalone consumer-copyable example `erl_pendulum`
+    (`crates/rlevo/examples/hybrid/erl_pendulum.rs`), comparing `ErlLoop`
+    (`CmaEs` + `Td3Agent` using ADR 0094 `MlpActor`/`MlpCritic` with
+    bidirectional elite sync $\tau = 0.1$) against standalone `Td3Agent` and
+    pure EA (`EvolutionaryLoop` + `RolloutFitness` over a `StatefulPolicy`
+    wrapper) under shared configs, strict `erl_updates <= td3_updates` UTD
+    parity, and 10 unseen held-out `Pendulum` episodes (`erl_beats_td3 = 3/5`,
+    `erl_beats_ea = 4/5`, median `11,000` steps vs. `unsolved` / `unsolved` on
+    Flex CPU).
+  - Added standalone consumer-copyable example `memetic_grad_rosenbrock`
+    (`crates/rlevo/examples/hybrid/memetic_grad_rosenbrock.rs`), comparing
+    `MemeticWrapper<CmaEs, GradientLocalSearch<_>, CountingRosenbrock>`
+    (`WritebackPolicy::Lamarckian`, `CoveragePolicy::TopK { k: 1 }`, wide
+    `[-30, 30]` safety-rail bounds, differentiable Burn tensor-ops Rosenbrock)
+    against bare `CmaEs` on 10-D Rosenbrock with shared-counter `BudgetedEval`
+    and `grad_evals` oracle accounting (`5/5` wins $\ge 30\%$, `69.9%` mean
+    fitness-eval reduction, `44.1%` total-oracle-call reduction on Flex CPU).
+  - Added fast Debug cross-crate integration tests in
+    `crates/rlevo/tests/e13_erl_and_memetic_grad.rs` and the E13 documentation
+    chapter in `docs/examples/erl_and_memetic_gradients.md` (with verified
+    open-access research articles and books).
 - **Sampling transition dynamics (`TransitionDynamics`), `InvertedPendulum`
   `PhysicsSnapshot` checkpoint/rewind, and E6 planning/MPC examples**
   (`rlevo-core`, `rlevo-environments`, `rlevo`; ADR 0090 Decision 6, ADR 0121):
