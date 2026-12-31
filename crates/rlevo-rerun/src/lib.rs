@@ -34,8 +34,9 @@
 //! - a status entry, when the trial ended in an error.
 //!
 //! Beside them, at the suite's end, each environment's cross-seed band (see
-//! [The cross-seed band](#the-cross-seed-band)) and the run's blueprint
-//! (see [The run's blueprint](#the-runs-blueprint)).
+//! [The cross-seed band](#the-cross-seed-band)), the static Markdown run
+//! summary (`<run label>.summary.rrd`), and the run's blueprint (see
+//! [The run's blueprint](#the-runs-blueprint)).
 //!
 //! Values sit at `/metrics/<metric>/<environment>/<run label>/<trial>`,
 //! metric and environment first, so one view rooted at
@@ -68,10 +69,14 @@
 //!   A `/` in a part's name makes a level; empty levels are dropped, and a
 //!   name with none is `_`. Points, line strips and boxes are drawn with
 //!   the scene's `+y` up turned to the viewer's `+y` down, and an image as
-//!   it is, row 0 at the top. Each part has a colour of its own from a
-//!   fixed palette, given in the order the trial first draws its parts, so
-//!   a scene names kinds as parts (`tiles/wall`, `tiles/lava`) and sets no
-//!   colour;
+//!   it is, row 0 at the top. Parts layer in deterministic draw order
+//!   (`Image` < `Boxes2D` < `LineStrips2D` < `Points2D`) with explicit
+//!   screen-space radii (`4.5` UI points for points, `1.5` UI points for
+//!   line strips). Semantic part names (matched on the final non-empty
+//!   segment) get fixed cues — hazards red, goals green, floors/tracks/ice
+//!   light grey, walls dark slate, actors blue — and all other parts fall
+//!   back to the remaining Tableau-10 hues first, so a scene names kinds as
+//!   parts (`tiles/wall`, `tiles/lava`) and sets no colour;
 //! - a part only when it differs from what was last logged at its path, so
 //!   a layout that holds still for an episode is one row. A part the last
 //!   scene had and this one has not is cleared at that frame, since the
@@ -102,24 +107,37 @@
 //! <output dir>/<run ID>/<run label>.rbl
 //! ```
 //!
-//! with the label cleaned as in the trial files' names. It has a tab per
-//! environment, named for it, and in each tab a grid. The grid starts with a
-//! 2-D view for each trial that drew frames, rooted at its frame root and
-//! showing the region its scene's bounds ask for, when the scene gives
-//! bounds. Then a fan view for each trial's fan (see [A fan](#a-fan)).
-//! Then come the time-series views, one per metric the run's trials
-//! logged other than a fan's members, update statistics and the `env/`
-//! series among them. A
-//! time-series view is rooted at `/metrics/<metric>[/<phase>]/<environment>`,
+//! with the label cleaned as in the trial files' names. Metrics are tracked
+//! per environment, so a multi-environment suite never emits an empty view
+//! for another environment's metric. Each non-empty environment lays out its
+//! views in a structured container:
+//!
+//! - When an environment drew frames, a `Horizontal` split (`40% / 60%`)
+//!   places its 2-D spatial view(s) on the left and its metrics on the right
+//!   (or a `Grid` named for the environment if no metric or summary pane is
+//!   present).
+//! - Metrics are grouped into non-empty `Tabs` (unwrapped to a `Grid` when
+//!   only one tab is non-empty): **Overview** (episode return and length for
+//!   episodic runs; `ea/{best_fitness,best_fitness_ever,mean_fitness,worst_fitness}`
+//!   and `coea/{binding_fitness,best_fitness_a,best_fitness_b,mean_fitness_a,mean_fitness_b}`
+//!   for generation runs), **Population** (fan views; see [A fan](#a-fan)),
+//!   **Diagnostics** (`rl/*`, non-headline `ea/*` and `coea/*`, and custom
+//!   metrics), and **Environment** (`env/*`).
+//! - A static Markdown **Summary** (`TextDocument` logged at
+//!   `/summary/<run label>` in `<run label>.summary.rrd` with suite metadata,
+//!   provenance, task hashes, seed counts, headline stats, and trial errors)
+//!   appears as the trailing tab inside the metric `Tabs` for a
+//!   single-environment suite, or as a top-level sibling tab beside the
+//!   environment tabs for a multi-environment suite.
+//!
+//! A time-series view is rooted at `/metrics/<metric>[/<phase>]/<environment>`,
 //! omitting the run label and trial index, so every trial—and every run label
-//! combined into one recording—overlays in it. Episode return and length come first,
-//! each split into a training view and an evaluation view, and the other
-//! metrics follow in order of name. A suite of one environment is shown as
-//! its grid alone, with no tabs. The viewer opens on the `step` timeline, or
-//! on `generation` for a generation run, and every view shows the whole run:
-//! left to itself, the viewer shows a time series longer than 2,000 steps as
-//! the 1,000 either side of the time cursor, which for a run that trains and
-//! then evaluates is a view of no training at all.
+//! combined into one recording—overlays in it. Every time-series view sets its
+//! view range to the whole run (so runs longer than 2,000 steps do not open
+//! clipped to 1,000 ticks either side of the cursor) and pins its legend to
+//! the bottom-right corner. The viewer opens on the `step` timeline (or
+//! `generation` for a generation run) with the Selection Panel collapsed and
+//! the Blueprint and Time panels expanded.
 //!
 //! The command that [`RerunSink::viewer_instructions`] gives for opening
 //! the run routes the trial files and the blueprint through `rerun rrd route`
@@ -142,17 +160,21 @@
 //! to the newly loaded run's default. The entry beside it, "Reset to
 //! heuristic blueprint", gives the viewer's own layout instead.
 //!
-//! No blueprint is written for a run in which no trial reached an episode or
-//! a generation, since nothing then says which application the run belongs
-//! to; for a run in which this process wrote no trial, so a resumed run with
-//! nothing left to do keeps the earlier file; or for a run whose trials
-//! logged no metric. Without one, the viewer lays the run out itself.
+//! No blueprint (and no `.summary.rrd`) is written for a run in which no
+//! trial reached an episode or a generation, since nothing then says which
+//! application the run belongs to; for a run in which this process wrote no
+//! trial, so a resumed run with nothing left to do keeps the earlier files;
+//! or for a run whose environments have nothing to lay out. Without one, the
+//! viewer lays the run out itself.
 //!
-//! One remaining limit:
+//! One resume boundary to keep in mind:
 //!
-//! - Every environment gets a view for every metric any trial of the run
-//!   logged, so a metric that one environment never logged is an empty view
-//!   in that environment's tab.
+//! - When a multi-environment run resumes and an earlier environment ran no
+//!   trials in the resumed process, the rewritten blueprint recovers that
+//!   environment's evaluation episodes, fans, and final summary metrics from
+//!   [`SuiteSummary`](rlevo_harness::summary::SuiteSummary), not
+//!   training-only episodes, `UpdateLayer` losses, or frame views recorded
+//!   only in the earlier process.
 //!
 //! ## Comparing runs
 //!
@@ -182,10 +204,11 @@
 //!   `.rbl` (run A above) get pre-built views; extra metrics unique to run B
 //!   still appear in the recording and can be added in the viewer, or you can
 //!   attach run B's `.rbl` instead.
-//! - **Run B's frames and fans.** Frame views (`/env/<env>/<label>/<trial>`)
-//!   and fan views are scoped to the label of the chosen `.rbl`; run B's
-//!   frames and fans remain in the recording and can be added as views in the
-//!   viewer when needed.
+//! - **Run B's frames, fans, and summary.** Frame views
+//!   (`/env/<env>/<label>/<trial>`), fan views, and the Markdown summary
+//!   (`/summary/<label>`) are scoped to the label of the chosen `.rbl`; run
+//!   B's frames, fans, and summary remain in the recording and can be added
+//!   as views in the viewer when needed.
 //!
 //! ## The cross-seed band
 //!
@@ -200,9 +223,11 @@
 //!
 //! cleaned as a trial file's name is. It is under the run's recording ID,
 //! so the viewer merges it into the run, and the open command's `*.rrd`
-//! takes it in. Each series has three lines in a deterministic colour
-//! derived from `<run label>`, the mean the wider, named `<run label> mean
-//! (<n> seeds)`, `<run label> − sd` and `<run label> + sd` in the legend:
+//! takes it in. Each series has three lines in a deterministic hue derived
+//! from `<run label>`: full-opacity `mean` (width `2.5`) and reduced-alpha
+//! `lo`/`hi` spread bounds (alpha `110`, width `1.0`), named `<run label>
+//! mean (<n> seeds)`, `<run label> − sd` and `<run label> + sd` in the
+//! legend:
 //!
 //! ```text
 //! /metrics/<metric>[/<phase>]/<environment>/<run label>/band/mean
@@ -296,7 +321,7 @@
 //! # What it touches
 //!
 //! The sink writes files, and only in the output directory it was given:
-//! the trial files, the bands and the blueprint. It reads an environment only through
+//! the trial files, the bands, the run summary, and the blueprint. It reads an environment only through
 //! the scene the harness hands it, drawn through `&E`. It opens no network connection and
 //! starts no server and no viewer. [`RerunSink::viewer_instructions`]
 //! returns the command that opens a run as text; running it is the
@@ -333,6 +358,7 @@ mod frame;
 mod layer;
 mod registry;
 mod sink;
+mod summary;
 mod trial;
 
 pub use layer::UpdateLayer;

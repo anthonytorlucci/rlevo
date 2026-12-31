@@ -39,17 +39,17 @@ eda-showcase:
     cargo run -p rlevo-examples --example eda_showcase --release
 
 # Benchmarks four neuroevolution strategies (GA, EDA/UMDA, CMA-ES, memetic) on
-# the deterministic Sante Fe trail task, evolving GRU and Elman recurrent
+# the deterministic Santa Fe trail task, evolving GRU and Elman recurrent
 # policies whose flattened weights serve as genomes, with fitness measured by
 # pellets eaten in a single argmax rollout.
 santa-fe-ant-deterministic:
     cargo run -p rlevo-examples --example santa_fe_ant_deterministic --release
 
-# Same neuroevolution pipeline as `sante_fe_ant_deterministic` but with
+# Same neuroevolution pipeline as `santa_fe_ant_deterministic` but with
 # stochastic action selection - policies use seeded softmax sampling instead
 # of argmax, and fitness is the mean pellets eaten across a fixed seed set
 santa-fe-ant-stochastic:
-    cargo run -p rlevo-examples --example santa_fe_ant_deterministic --release
+    cargo run -p rlevo-examples --example santa_fe_ant_stochastic --release
 
 # PPO training on CartPole streamed to Rerun (.rrd + .rbl blueprint).
 rerun-ppo-cartpole:

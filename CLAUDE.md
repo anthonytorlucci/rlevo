@@ -128,7 +128,8 @@ depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`)
 on no viz, recording or `rerun` feature; no published crate reaches a viz
 package at its default features, in its build or its tests, but `rlevo-rerun`,
 which may reach `rerun` and a viz package only through it; no workspace
-manifest names `ratatui` or `crossterm` (ADR 0096); and the six
+manifest names `ratatui`, `crossterm`, `leptos`, or `wasm-bindgen`
+(`no-manifest-names-a-ui-crate`, ADR 0096, ADR 0105); and the six
 `katex-header.html` copies are byte-identical. A failed guard says what breaks
 the rule: a file and line, a crate and its feature, the copy that differs, or,
 for a viz package, the `cargo tree -i` command that prints the path to it. The

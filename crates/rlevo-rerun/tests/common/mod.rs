@@ -161,19 +161,26 @@ pub struct View {
     /// (`/view/<id>/TimeAxis`): none when it leaves the range to the
     /// viewer, which then shows a window around the time cursor.
     pub time_ranges: Vec<rerun::external::re_types_core::encodings::TimeRange>,
+    /// The horizontal time-axis link mode (`/view/<id>/TimeAxis:link`), if
+    /// explicitly logged.
+    pub time_axis_link: Option<rerun::blueprint::components::LinkAxis>,
+    /// The plot legend configuration (`/view/<id>/PlotLegend`): `(corner, visible)`.
+    pub plot_legend: Option<(Option<rerun::blueprint::components::Corner2D>, Option<bool>)>,
     /// The x and y ranges a 2-D view is given (`/view/<id>/VisualBounds2D`),
     /// if any.
     pub visual_bounds: Option<([f64; 2], [f64; 2])>,
 }
 
 /// A container of a blueprint: its entity (`/container/<id>`), kind
-/// (`Tabs`, `Grid`, ...), name, and the entities of its children in order.
+/// (`Tabs`, `Grid`, `Horizontal`, ...), name, column shares, and the
+/// entities of its children in order.
 #[derive(Debug, Clone)]
 pub struct Container {
     pub entity: String,
     pub kind: String,
     pub name: Option<String>,
     pub contents: Vec<String>,
+    pub col_shares: Vec<f32>,
 }
 
 /// A `.rbl` file's blueprint, as rerun reads it: the store the file's
@@ -188,6 +195,9 @@ pub struct Layout {
     /// The root container's entity.
     pub root: String,
     pub timeline: Option<String>,
+    pub blueprint_panel: Option<rerun::blueprint::components::PanelState>,
+    pub selection_panel: Option<rerun::blueprint::components::PanelState>,
+    pub time_panel_state: Option<rerun::blueprint::components::PanelState>,
 }
 
 /// Every string an entity holds under a component.
@@ -233,6 +243,79 @@ fn time_ranges(
         .collect()
 }
 
+/// The link mode on a view's time axis (`<view>/TimeAxis`), if set.
+fn time_axis_link(
+    store: &ChunkStore,
+    view: &EntityPath,
+) -> Option<rerun::blueprint::components::LinkAxis> {
+    let axis = view.join(&EntityPath::from("TimeAxis"));
+    store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == axis)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::blueprint::components::LinkAxis>("TimeAxis:link".into())
+                .flat_map(|links| links.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .next()
+}
+
+/// The plot legend settings on `<view>/PlotLegend`, if logged.
+fn plot_legend(
+    store: &ChunkStore,
+    view: &EntityPath,
+) -> Option<(Option<rerun::blueprint::components::Corner2D>, Option<bool>)> {
+    let entity = view.join(&EntityPath::from("PlotLegend"));
+    let corner = store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::blueprint::components::Corner2D>(
+                    "PlotLegend:corner".into(),
+                )
+                .flat_map(|c| c.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .next();
+    let visible = store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::components::Visible>("PlotLegend:visible".into())
+                .flat_map(|v| v.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|v| v.0.0)
+        .next();
+    if corner.is_none() && visible.is_none() {
+        None
+    } else {
+        Some((corner, visible))
+    }
+}
+
+/// Reads a single `PanelState` component on a panel entity.
+fn panel_state(
+    store: &ChunkStore,
+    entity: &str,
+    component: &'static str,
+) -> Option<rerun::blueprint::components::PanelState> {
+    let entity = EntityPath::from(entity);
+    store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::blueprint::components::PanelState>(component.into())
+                .flat_map(|s| s.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .next()
+}
+
 /// A UUID's bytes as rerun writes the UUID in an entity path.
 fn uuid_text(bytes: [u8; 16]) -> String {
     use std::fmt::Write as _;
@@ -250,8 +333,44 @@ fn uuid_text(bytes: [u8; 16]) -> String {
     )
 }
 
+fn read_container(store: &ChunkStore, e: &EntityPath) -> Container {
+    use rerun::blueprint::components::{ColumnShare, ContainerKind};
+
+    let kinds: Vec<ContainerKind> = store
+        .iter_physical_chunks()
+        .filter(|chunk| chunk.entity_path() == e)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<ContainerKind>("ContainerBlueprint:container_kind".into())
+                .flat_map(|kinds| kinds.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(kinds.len(), 1, "{e}: {kinds:?}");
+    let mut names = strings(store, e, "ContainerBlueprint:display_name");
+    assert!(names.len() <= 1, "{e}: {names:?}");
+    let col_shares: Vec<f32> = store
+        .iter_physical_chunks()
+        .filter(|chunk| chunk.entity_path() == e)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<ColumnShare>("ContainerBlueprint:col_shares".into())
+                .flat_map(|shares| shares.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|share| share.0.0)
+        .collect();
+    Container {
+        entity: e.to_string(),
+        kind: format!("{:?}", kinds[0]),
+        name: names.pop(),
+        contents: strings(store, e, "ContainerBlueprint:contents"),
+        col_shares,
+    }
+}
+
 pub fn read_blueprint(path: &Path) -> Layout {
-    use rerun::blueprint::components::{ContainerKind, RootContainer};
+    use rerun::blueprint::components::RootContainer;
     use rerun::external::re_log_encoding::Decoder;
     use rerun::external::re_log_msg::LogMsg;
 
@@ -292,31 +411,13 @@ pub fn read_blueprint(path: &Path) -> Layout {
                 "ViewContents:query",
             ),
             time_ranges: time_ranges(&store, e),
+            time_axis_link: time_axis_link(&store, e),
+            plot_legend: plot_legend(&store, e),
             visual_bounds: visual_bounds(&store, e),
         })
         .collect();
     let containers = under("container")
-        .map(|e| {
-            let kinds: Vec<ContainerKind> = store
-                .iter_physical_chunks()
-                .filter(|chunk| chunk.entity_path() == e)
-                .flat_map(|chunk| {
-                    chunk
-                        .iter_component::<ContainerKind>("ContainerBlueprint:container_kind".into())
-                        .flat_map(|kinds| kinds.to_vec())
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            assert_eq!(kinds.len(), 1, "{e}: {kinds:?}");
-            let mut names = strings(&store, e, "ContainerBlueprint:display_name");
-            assert!(names.len() <= 1, "{e}: {names:?}");
-            Container {
-                entity: e.to_string(),
-                kind: format!("{:?}", kinds[0]),
-                name: names.pop(),
-                contents: strings(&store, e, "ContainerBlueprint:contents"),
-            }
-        })
+        .map(|e| read_container(&store, e))
         .collect();
     let viewport = EntityPath::from("/viewport");
     let roots: Vec<String> = store
@@ -338,6 +439,10 @@ pub fn read_blueprint(path: &Path) -> Layout {
     );
     assert!(timelines.len() <= 1, "{timelines:?}");
 
+    let blueprint_panel = panel_state(&store, "/blueprint_panel", "PanelBlueprint:state");
+    let selection_panel = panel_state(&store, "/selection_panel", "PanelBlueprint:state");
+    let time_panel_state = panel_state(&store, "/time_panel", "TimePanelBlueprint:state");
+
     Layout {
         application_id: id.application_id().to_string(),
         make_active: command.make_active,
@@ -346,6 +451,9 @@ pub fn read_blueprint(path: &Path) -> Layout {
         containers,
         root: roots[0].clone(),
         timeline: timelines.pop(),
+        blueprint_panel,
+        selection_panel,
+        time_panel_state,
     }
 }
 
@@ -424,21 +532,37 @@ pub fn metric_parents(run_dir: &Path) -> Vec<(EntityPath, String)> {
 
 /// Rules 1 and 2, the blueprint held to the data: every metric entity of
 /// the run's files is under exactly one view, a metric view rooted at its
-/// origin or a fan view that lists it, and every view shows something.
+/// origin or a fan view that lists it, and every view (time-series, 2-D
+/// frames, or Markdown summary) shows something logged in `run_dir`.
 pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
+    assert_views_match_data_inner(layout, run_dir, true);
+}
+
+/// Cross-label variant of [`assert_views_match_data`]: verifies every metric
+/// entity in `run_dir` sits under exactly one `TimeSeries` view of `layout`
+/// and every `TimeSeries` view matches data in `run_dir`, skipping
+/// label-scoped `2D` frame and `TextDocument` summary views.
+pub fn assert_metric_views_match_data(layout: &Layout, run_dir: &Path) {
+    assert_views_match_data_inner(layout, run_dir, false);
+}
+
+fn assert_views_match_data_inner(layout: &Layout, run_dir: &Path, check_label_scoped: bool) {
     let parents = metric_parents(run_dir);
-    assert!(!parents.is_empty(), "the run recorded no metric");
+    let has_series_views = layout.views.iter().any(|v| v.class == "TimeSeries");
+    if has_series_views {
+        assert!(!parents.is_empty(), "the run recorded no metric");
+    }
     let whole = |view: &View| view.contents == ["$origin/**"];
     for (entity, parent) in &parents {
         let rooted = layout
             .views
             .iter()
-            .filter(|v| whole(v) && v.origin == *parent)
+            .filter(|v| v.class == "TimeSeries" && whole(v) && v.origin == *parent)
             .count();
         let listed = layout
             .views
             .iter()
-            .filter(|v| v.contents.contains(&format!("+ {entity}")))
+            .filter(|v| v.class == "TimeSeries" && v.contents.contains(&format!("+ {entity}")))
             .count();
         assert_eq!(
             rooted + listed,
@@ -448,17 +572,38 @@ pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
     }
     for view in &layout.views {
         if view.class == "2D" {
-            assert_frame_view(view, run_dir);
+            if check_label_scoped {
+                assert_frame_view(view, run_dir);
+            }
+            continue;
+        }
+        if view.class == "TextDocument" {
+            if check_label_scoped {
+                assert_summary_view(view, run_dir);
+            }
             continue;
         }
         assert_eq!(view.class, "TimeSeries", "{view:?}");
-        // The whole run. A view that leaves its range to the viewer opens,
-        // on a run longer than 2,000 steps, on the 1,000 either side of the
-        // time cursor, with its training curve out of sight.
+        // The whole run, with independent axes (`LinkToGlobal` is omitted at
+        // rerun 0.43.2 because it overrides per-view `view_range` and clips
+        // >2,000-step runs), and a consistently pinned bottom-right legend.
         assert_eq!(
             view.time_ranges,
             [rerun::external::re_types_core::encodings::TimeRange::EVERYTHING],
             "{view:?}"
+        );
+        assert_ne!(
+            view.time_axis_link,
+            Some(rerun::blueprint::components::LinkAxis::LinkToGlobal),
+            "LinkToGlobal overrides view_range at rerun 0.43.2: {view:?}"
+        );
+        assert_eq!(
+            view.plot_legend,
+            Some((
+                Some(rerun::blueprint::components::Corner2D::RightBottom),
+                Some(true),
+            )),
+            "TimeSeries view must pin PlotLegend to RightBottom: {view:?}"
         );
         if whole(view) {
             // Everything below the origin: the trials are its children, so
@@ -482,6 +627,44 @@ pub fn assert_views_match_data(layout: &Layout, run_dir: &Path) {
             }
         }
     }
+}
+
+/// A run's summary view held to the data: rooted at `/summary/<label>` with
+/// `$origin/**`, no time range, and backed by a static Markdown
+/// `TextDocument` in `run_dir`.
+fn assert_summary_view(view: &View, run_dir: &Path) {
+    assert!(view.origin.starts_with("/summary/"), "{view:?}");
+    assert_eq!(view.contents, ["$origin/**"], "{view:?}");
+    assert!(
+        view.time_ranges.is_empty(),
+        "a summary view carries no time range: {view:?}"
+    );
+    let expected_entity = path(&view.origin);
+    let text_comp = rerun::TextDocument::descriptor_text().component;
+    let media_comp = rerun::TextDocument::descriptor_media_type().component;
+    let found = trial_files(run_dir).iter().any(|file| {
+        let rec = read(file);
+        rec.store.iter_physical_chunks().any(|chunk| {
+            chunk.is_static()
+                && *chunk.entity_path() == expected_entity
+                && chunk
+                    .iter_slices::<String>(text_comp)
+                    .flatten()
+                    .next()
+                    .is_some()
+                && chunk
+                    .iter_slices::<String>(media_comp)
+                    .flatten()
+                    .any(|m| m.as_str() == "text/markdown")
+        })
+    });
+    assert!(
+        found,
+        "the summary view {:?} at {} has no static Markdown TextDocument in {}",
+        view.title,
+        view.origin,
+        run_dir.display()
+    );
 }
 
 /// A trial's frame view held to the data: rooted at a frame root
@@ -613,4 +796,42 @@ pub fn strips(rec: &Recorded, entity: &EntityPath) -> Vec<(i64, Vec<Vec<[f32; 2]
     }
     rows.sort_by_key(|row| row.0);
     rows
+}
+
+/// Every `f32` value an entity holds under a component (e.g. `DrawOrder`,
+/// `SeriesLines:widths`).
+pub fn f32_values(
+    rec: &Recorded,
+    entity: &EntityPath,
+    component: rerun::ComponentIdentifier,
+) -> Vec<f32> {
+    rec.store
+        .iter_physical_chunks()
+        .filter(|chunk| chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_slices::<f32>(component)
+                .flat_map(<[f32]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Every `Radius` component an entity holds (distinguishing UI points vs
+/// scene units via `Radius::ui_points`).
+pub fn radii(
+    rec: &Recorded,
+    entity: &EntityPath,
+    component: rerun::ComponentIdentifier,
+) -> Vec<rerun::components::Radius> {
+    rec.store
+        .iter_physical_chunks()
+        .filter(|chunk| chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::components::Radius>(component)
+                .flat_map(|r| r.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }

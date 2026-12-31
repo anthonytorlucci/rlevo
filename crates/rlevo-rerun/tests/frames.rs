@@ -23,8 +23,8 @@ use rlevo_harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{
-    Recorded, blueprint_file, frame_strings, path, positions, read, read_blueprint, row_times,
-    strips, trial_file,
+    Recorded, blueprint_file, f32_values, frame_strings, path, positions, radii, read,
+    read_blueprint, row_times, strips, trial_file,
 };
 
 const RUN_ID: &str = "00000000000000f5";
@@ -568,9 +568,9 @@ fn empty_name_levels_are_dropped() {
     assert!(entities.contains("/env/e/ppo/0/tiles/lava"), "{entities:?}");
 }
 
-/// The blueprint gives a trial that drew frames a 2-D view, first in its
-/// environment's tab, rooted at its frame root, with the scene's bounds
-/// flipped as its points are.
+/// The blueprint gives a trial that drew frames a 2-D view on the left of a
+/// `Horizontal` split (`col_shares = [0.4, 0.6]`), rooted at its frame root,
+/// with the scene's bounds flipped as its points are.
 #[test]
 fn the_blueprint_gives_a_drawn_trial_a_frame_view() {
     let dir = tempfile::tempdir().unwrap();
@@ -589,13 +589,155 @@ fn the_blueprint_gives_a_drawn_trial_a_frame_view() {
     assert_eq!(view.contents, ["$origin/**"]);
     assert_eq!(view.title, "e, trial 0");
     let root = layout.root();
+    assert_eq!(root.kind, "Horizontal", "{root:?}");
+    assert_eq!(root.name.as_deref(), Some("e"));
+    assert_eq!(root.col_shares.len(), 2, "{root:?}");
+    assert!(
+        (root.col_shares[0] - 0.4).abs() < 1e-6 && (root.col_shares[1] - 0.6).abs() < 1e-6,
+        "{:?}",
+        root.col_shares
+    );
     assert_eq!(
         root.contents.first(),
         Some(&view.entity),
-        "the frame view comes first"
+        "the frame view sits on the left of the Horizontal split"
     );
     assert_eq!(view.visual_bounds, Some(([-2.0, 2.0], [-1.5, 0.5])));
     common::assert_views_match_data(&layout, &dir.path().join(RUN_ID));
+}
+
+/// 2-D primitives carry deterministic `draw_order` layering:
+/// `Image` (0.0) < `Boxes2D` (10.0) < `LineStrips2D` (20.0) < `Points2D` (30.0).
+#[test]
+fn primitives_carry_deterministic_draw_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = Image::rgb24(2, 2, vec![128; 2 * 2 * 3]).expect("2x2 rgb");
+    let scene = Scene::new()
+        .with_image("frame", image)
+        .with_boxes("tiles/floor", [Rect::new(p(0.0, 0.0), p(1.0, 1.0))])
+        .with_line_strips("pole", [[p(0.0, 0.0), p(0.0, 1.0)]])
+        .with_points("agent", [p(0.5, 0.5)]);
+    let rec = record(dir.path(), &[Sent::drawn(0, scene)]);
+
+    let img_order = f32_values(
+        &rec,
+        &frame_part("frame"),
+        rerun::Image::descriptor_draw_order().component,
+    );
+    let box_order = f32_values(
+        &rec,
+        &frame_part("tiles/floor"),
+        rerun::Boxes2D::descriptor_draw_order().component,
+    );
+    let line_order = f32_values(
+        &rec,
+        &frame_part("pole"),
+        rerun::LineStrips2D::descriptor_draw_order().component,
+    );
+    let pt_order = f32_values(
+        &rec,
+        &frame_part("agent"),
+        rerun::Points2D::descriptor_draw_order().component,
+    );
+    assert_eq!(img_order.len(), 1);
+    assert_eq!(box_order.len(), 1);
+    assert_eq!(line_order.len(), 1);
+    assert_eq!(pt_order.len(), 1);
+    assert!((img_order[0] - 0.0).abs() < 1e-6, "{img_order:?}");
+    assert!((box_order[0] - 10.0).abs() < 1e-6, "{box_order:?}");
+    assert!((line_order[0] - 20.0).abs() < 1e-6, "{line_order:?}");
+    assert!((pt_order[0] - 30.0).abs() < 1e-6, "{pt_order:?}");
+    assert!(img_order[0] < box_order[0]);
+    assert!(box_order[0] < line_order[0]);
+    assert!(line_order[0] < pt_order[0]);
+}
+
+/// `Points2D` and `LineStrips2D` carry explicit screen-space UI-point radii
+/// (`4.5` and `1.5` UI points respectively).
+#[test]
+fn points_and_line_strips_carry_ui_point_radii() {
+    let dir = tempfile::tempdir().unwrap();
+    let scene = Scene::new()
+        .with_points("agent", [p(0.5, 0.5)])
+        .with_line_strips("pole", [[p(0.0, 0.0), p(0.0, 1.0)]]);
+    let rec = record(dir.path(), &[Sent::drawn(0, scene)]);
+
+    let pt_radii = radii(
+        &rec,
+        &frame_part("agent"),
+        rerun::Points2D::descriptor_radii().component,
+    );
+    let line_radii = radii(
+        &rec,
+        &frame_part("pole"),
+        rerun::LineStrips2D::descriptor_radii().component,
+    );
+    assert_eq!(pt_radii.len(), 1);
+    let pt_ui = pt_radii[0].ui_points().expect("UI-point radius");
+    assert!((pt_ui - 4.5).abs() < 1e-6, "{pt_radii:?}");
+    assert_eq!(line_radii.len(), 1);
+    let line_ui = line_radii[0].ui_points().expect("UI-point radius");
+    assert!((line_ui - 1.5).abs() < 1e-6, "{line_radii:?}");
+}
+
+/// Semantic part names (matched on their final non-empty segment) receive
+/// fixed semantic hues while non-semantic parts get distinct non-colliding
+/// Tableau-10 fallback hues keyed on the full part name.
+#[test]
+fn semantic_part_names_get_semantic_colours_with_non_colliding_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let scene = Scene::new()
+        .with_boxes("tiles/lava", [Rect::new(p(0.0, 0.0), p(1.0, 1.0))])
+        .with_boxes("tiles/goal", [Rect::new(p(1.0, 0.0), p(2.0, 1.0))])
+        .with_boxes("tiles/frozen", [Rect::new(p(2.0, 0.0), p(3.0, 1.0))])
+        .with_boxes("tiles/wall", [Rect::new(p(3.0, 0.0), p(4.0, 1.0))])
+        .with_points("agent", [p(0.5, 0.5)])
+        .with_boxes("tank1/fluid", [Rect::new(p(0.0, 1.0), p(1.0, 2.0))])
+        .with_boxes("tank2/fluid", [Rect::new(p(1.0, 1.0), p(2.0, 2.0))]);
+    let rec = record(dir.path(), &[Sent::drawn(0, scene)]);
+
+    let box_col = rerun::Boxes2D::descriptor_colors().component;
+    let pt_col = rerun::Points2D::descriptor_colors().component;
+
+    let rgba = |r, g, b| rerun::Color::from_rgb(r, g, b).to_u32();
+    assert_eq!(
+        colours(&rec, &frame_part("tiles/lava"), box_col),
+        [rgba(225, 87, 89)]
+    );
+    assert_eq!(
+        colours(&rec, &frame_part("tiles/goal"), box_col),
+        [rgba(89, 161, 79)]
+    );
+    assert_eq!(
+        colours(&rec, &frame_part("tiles/frozen"), box_col),
+        [rgba(186, 176, 172)]
+    );
+    assert_eq!(
+        colours(&rec, &frame_part("tiles/wall"), box_col),
+        [rgba(74, 85, 104)]
+    );
+    assert_eq!(
+        colours(&rec, &frame_part("agent"), pt_col),
+        [rgba(78, 121, 167)]
+    );
+
+    let tank1 = colours(&rec, &frame_part("tank1/fluid"), box_col);
+    let tank2 = colours(&rec, &frame_part("tank2/fluid"), box_col);
+    assert_eq!((tank1.len(), tank2.len()), (1, 1));
+    assert_ne!(
+        tank1, tank2,
+        "distinct full part names get distinct fallback hues"
+    );
+    assert_ne!(
+        tank1[0],
+        rgba(78, 121, 167),
+        "fallback avoids blue actor cue"
+    );
+    assert_ne!(
+        tank1[0],
+        rgba(225, 87, 89),
+        "fallback avoids red hazard cue"
+    );
 }
 
 // ── Through the harness ─────────────────────────────────────────────────────

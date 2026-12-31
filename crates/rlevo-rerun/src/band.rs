@@ -262,10 +262,20 @@ pub(crate) fn aligned<S: AsRef<[(i64, f64)]>>(seeds: &[S]) -> Vec<Point> {
         .collect()
 }
 
-/// The band's three series below a label's root, each its path's last part
-/// and its line width. One colour for all three (derived from the run
-/// label), the mean the wider.
-const LINES: [(&str, f32); 3] = [("mean", 2.5), ("lo", 1.0), ("hi", 1.0)];
+/// Alpha channel for cross-seed standard-deviation envelope bounds (`lo`/`hi`)
+/// so spread curves remain subordinate to the full-opacity `mean` line when
+/// multiple runs overlay.
+pub(crate) const BOUND_ALPHA: u8 = 110;
+
+/// The band's three series below a label's root, each its path's last part,
+/// line width, and alpha channel. All three share one RGB hue derived from
+/// the run label; `mean` is full opacity and wider, `lo`/`hi` are thinner
+/// and translucent.
+const LINES: [(&str, f32, u8); 3] = [
+    ("mean", 2.5, 255),
+    ("lo", 1.0, BOUND_ALPHA),
+    ("hi", 1.0, BOUND_ALPHA),
+];
 
 /// Deterministic band hue derived from `label`, one of the palette's ten,
 /// so overlaid runs with different run labels usually differ in colour. Two
@@ -379,7 +389,7 @@ pub(crate) fn write(
     // The wall clock would make two runs of one seed differ.
     stream.set_log_time_enabled(false);
     let timeline = file.kind.band_timeline();
-    let colour = label_colour(file.label);
+    let [r, g, b, _] = label_colour(file.label).to_array();
     let mut refused = 0_u64;
     let mut check = |ok: bool| {
         if !ok {
@@ -387,13 +397,14 @@ pub(crate) fn write(
         }
     };
     for band in bands {
-        for (line, width) in LINES {
+        for (line, width, alpha) in LINES {
             let entity = line_path(file.env_name, file.label, band.metric, band.phase, line);
             let name = match line {
                 "mean" => format!("{} mean ({} seeds)", file.label, band.seeds),
                 "lo" => format!("{} − sd", file.label),
                 _ => format!("{} + sd", file.label),
             };
+            let colour = rerun::Color::from_unmultiplied_rgba(r, g, b, alpha);
             let style = rerun::SeriesLines::new()
                 .with_colors([colour])
                 .with_widths([width])

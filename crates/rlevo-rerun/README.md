@@ -50,13 +50,20 @@ if let Some(how) = sink.viewer_instructions() {
 A run writes one file per trial into `runs/<run ID>/`, all under one
 recording ID, so the viewer shows them as one recording. The run ID is in the
 harness's summary (`SuiteSummary::run_id`). Beside the trial files, at the
-suite's end, it writes the run's blueprint, `runs/<run ID>/ppo.rbl`: a tab per
-environment, with a view of each drawn trial's frames and a view per metric,
-every seed overlaid. One sink records run after run, each in its own directory. 
-`viewer_instructions` names the viewer version that wrote the files and the 
-command that opens them. With a blueprint, that command routes the files and 
-blueprint to the viewer's standard input via `rerun rrd route`, which makes 
-the layout apply every time while preserving the blueprint's default-not-active 
+suite's end, it writes the static Markdown run summary
+(`runs/<run ID>/ppo.summary.rrd`, logged at `/summary/ppo`) and the run's
+blueprint (`runs/<run ID>/ppo.rbl`): a structured `Horizontal` + `Tabs`
+layout with per-environment metric isolation (**Overview**, **Population**,
+**Diagnostics**, **Environment**, and **Summary**), full-run time-series
+framing, a pinned bottom-right legend, and the Selection Panel
+collapsed by default. 2-D scene parts render in deterministic draw order
+(`Image` < `Boxes2D` < `LineStrips2D` < `Points2D`) with UI-point radii and
+semantic part-name colours (falling back to non-colliding Tableau-10 hues).
+One sink records run after run, each in its own directory.
+`viewer_instructions` names the viewer version that wrote the files and the
+command that opens them. With a blueprint, that command routes the files and
+blueprint to the viewer's standard input via `rerun rrd route`, which makes
+the layout apply every time while preserving the blueprint's default-not-active
 activation command:
 
 ```text
@@ -71,10 +78,10 @@ blueprint** in the viewer to refresh the cached layout.
 
 With two or more seeds of an environment, the run also gets that
 environment's cross-seed band, `runs/<run ID>/ppo.<env index>-<env>.band.rrd`:
-the seeds' mean and one standard deviation either side, drawn in a
-deterministic hue per run label (`ppo mean (<n> seeds)`, `ppo − sd`,
-`ppo + sd`) over the seeds in each metric's view. The open command's `*.rrd`
-takes it in.
+the seeds' mean (full opacity, width `2.5`) and one standard deviation either
+side (alpha `110`, width `1.0`), drawn in a deterministic hue per run label
+(`ppo mean (<n> seeds)`, `ppo − sd`, `ppo + sd`) over the seeds in each
+metric's view. The open command's `*.rrd` takes it in.
 
 ### Comparing runs
 
@@ -92,9 +99,10 @@ blueprint activation commands when combining multiple inputs, whereas
 `rerun rrd route` without `--recording-id` forwards them verbatim. Caveats:
 (1) give the two runs distinct `run_label`s so their paths do not collide;
 (2) metrics logged only by run B are not pre-placed in run A's blueprint (add
-them in the viewer or attach run B's `.rbl`); (3) frame and fan views in run
-A's blueprint follow run A's label (run B's frames and fans remain in the
-recording under its label).
+them in the viewer or attach run B's `.rbl`); (3) frame views, fan views,
+and the Markdown summary (`/summary/<label>`) in run A's blueprint follow
+run A's label (run B's frames, fans, and summary remain in the recording
+under its label).
 
 A generation run also gets a fan per trial: each generation's fitness as
 its whiskers, quartiles and median, which `EvolutionaryLoop` reports as

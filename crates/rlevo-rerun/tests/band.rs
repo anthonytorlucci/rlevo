@@ -19,7 +19,8 @@ use rlevo_harness::summary::{Phase, SuiteSummary, TrialSummary};
 use rlevo_rerun::{RerunConfig, RerunSink};
 
 use common::{
-    assert_views_match_data, blueprint_file, path, read, read_blueprint, trial_file, trial_files,
+    assert_views_match_data, blueprint_file, f32_values, path, read, read_blueprint, trial_file,
+    trial_files,
 };
 
 const RUN_ID: &str = "00000000000000b5";
@@ -322,7 +323,8 @@ fn frame_rows_have_no_band_and_the_band_is_in_the_views() {
         !entities.iter().any(|e| e.starts_with("/metrics/env/")),
         "{entities:?}"
     );
-    assert_eq!(trial_files(&dir.path().join(RUN_ID)).len(), 3);
+    // Two trial files, one band file, and one summary file.
+    assert_eq!(trial_files(&dir.path().join(RUN_ID)).len(), 4);
     let layout = read_blueprint(&blueprint_file(dir.path(), RUN_ID, "ppo"));
     assert_views_match_data(&layout, &dir.path().join(RUN_ID));
 }
@@ -686,9 +688,41 @@ fn two_labels_get_prefixed_legends_and_distinct_band_colours() {
 
     let ppo_mean = band_colours(&ppo, "/metrics/loss/env/ppo/band/mean");
     let ppo_lo = band_colours(&ppo, "/metrics/loss/env/ppo/band/lo");
+    let ppo_hi = band_colours(&ppo, "/metrics/loss/env/ppo/band/hi");
     let sac_mean = band_colours(&sac, "/metrics/loss/env/sac/band/mean");
-    assert_eq!(ppo_mean.len(), 1);
-    assert_eq!(ppo_mean, ppo_lo, "all three lines of one band share a hue");
+    assert_eq!((ppo_mean.len(), ppo_lo.len(), ppo_hi.len()), (1, 1, 1));
+    let mean_rgba = rerun::Color::from_u32(ppo_mean[0]).to_array();
+    let lo_rgba = rerun::Color::from_u32(ppo_lo[0]).to_array();
+    let hi_rgba = rerun::Color::from_u32(ppo_hi[0]).to_array();
+    assert_eq!(
+        mean_rgba[..3],
+        lo_rgba[..3],
+        "mean and lo share the run label's RGB hue"
+    );
+    assert_eq!(
+        mean_rgba[..3],
+        hi_rgba[..3],
+        "mean and hi share the run label's RGB hue"
+    );
+    assert_eq!(mean_rgba[3], 255, "mean is full opacity");
+    assert_eq!(lo_rgba[3], 110, "lo bound uses reduced alpha");
+    assert_eq!(hi_rgba[3], 110, "hi bound uses reduced alpha");
+
+    let width_comp = rerun::SeriesLines::descriptor_widths().component;
+    for (line, expected_width) in [("mean", 2.5_f32), ("lo", 1.0_f32), ("hi", 1.0_f32)] {
+        let widths = f32_values(
+            &ppo,
+            &path(&format!("/metrics/loss/env/ppo/band/{line}")),
+            width_comp,
+        );
+        assert_eq!(widths.len(), 1, "{line}: {widths:?}");
+        assert!(
+            (widths[0] - expected_width).abs() < 1e-6,
+            "{line}: expected {expected_width}, got {}",
+            widths[0]
+        );
+    }
+
     assert_eq!(sac_mean.len(), 1);
     assert_ne!(ppo_mean, sac_mean, "two labels get distinct band hues");
 }
