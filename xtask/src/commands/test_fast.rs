@@ -98,7 +98,7 @@ const FAST_CRATES: &[FastCrate] = &[
     },
     FastCrate {
         name: "rlevo-rerun",
-        features: &[],
+        features: &["live"],
         release: false,
     },
     FastCrate {

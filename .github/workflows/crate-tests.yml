@@ -222,6 +222,17 @@ jobs:
           cargo clippy -p rlevo-hybrid --all-targets --no-default-features -- -D warnings
           cargo test -p rlevo-hybrid --no-default-features
 
+      - name: Lint and test rlevo-rerun default features (offline)
+        run: |
+          cargo clippy -p rlevo-rerun --lib --no-default-features -- -D warnings
+          cargo clippy -p rlevo-rerun --lib --profile test --no-default-features -- -D warnings
+          cargo test -p rlevo-rerun --no-default-features
+
+      - name: Lint rlevo-rerun live feature
+        run: |
+          cargo clippy -p rlevo-rerun --lib --test live --features live -- -D warnings
+          cargo clippy -p rlevo-rerun --lib --profile test --features live -- -D warnings
+
   # ADR 0080: no library crate selects a Burn backend. Every other job here
   # builds several workspace members at once, and cargo then unifies features
   # across them: a test target's `burn/flex` reaches the library under test, so

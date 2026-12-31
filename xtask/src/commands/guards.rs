@@ -15,6 +15,7 @@
 //! | `only-umbrella-and-sinks-depend-on-harness` | no published crate depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`) (`docs/rules.md` section 10, ADR 0084) | `cargo metadata` |
 //! | `umbrella-defaults-carry-no-viz` | `rlevo`'s default features turn on no viz, recording or `rerun` feature (ADR 0084) | `cargo metadata` |
 //! | `published-graphs-reach-no-viz` | no published crate reaches a viz package at its default features, in its build or its test build; `rlevo-rerun` alone may reach `rerun`, and a viz package only through it (`docs/rules.md` section 10) | `cargo tree` |
+//! | `rerun-defaults-reach-no-server` | `rlevo-rerun`'s default features do not reach `re_grpc_server` (`docs/rules.md` section 10, ADR 0123) | `cargo tree` |
 //! | `no-manifest-names-a-ui-crate` | no workspace member names `ratatui`, `crossterm`, `leptos`, or `wasm-bindgen`, in any dependency section or behind any feature (ADR 0096, ADR 0105) | `cargo metadata` |
 //! | `katex-headers-identical` | the `katex-header.html` copies stay byte-identical (`CLAUDE.md`) | the files |
 //!
@@ -23,7 +24,7 @@
 //! ```text
 //! GUARD PASS evolution-names-no-environment :: 81 source files, none names the environment contract
 //! GUARD FAIL katex-headers-identical :: crates/rlevo-hybrid/katex-header.html differs from crates/rlevo-core/katex-header.html
-//! 1 of 6 guards failed.
+//! 1 of 7 guards failed.
 //! ```
 //!
 //! A failed guard exits non-zero. Fix the code, or change the rule, its
@@ -79,6 +80,10 @@ const RERUN_ADAPTER: &str = "rlevo-rerun";
 /// its gRPC client, and `crossterm` sits under a table printer.
 const RERUN: &str = "rerun";
 
+/// Live streaming gRPC server crate: opt-in behind `rlevo-rerun/live` and
+/// forbidden in `rlevo-rerun`'s default dependency graph (ADR 0123).
+const RERUN_GRPC_SERVER: &str = "re_grpc_server";
+
 /// Legacy feature name still rejected defensively in umbrella defaults.
 const RECORD: &str = "record";
 
@@ -113,6 +118,7 @@ pub fn handle_command(_args: &GuardsCmdArgs, _env: Environment, _ctx: Context) -
         only_umbrella_and_sinks_depend_on_harness(&metadata),
         umbrella_defaults_carry_no_viz(&metadata)?,
         published_graphs_reach_no_viz(&metadata)?,
+        rerun_defaults_reach_no_server()?,
         no_manifest_names_a_ui_crate(&metadata),
         katex_headers_identical(&root)?,
     ];
@@ -438,6 +444,30 @@ fn published_graphs_reach_no_viz(metadata: &Value) -> Result<Verdict> {
     })
 }
 
+// ---- rerun-defaults-reach-no-server ----------------------------------------
+
+/// Whether `names` (the resolved default dependency graph of `rlevo-rerun`)
+/// contains [`RERUN_GRPC_SERVER`].
+fn default_graph_reaches_server(names: &BTreeSet<String>) -> bool {
+    names.contains(RERUN_GRPC_SERVER)
+}
+
+fn rerun_defaults_reach_no_server() -> Result<Verdict> {
+    let name = "rerun-defaults-reach-no-server";
+    let names = resolved_names(RERUN_ADAPTER, None)?;
+    let mut violations = Vec::new();
+    if default_graph_reaches_server(&names) {
+        violations.push(format!(
+            "{RERUN_ADAPTER} reaches {RERUN_GRPC_SERVER} at its default features (`cargo tree -e normal,dev -p {RERUN_ADAPTER} -i {RERUN_GRPC_SERVER}`)"
+        ));
+    }
+    Ok(Verdict {
+        name,
+        violations,
+        checked: format!("{RERUN_ADAPTER} default graph does not reach {RERUN_GRPC_SERVER}"),
+    })
+}
+
 // ---- no-manifest-names-a-ui-crate ------------------------------------------
 
 /// `cargo metadata` lists every dependency a manifest declares, optional or
@@ -726,5 +756,20 @@ mod tests {
             no_manifest_names_a_ui_crate(&workspace(&[])).violations,
             ["no workspace member found; this guard checks nothing"]
         );
+    }
+
+    #[test]
+    fn rerun_defaults_server_guard_detects_re_grpc_server() {
+        let clean = names(&["rlevo-rerun", "rerun", "re_sdk", "re_grpc_client"]);
+        assert!(!default_graph_reaches_server(&clean));
+
+        let dirty = names(&[
+            "rlevo-rerun",
+            "rerun",
+            "re_sdk",
+            "re_grpc_client",
+            "re_grpc_server",
+        ]);
+        assert!(default_graph_reaches_server(&dirty));
     }
 }

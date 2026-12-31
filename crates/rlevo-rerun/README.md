@@ -109,6 +109,41 @@ its whiskers, quartiles and median, which `EvolutionaryLoop` reports as
 `ea/fitness/...`. Any five metrics named `<family>/{whisker_lo, q25,
 median, q75, whisker_hi}` are drawn so.
 
+## Live mode (`live` feature)
+
+By default `rlevo-rerun` writes only `.rrd` / `.rbl` files and does not build
+`re_grpc_server`. Enable the opt-in `live` feature to stream a running suite
+into a local Rerun viewer over loopback gRPC (`127.0.0.1`) while still writing
+the exact same on-disk recordings:
+
+```sh
+cargo add rlevo-rerun --features live
+```
+
+```rust,ignore
+use rlevo_rerun::{LiveConfig, RerunConfig, RerunSink};
+
+let config = RerunConfig::new("runs", "ppo").with_live(LiveConfig::default());
+let mut sink = RerunSink::new(config)?;
+// When `on_suite_start` runs, `sink.live_url()` returns
+// `Some("rerun+http://127.0.0.1:9876/proxy")` and logs `rerun <url>` via
+// `tracing::info!`.
+```
+
+- **Loopback only:** always binds `127.0.0.1` (default port `9876`, or `0` for
+  an ephemeral loopback port). If the port is occupied, the sink warns once
+  and falls back cleanly to file-only mode.
+- **Bounded memory:** `LiveConfig::default()` caps in-memory history for
+  late-connecting viewers at `256 MiB` (evicting oldest temporal chunks FIFO
+  while keeping static data, store metadata, and blueprints; set `0` for
+  zero-history live tailing).
+- **Live cadence & blueprints:** switches chunk batching from `10 s` to
+  `200 ms` (still overridable via `RERUN_FLUSH_TICK_SECS`), pushes an
+  immediate Stage 1 skeleton blueprint, debounced (`500 ms`) Stage 2 layout
+  refreshes as new metrics/frames/fans appear, and the exact Stage 3 final
+  blueprint (with the Markdown **Summary** tab) at `on_suite_end` — all with
+  `make_default: true, make_active: false`.
+
 ## Versions
 
 rerun guarantees that a recording opens only across adjacent minor

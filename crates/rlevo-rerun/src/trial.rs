@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+#[cfg(feature = "live")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -196,6 +198,14 @@ pub(crate) struct TrialStream {
     kept: Mutex<KeptByName>,
     /// What the trial's frames have drawn.
     frames: Mutex<FrameState>,
+    /// Optional suite-scoped live server sink.
+    #[cfg(feature = "live")]
+    live: Option<crate::live::SharedLiveSink>,
+    /// Set with `Release` after inserting a brand-new `(metric, phase)` or
+    /// drawing the first frame; cleared with `AcqRel` before snapshotting
+    /// for live Stage 2 blueprint refreshes.
+    #[cfg(feature = "live")]
+    layout_dirty: AtomicBool,
 }
 
 /// What a trial's frames have drawn so far.
@@ -243,7 +253,7 @@ pub(crate) struct FrameView {
     pub(crate) bounds: Option<Rect>,
 }
 
-/// How rows are gathered into chunks before they are written.
+/// How rows are gathered into chunks before they are written in offline mode.
 ///
 /// rerun's default writes what it has every 200 ms, which suits a live
 /// viewer. Here a trial logs a row or two per entity in that time, so nearly
@@ -256,24 +266,89 @@ pub(crate) struct FrameView {
 /// where it was the last fifth of a second. A trial that ends is flushed
 /// whole. rerun's `RERUN_FLUSH_TICK_SECS` overrides the interval, and its
 /// other batching variables their own settings.
-const BATCHING: ChunkBatcherConfig = ChunkBatcherConfig {
+const OFFLINE_BATCHING: ChunkBatcherConfig = ChunkBatcherConfig {
     flush_tick: Duration::from_secs(10),
     ..ChunkBatcherConfig::DEFAULT
 };
 
-/// [`BATCHING`], with rerun's environment variables applied over it.
+/// Live-mode chunk batching: 200 ms cadence so curves and frames arrive
+/// smoothly in a connected viewer while `RERUN_FLUSH_TICK_SECS` still
+/// overrides it via [`ChunkBatcherConfig::apply_env`].
+#[cfg(feature = "live")]
+const LIVE_BATCHING: ChunkBatcherConfig = ChunkBatcherConfig {
+    flush_tick: Duration::from_millis(200),
+    ..ChunkBatcherConfig::DEFAULT
+};
+
+/// [`OFFLINE_BATCHING`] (or [`LIVE_BATCHING`] when `live` is true), with
+/// rerun's environment variables applied over it.
 ///
 /// rerun reads them itself only for a stream given no configuration, so a
 /// stream given this one must apply them.
-pub(crate) fn batching() -> ChunkBatcherConfig {
-    BATCHING.apply_env().unwrap_or_else(|error| {
+pub(crate) fn batching(live: bool) -> ChunkBatcherConfig {
+    #[cfg(feature = "live")]
+    let base = if live {
+        LIVE_BATCHING
+    } else {
+        OFFLINE_BATCHING
+    };
+    #[cfg(not(feature = "live"))]
+    let base = {
+        let _ = live;
+        OFFLINE_BATCHING
+    };
+    base.apply_env().unwrap_or_else(|error| {
         tracing::warn!(
             target: "rlevo_rerun",
             %error,
             "a rerun batching variable could not be read; it is ignored"
         );
-        BATCHING
+        base
     })
+}
+
+/// Opens a recording stream that writes to `path`, and when `live` is `Some`,
+/// simultaneously tees every chunk to the suite's live gRPC server.
+pub(crate) fn open_recording_stream(
+    app_id: &str,
+    run_id: &str,
+    path: &std::path::Path,
+    #[cfg(feature = "live")] live: Option<&crate::live::SharedLiveSink>,
+) -> Result<RecordingStream, rerun::RecordingStreamError> {
+    open_recording_stream_inner(
+        app_id,
+        run_id,
+        path,
+        #[cfg(feature = "live")]
+        live,
+        rerun::decide_logging_enabled(true),
+    )
+}
+
+fn open_recording_stream_inner(
+    app_id: &str,
+    run_id: &str,
+    path: &std::path::Path,
+    #[cfg(feature = "live")] live: Option<&crate::live::SharedLiveSink>,
+    enabled: bool,
+) -> Result<RecordingStream, rerun::RecordingStreamError> {
+    if !enabled {
+        return Ok(RecordingStream::disabled());
+    }
+    #[cfg(feature = "live")]
+    if let Some(shared) = live {
+        let file_sink = rerun::sink::FileSink::new(path)?;
+        let sinks: Vec<Box<dyn rerun::sink::LogSink>> =
+            vec![Box::new(file_sink), Box::new(shared.clone())];
+        return RecordingStreamBuilder::new(rerun_app_id(app_id))
+            .recording_id(run_id)
+            .batcher_config(batching(true))
+            .set_sinks(sinks);
+    }
+    RecordingStreamBuilder::new(rerun_app_id(app_id))
+        .recording_id(run_id)
+        .batcher_config(batching(false))
+        .save(path)
 }
 
 /// An update logged before its trial's stream was open.
@@ -403,7 +478,11 @@ pub(crate) fn trial_file_name(
 }
 
 impl TrialStream {
-    pub(crate) fn new(identity: TrialIdentity, output_dir: &std::path::Path) -> Self {
+    pub(crate) fn new(
+        identity: TrialIdentity,
+        output_dir: &std::path::Path,
+        #[cfg(feature = "live")] live: Option<crate::live::SharedLiveSink>,
+    ) -> Self {
         let file = trial_file_name(
             &identity.label,
             identity.env_idx,
@@ -423,6 +502,10 @@ impl TrialStream {
             styled: Mutex::new(HashSet::new()),
             kept: Mutex::new(BTreeMap::new()),
             frames: Mutex::new(FrameState::default()),
+            #[cfg(feature = "live")]
+            live,
+            #[cfg(feature = "live")]
+            layout_dirty: AtomicBool::new(false),
         }
     }
 
@@ -535,12 +618,15 @@ impl TrialStream {
 
     fn open(&self, kind: TrialKind) -> Option<RecordingStream> {
         let app_id = application_id(kind, &self.identity.suite_envs);
-        // `save` replaces a file already there, which is what a resumed run's
-        // pending trial wants.
-        let stream = RecordingStreamBuilder::new(rerun_app_id(&app_id))
-            .recording_id(self.identity.run_id.as_str())
-            .batcher_config(batching())
-            .save(&self.path);
+        // `save` / `FileSink::new` replaces a file already there, which is what
+        // a resumed run's pending trial wants.
+        let stream = open_recording_stream(
+            &app_id,
+            self.identity.run_id.as_str(),
+            &self.path,
+            #[cfg(feature = "live")]
+            self.live.as_ref(),
+        );
         let stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
@@ -697,16 +783,23 @@ impl TrialStream {
         values: &[f64],
         names: &[String],
     ) {
-        {
+        let inserted = {
             let mut logged = self.logged.lock();
             // A name already seen is found by `&str`, and a phase already
             // seen is not inserted again: neither allocates.
             if let Some(phases) = logged.get_mut(metric) {
-                phases.insert(phase);
+                phases.insert(phase)
             } else {
                 logged.insert(metric.to_string(), BTreeSet::from([phase]));
+                true
             }
+        };
+        #[cfg(feature = "live")]
+        if inserted {
+            self.layout_dirty.store(true, Ordering::Release);
         }
+        #[cfg(not(feature = "live"))]
+        let _ = inserted;
         let path = self.metric_path(metric, phase);
         if self.styled.lock().insert(path.clone()) {
             let lines = if let Some((_, place)) = fan::member(metric, phase) {
@@ -797,7 +890,14 @@ impl TrialStream {
                 Drawn::Boxes(boxes) => self.log_at(stream, path.clone(), times, boxes),
                 Drawn::Image(image) => self.log_at(stream, path.clone(), times, image),
             }
+            let first_drawn = !state.drawn;
             state.drawn = true;
+            #[cfg(feature = "live")]
+            if first_drawn {
+                self.layout_dirty.store(true, Ordering::Release);
+            }
+            #[cfg(not(feature = "live"))]
+            let _ = first_drawn;
             state.last.insert(path.clone(), part.clone());
             present.insert(path);
         }
@@ -836,6 +936,25 @@ impl TrialStream {
         std::mem::take(&mut *self.logged.lock())
             .into_iter()
             .flat_map(|(name, phases)| phases.into_iter().map(move |phase| (name.clone(), phase)))
+            .collect()
+    }
+
+    /// Returns whether a new metric/phase or first drawn frame was logged
+    /// since the last check, clearing the flag with `AcqRel` before callers
+    /// snapshot `self.logged` / `self.frames`.
+    #[cfg(feature = "live")]
+    pub(crate) fn take_layout_dirty(&self) -> bool {
+        self.layout_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Non-destructive snapshot of the `(metric, phase)` pairs logged so far,
+    /// used to build live blueprint refreshes while the trial is still running.
+    #[cfg(feature = "live")]
+    pub(crate) fn snapshot_logged(&self) -> BTreeSet<(String, Option<&'static str>)> {
+        self.logged
+            .lock()
+            .iter()
+            .flat_map(|(name, phases)| phases.iter().map(move |&phase| (name.clone(), phase)))
             .collect()
     }
 
@@ -959,9 +1078,76 @@ mod tests {
         assert_eq!(metric_origin("cartpole", "//", None), unnamed);
     }
 
+    fn make_trial(identity: TrialIdentity, dir: &std::path::Path) -> TrialStream {
+        TrialStream::new(
+            identity,
+            dir,
+            #[cfg(feature = "live")]
+            None,
+        )
+    }
+
+    #[test]
+    fn batching_uses_ten_seconds_offline_and_200ms_live() {
+        if std::env::var_os("RERUN_FLUSH_TICK_SECS").is_some() {
+            return;
+        }
+        assert_eq!(batching(false).flush_tick, Duration::from_secs(10));
+        #[cfg(feature = "live")]
+        assert_eq!(batching(true).flush_tick, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn disabled_open_recording_stream_creates_no_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let offline_path = dir.path().join("offline.rrd");
+        let stream = open_recording_stream_inner(
+            "rlevo-episodic:cartpole",
+            "00000000000000d2",
+            &offline_path,
+            #[cfg(feature = "live")]
+            None,
+            false,
+        )
+        .expect("disabled offline stream");
+        assert!(!stream.is_enabled());
+        assert!(!offline_path.exists());
+
+        #[cfg(feature = "live")]
+        {
+            use rerun::sink::{LogSink, SinkFlushError};
+            use std::sync::Arc;
+
+            struct NoopSink;
+            impl LogSink for NoopSink {
+                fn send(&self, _msg: rerun::log::LogMsg) {}
+                fn flush_blocking(&self, _timeout: Duration) -> Result<(), SinkFlushError> {
+                    Ok(())
+                }
+            }
+
+            let live_path = dir.path().join("live.rrd");
+            let server = Arc::new(crate::live::LiveServer::from_test_sink(
+                9876,
+                Box::new(NoopSink),
+            ));
+            let shared = server.shared_sink();
+            let stream = open_recording_stream_inner(
+                "rlevo-episodic:cartpole",
+                "00000000000000d2",
+                &live_path,
+                Some(&shared),
+                false,
+            )
+            .expect("disabled live stream");
+            assert!(!stream.is_enabled());
+            assert!(!live_path.exists());
+        }
+    }
+
     #[test]
     fn a_trial_path_is_its_origin_its_label_and_its_index() {
-        let stream = TrialStream::new(identity("my run", "env/1", 3), std::path::Path::new("."));
+        let stream = make_trial(identity("my run", "env/1", 3), std::path::Path::new("."));
         for (metric, phase) in [
             ("rl/policy_loss", None),
             ("episode_length", Some("train")),
@@ -1073,7 +1259,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let trial = TrialStream::new(identity("ppo", "cartpole", 0), dir.path());
+        let trial = make_trial(identity("ppo", "cartpole", 0), dir.path());
         // Held until the stream opens.
         trial.log_update(Some(4), vec![("rl/policy_loss", 0.5), ("rl/entropy", 1.0)]);
         let stream = trial.stream(TrialKind::Episodic).expect("an open stream");
@@ -1110,7 +1296,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let trial = TrialStream::new(identity("ppo", "cartpole", 0), dir.path());
+        let trial = make_trial(identity("ppo", "cartpole", 0), dir.path());
         // Held until the stream opens, and kept when it is written.
         trial.log_update(Some(4), vec![("rl/loss", 0.5)]);
         let stream = trial.stream(TrialKind::Episodic).expect("an open stream");
@@ -1156,7 +1342,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let trial = TrialStream::new(identity("cmaes", "sphere", 1), dir.path());
+        let trial = make_trial(identity("cmaes", "sphere", 1), dir.path());
         let stream = trial.stream(TrialKind::Generation).expect("an open stream");
         trial.log_metric(stream, "ea/best_fitness", None, &[("generation", 1)], 3.0);
         trial.log_metric(stream, "ea/best_fitness", None, &[("generation", 2)], 2.0);

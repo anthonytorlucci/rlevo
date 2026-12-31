@@ -28,12 +28,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rerun::{EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
+use rerun::{EntityPath, EntityPathPart, RecordingStream};
 
 use crate::frame;
 use crate::trial::{
-    FNV1A_OFFSET, Kept, Rows, SeriesKey, TrialKind, batching, fnv1a_64, metric_label_root,
-    rerun_app_id,
+    FNV1A_OFFSET, Kept, Rows, SeriesKey, TrialKind, fnv1a_64, metric_label_root,
+    open_recording_stream,
 };
 
 /// Each series, and each trial's rows of it, by trial index.
@@ -381,11 +381,15 @@ pub(crate) fn write(
     path: &Path,
     file: &BandFile<'_>,
     bands: &[Band<'_>],
+    #[cfg(feature = "live")] live: Option<&crate::live::SharedLiveSink>,
 ) -> Result<u64, rerun::RecordingStreamError> {
-    let stream = RecordingStreamBuilder::new(rerun_app_id(file.app_id))
-        .recording_id(file.run_id)
-        .batcher_config(batching())
-        .save(path)?;
+    let stream = open_recording_stream(
+        file.app_id,
+        file.run_id,
+        path,
+        #[cfg(feature = "live")]
+        live,
+    )?;
     // The wall clock would make two runs of one seed differ.
     stream.set_log_time_enabled(false);
     let timeline = file.kind.band_timeline();

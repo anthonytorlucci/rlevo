@@ -11,6 +11,29 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Rerun live streaming mode behind opt-in `rlevo-rerun/live` feature**
+  (`rlevo-rerun`, `xtask`, CI; ADR 0123):
+  - Added off-by-default `live = ["rerun/server"]` feature to `rlevo-rerun`,
+    exposing `#[non_exhaustive]` `LiveConfig` (`DEFAULT_PORT = 9876`,
+    `DEFAULT_MEMORY_LIMIT_BYTES = 256 MiB`, `const fn` `with_port` and
+    `with_memory_limit_bytes`), `RerunConfig::live` / `RerunConfig::with_live`,
+    and `RerunSink::live_url()` with zero Rerun types in the public API.
+  - Added suite-scoped `LiveServer` (strictly bound to `127.0.0.1`, ephemeral
+    `port = 0` TOCTOU retry, `flush_blocking` startup barrier, process-local
+    fixed-port release grace window, warn-once fallback to file-only mode on
+    bind conflict) and `SharedLiveSink` fan-in teeing every trial, cross-seed
+    band, and static Markdown summary to both on-disk `.rrd` files and the
+    live gRPC server (`200 ms` live `flush_tick`, overridable via
+    `RERUN_FLUSH_TICK_SECS`).
+  - Added three-phase progressive live blueprint delivery (immediate Stage 1
+    skeleton with step-0 frame union and CoEA detection, `500 ms` debounced
+    Stage 2 layout refreshes with atomic dirty tracking and no-op suppression,
+    and exact Stage 3 final blueprint with `Summary` tab at `on_suite_end`, all
+    with `make_default: true, make_active: false`).
+  - Added 7th layering guard `rerun-defaults-reach-no-server` in `xtask`,
+    enabled `features: &["live"]` for `rlevo-rerun` in `FAST_CRATES`, and
+    added offline + live `rlevo-rerun` checks under CI's
+    `feature-orthogonality` job.
 - **Rerun blueprint UX, Markdown run summary, 2-D/band visual polish, and
   widened UI manifest guard** (`rlevo-rerun`, `xtask`):
   - Tracked logged metrics per environment in `RerunSink` (with
