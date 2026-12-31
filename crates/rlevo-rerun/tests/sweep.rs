@@ -39,7 +39,10 @@ use rlevo_environments::grids::{
     LavaGapEnv, MemoryConfig, MemoryEnv, MultiRoomEnv, UnlockEnv, UnlockPickupConfig,
     UnlockPickupEnv,
 };
+use rlevo_environments::locomotion::inverted_double_pendulum::InvertedDoublePendulum;
 use rlevo_environments::locomotion::inverted_pendulum::InvertedPendulum;
+use rlevo_environments::locomotion::reacher::Reacher;
+use rlevo_environments::locomotion::swimmer::Swimmer;
 use rlevo_environments::toy_text::blackjack::Blackjack;
 use rlevo_environments::toy_text::cliff_walking::CliffWalking;
 use rlevo_environments::toy_text::frozen_lake::{FrozenLake, FrozenLakeConfig};
@@ -266,6 +269,15 @@ fn tabular_physics_and_wrappers(dir: &Path, swept: &mut Vec<String>) {
     });
     go(dir, swept, "inverted_pendulum", &|d, n| {
         sweep(d, n, InvertedPendulum::default(), zeros())
+    });
+    go(dir, swept, "inverted_double_pendulum", &|d, n| {
+        sweep(d, n, InvertedDoublePendulum::default(), zeros())
+    });
+    go(dir, swept, "reacher", &|d, n| {
+        sweep(d, n, Reacher::default(), zeros())
+    });
+    go(dir, swept, "swimmer", &|d, n| {
+        sweep(d, n, Swimmer::default(), zeros())
     });
     // The wrappers, around one of them.
     go(dir, swept, "time_limit", &|d, n| {

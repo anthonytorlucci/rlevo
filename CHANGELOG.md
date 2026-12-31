@@ -11,6 +11,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **3-D locomotion `Scene` primitives, shared `Rapier3DWorld` drawer, and
+  `Spatial3DView` camera tracking** (`rlevo-core`, `rlevo-environments`,
+  `rlevo-rerun`; ADR 0124, closes #306):
+  - Added right-handed `+z`-up 3-D rigid-body primitives to
+    `rlevo_core::render`: `Point3`, `Quaternion` (scalar-first `(w, x, y, z)`
+    with `Default -> IDENTITY`), `Pose3` (`Default -> IDENTITY`),
+    `#[non_exhaustive] Shape3D` (`cuboid`, `capsule` from body-local endpoints
+    `(a, b, radius)`, `sphere`), `Primitive::Body3D`, and
+    `Scene::{with_body3d, with_box3d, with_capsule3d, with_sphere3d, with_camera_target, camera_target}`.
+  - Added one shared `Rapier3DWorld::draw_bodies` helper in
+    `rlevo-environments` and wired `SceneSource` across all four locomotion
+    environments — replacing `InvertedPendulum`'s 2-D stick figure and adding
+    3-D drawing to `InvertedDoublePendulum`, `Reacher`, and `Swimmer`, with
+    root position scalars (`x_position`, plus `y_position` for `Swimmer`) and
+    camera tracking (`cart` / `segment0`, omitted for anchored `Reacher`).
+  - Updated `rlevo-rerun` to log static `ViewCoordinates::RIGHT_HAND_Z_UP()`,
+    static solid-fill `Boxes3D` / `Capsules3D` / `Ellipsoids3D` (with
+    pure-`f32` local capsule endpoint alignment and persistent `static_shapes`
+    cross-variant `clear_fields()`), temporal `Transform3D` poses via
+    `rerun::Quaternion::from_wxyz`, actor-blue cues for `torso`/`segment0`,
+    and `"3D"` `Spatial3DView` blueprints with a `z = 0` `LineGrid3D`
+    (`Plane3D::XY`) and optional `EyeControls3D::with_tracking_entity`.
 - **Rerun live streaming mode behind opt-in `rlevo-rerun/live` feature**
   (`rlevo-rerun`, `xtask`, CI; ADR 0123):
   - Added off-by-default `live = ["rerun/server"]` feature to `rlevo-rerun`,

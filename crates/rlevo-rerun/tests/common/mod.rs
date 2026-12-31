@@ -169,6 +169,13 @@ pub struct View {
     /// The x and y ranges a 2-D view is given (`/view/<id>/VisualBounds2D`),
     /// if any.
     pub visual_bounds: Option<([f64; 2], [f64; 2])>,
+    /// Whether `<view>/LineGrid3D` is explicitly visible (`LineGrid3D:visible`).
+    pub line_grid_visible: Option<bool>,
+    /// The plane on `<view>/LineGrid3D` (`LineGrid3D:plane`), as `[nx, ny, nz, d]`.
+    pub line_grid_plane: Option<[f32; 4]>,
+    /// The tracked entity path on `<view>/EyeControls3D`
+    /// (`EyeControls3D:tracking_entity`), if set.
+    pub tracking_entity: Option<String>,
 }
 
 /// A container of a blueprint: its entity (`/container/<id>`), kind
@@ -297,6 +304,42 @@ fn plot_legend(
     }
 }
 
+/// Reads `<view>/LineGrid3D` visibility and plane, if logged.
+fn line_grid_3d(store: &ChunkStore, view: &EntityPath) -> (Option<bool>, Option<[f32; 4]>) {
+    let entity = view.join(&EntityPath::from("LineGrid3D"));
+    let visible = store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::components::Visible>("LineGrid3D:visible".into())
+                .flat_map(|v| v.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|v| v.0.0)
+        .next();
+    let plane = store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::components::Plane3D>("LineGrid3D:plane".into())
+                .flat_map(|p| p.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|p| p.0.0)
+        .next();
+    (visible, plane)
+}
+
+/// Reads `<view>/EyeControls3D:tracking_entity`, if logged.
+fn tracking_entity(store: &ChunkStore, view: &EntityPath) -> Option<String> {
+    let entity = view.join(&EntityPath::from("EyeControls3D"));
+    strings(store, &entity, "EyeControls3D:tracking_entity")
+        .into_iter()
+        .next()
+}
+
 /// Reads a single `PanelState` component on a panel entity.
 fn panel_state(
     store: &ChunkStore,
@@ -400,20 +443,26 @@ pub fn read_blueprint(path: &Path) -> Layout {
             .filter(move |e| e.len() == 2 && e.to_string().starts_with(&format!("/{root}/")))
     };
     let views = under("view")
-        .map(|e| View {
-            entity: e.to_string(),
-            title: one_string(&store, e, "ViewBlueprint:display_name"),
-            origin: one_string(&store, e, "ViewBlueprint:space_origin"),
-            class: one_string(&store, e, "ViewBlueprint:class_identifier"),
-            contents: strings(
-                &store,
-                &e.join(&EntityPath::from("ViewContents")),
-                "ViewContents:query",
-            ),
-            time_ranges: time_ranges(&store, e),
-            time_axis_link: time_axis_link(&store, e),
-            plot_legend: plot_legend(&store, e),
-            visual_bounds: visual_bounds(&store, e),
+        .map(|e| {
+            let (line_grid_visible, line_grid_plane) = line_grid_3d(&store, e);
+            View {
+                entity: e.to_string(),
+                title: one_string(&store, e, "ViewBlueprint:display_name"),
+                origin: one_string(&store, e, "ViewBlueprint:space_origin"),
+                class: one_string(&store, e, "ViewBlueprint:class_identifier"),
+                contents: strings(
+                    &store,
+                    &e.join(&EntityPath::from("ViewContents")),
+                    "ViewContents:query",
+                ),
+                time_ranges: time_ranges(&store, e),
+                time_axis_link: time_axis_link(&store, e),
+                plot_legend: plot_legend(&store, e),
+                visual_bounds: visual_bounds(&store, e),
+                line_grid_visible,
+                line_grid_plane,
+                tracking_entity: tracking_entity(&store, e),
+            }
         })
         .collect();
     let containers = under("container")
@@ -572,6 +621,16 @@ fn assert_views_match_data_inner(layout: &Layout, run_dir: &Path, check_label_sc
     }
     for view in &layout.views {
         if view.class == "2D" {
+            if check_label_scoped {
+                assert_frame_view(view, run_dir);
+            }
+            continue;
+        }
+        if view.class == "3D" {
+            assert_eq!(
+                view.visual_bounds, None,
+                "3-D view must not carry VisualBounds2D: {view:?}"
+            );
             if check_label_scoped {
                 assert_frame_view(view, run_dir);
             }
@@ -834,4 +893,117 @@ pub fn radii(
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// All static batches an entity holds for a typed Rerun component (ordered by
+/// monotonic `RowId` so `.last()` is deterministically the active static
+/// value), paired with how many non-static (temporal) chunks exist for it.
+pub fn static_components<C: rerun::Component>(
+    rec: &Recorded,
+    entity: &EntityPath,
+    component: rerun::ComponentIdentifier,
+) -> (Vec<Vec<C>>, usize) {
+    let mut static_chunks = Vec::new();
+    let mut temporal_chunks = 0;
+    for chunk in rec.store.iter_physical_chunks() {
+        if chunk.entity_path() != entity {
+            continue;
+        }
+        let rows: Vec<Vec<C>> = chunk
+            .iter_component::<C>(component)
+            .map(|vals| vals.to_vec())
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        if chunk.is_static() {
+            static_chunks.push((chunk.row_id_range(), rows));
+        } else {
+            temporal_chunks += 1;
+        }
+    }
+    static_chunks.sort_by_key(|(range, _)| *range);
+    let static_batches = static_chunks
+        .into_iter()
+        .flat_map(|(_, rows)| rows)
+        .collect();
+    (static_batches, temporal_chunks)
+}
+
+/// An entity's temporal `Transform3D` translations on `frame`, sorted by time.
+///
+/// Uses `Chunk::iter_component_indices` so sparse chunks containing interleaved
+/// `Clear::flat()` or other archetypes keep exact frame timestamps.
+pub fn transform_translations(rec: &Recorded, entity: &EntityPath) -> Vec<(i64, [f32; 3])> {
+    let frame = TimelineName::try_new("frame").expect("a timeline name");
+    let component = rerun::Transform3D::descriptor_translation().component;
+    let mut rows = Vec::new();
+    for chunk in rec.store.iter_physical_chunks() {
+        if chunk.entity_path() != entity || chunk.is_static() {
+            continue;
+        }
+        for ((time, _row_id), vals) in chunk
+            .iter_component_indices(frame, component)
+            .zip(chunk.iter_component::<rerun::components::Translation3D>(component))
+        {
+            for t in vals.iter() {
+                rows.push((time.as_i64(), [t.x(), t.y(), t.z()]));
+            }
+        }
+    }
+    rows.sort_by_key(|row| row.0);
+    rows
+}
+
+/// An entity's temporal `Transform3D` translation batches (including empty
+/// `Transform3D::clear_fields()` batches) on `frame`, sorted by time.
+pub fn transform_translation_batches(
+    rec: &Recorded,
+    entity: &EntityPath,
+) -> Vec<(i64, Vec<[f32; 3]>)> {
+    let frame = TimelineName::try_new("frame").expect("a timeline name");
+    let component = rerun::Transform3D::descriptor_translation().component;
+    let mut rows = Vec::new();
+    for chunk in rec.store.iter_physical_chunks() {
+        if chunk.entity_path() != entity || chunk.is_static() {
+            continue;
+        }
+        for ((time, _row_id), vals) in chunk
+            .iter_component_indices(frame, component)
+            .zip(chunk.iter_component::<rerun::components::Translation3D>(component))
+        {
+            rows.push((
+                time.as_i64(),
+                vals.iter().map(|t| [t.x(), t.y(), t.z()]).collect(),
+            ));
+        }
+    }
+    rows.sort_by_key(|row| row.0);
+    rows
+}
+
+/// An entity's temporal `Transform3D` quaternions on `frame`, in Rerun's
+/// scalar-last `[x, y, z, w]` wire order, sorted by time.
+///
+/// Uses `Chunk::iter_component_indices` so sparse chunks containing interleaved
+/// `Clear::flat()` or other archetypes keep exact frame timestamps.
+pub fn transform_quaternions(rec: &Recorded, entity: &EntityPath) -> Vec<(i64, [f32; 4])> {
+    let frame = TimelineName::try_new("frame").expect("a timeline name");
+    let component = rerun::Transform3D::descriptor_quaternion().component;
+    let mut rows = Vec::new();
+    for chunk in rec.store.iter_physical_chunks() {
+        if chunk.entity_path() != entity || chunk.is_static() {
+            continue;
+        }
+        for ((time, _row_id), vals) in chunk
+            .iter_component_indices(frame, component)
+            .zip(chunk.iter_component::<rerun::components::RotationQuat>(component))
+        {
+            for q in vals.iter() {
+                rows.push((time.as_i64(), q.0.xyzw()));
+            }
+        }
+    }
+    rows.sort_by_key(|row| row.0);
+    rows
 }

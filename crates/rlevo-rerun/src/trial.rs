@@ -11,13 +11,13 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rerun::log::ChunkBatcherConfig;
 use rerun::{AsComponents, EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
-use rlevo_core::render::{Primitive, Rect, Scene};
+use rlevo_core::render::{Primitive, Rect, Scene, Shape3D};
 use rlevo_harness::sink::Frame;
 use rlevo_harness::summary::{EpisodeSummary, Phase};
 
 use crate::band::Thinned;
 use crate::fan;
-use crate::frame::{self, Drawn};
+use crate::frame::{self, Drawn, Drawn3D};
 
 /// The metric a frame's reward is logged as.
 pub(crate) const STEP_REWARD: &str = "env/reward";
@@ -208,6 +208,45 @@ pub(crate) struct TrialStream {
     layout_dirty: AtomicBool,
 }
 
+/// Spatial dimensionality of the parts drawn in a trial so far.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DrawnDim {
+    #[default]
+    None,
+    TwoD,
+    ThreeD,
+    Mixed,
+}
+
+impl DrawnDim {
+    fn is_drawn(self) -> bool {
+        self != Self::None
+    }
+
+    fn is_3d(self) -> bool {
+        matches!(self, Self::ThreeD | Self::Mixed)
+    }
+
+    /// Records a 2-D part and returns whether the trial now mixes 2-D and 3-D.
+    fn record_2d(&mut self) -> bool {
+        *self = match *self {
+            Self::None | Self::TwoD => Self::TwoD,
+            Self::ThreeD | Self::Mixed => Self::Mixed,
+        };
+        *self == Self::Mixed
+    }
+
+    /// Records a 3-D part and returns `(first_3d, is_mixed)`.
+    fn record_3d(&mut self) -> (bool, bool) {
+        let first_3d = !self.is_3d();
+        *self = match *self {
+            Self::None | Self::ThreeD => Self::ThreeD,
+            Self::TwoD | Self::Mixed => Self::Mixed,
+        };
+        (first_3d, *self == Self::Mixed)
+    }
+}
+
 /// What a trial's frames have drawn so far.
 #[derive(Debug, Default)]
 struct FrameState {
@@ -216,15 +255,25 @@ struct FrameState {
     /// Each part's path and what was last logged there, for the parts the
     /// last drawn frame had.
     last: HashMap<EntityPath, Primitive>,
+    /// Persistent record of the static 3-D shape currently stored at each
+    /// entity path. Never cleared on temporal `gone` / `Clear::flat()`, so
+    /// reappearance or cross-variant replacement always knows whether a prior
+    /// static archetype needs `clear_fields()`.
+    static_shapes: HashMap<EntityPath, Shape3D>,
     /// Part names in the order the trial first drew them: a part's place is
     /// its colour.
     order: Vec<String>,
     /// The first bounds a scene gave.
     bounds: Option<Rect>,
-    /// Whether any part was drawn.
-    drawn: bool,
-    /// Whether a primitive this crate does not draw was met, and warned of.
+    /// The first non-empty camera target part path a scene gave.
+    camera_target: Option<EntityPath>,
+    /// Dimensionality of parts drawn so far.
+    dim: DrawnDim,
+    /// Whether a primitive or 3-D shape this crate does not draw was met, and
+    /// warned of.
     warned: bool,
+    /// Whether a trial mixing 2-D and 3-D geometry was already warned of.
+    warned_mixed: bool,
 }
 
 impl FrameState {
@@ -244,13 +293,22 @@ impl FrameState {
     }
 }
 
+/// Spatial dimensionality and view configuration for a trial's frame view.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FrameSpace {
+    /// 2-D spatial view with optional scene bounds.
+    TwoD { bounds: Option<Rect> },
+    /// 3-D spatial view (`+z` up) with optional relative camera-target part path.
+    ThreeD { camera_target: Option<EntityPath> },
+}
+
 /// A trial's frames, for its view in the run's blueprint: the trial's
-/// environment name, its index, and the bounds its scene asked for.
+/// environment name, its index, and its 2-D/3-D spatial view configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FrameView {
     pub(crate) env_name: String,
     pub(crate) trial_idx: usize,
-    pub(crate) bounds: Option<Rect>,
+    pub(crate) space: FrameSpace,
 }
 
 /// How rows are gathered into chunks before they are written in offline mode.
@@ -845,11 +903,90 @@ impl TrialStream {
         }
     }
 
-    /// Logs a scene's parts. A part is logged only when it differs from what
-    /// was last logged at its path, so a layout that holds still costs one
-    /// row; a part the last scene had and this one has not is cleared, so
-    /// the viewer, which shows the latest value at the time cursor, does not
-    /// go on drawing it. A scalar part is a series, logged every frame.
+    /// Logs a single [`Primitive::Body3D`] part: static geometry on first sight
+    /// or shape change (clearing any prior static archetype on variant change)
+    /// and temporal `Transform3D` whenever the pose changes or the part
+    /// reappears. Returns `true` if drawn and `present` should keep `path`.
+    fn log_body3d_part(
+        &self,
+        stream: &RecordingStream,
+        state: &mut FrameState,
+        name: &str,
+        path: &EntityPath,
+        part: &Primitive,
+        times: &[(&'static str, i64)],
+    ) -> bool {
+        let Primitive::Body3D { shape, pose, .. } = part else {
+            return false;
+        };
+        let shape_unchanged = state.static_shapes.get(path) == Some(shape);
+        let drawn_3d = if shape_unchanged {
+            None
+        } else {
+            let colour = state.colour(name);
+            let Some(drawn) = frame::draw_shape3d(shape, colour) else {
+                if !state.warned {
+                    state.warned = true;
+                    tracing::warn!(
+                        target: "rlevo_rerun",
+                        part = name,
+                        "a 3-D scene shape of a kind this version does not draw is skipped"
+                    );
+                }
+                return false;
+            };
+            Some(drawn)
+        };
+        let (first_3d, is_mixed) = state.dim.record_3d();
+        if first_3d {
+            self.check(stream.log_static(
+                self.frame_root(),
+                &rerun::ViewCoordinates::RIGHT_HAND_Z_UP(),
+            ));
+        }
+        if is_mixed && !state.warned_mixed {
+            state.warned_mixed = true;
+            tracing::warn!(
+                target: "rlevo_rerun",
+                part = name,
+                "trial mixes 2-D and 3-D scene parts; classifying spatial view as 3-D"
+            );
+        }
+        if let Some(drawn) = drawn_3d {
+            if let Some(prev_shape) = state.static_shapes.get(path)
+                && std::mem::discriminant(prev_shape) != std::mem::discriminant(shape)
+            {
+                self.check(frame::clear_shape3d(stream, path.clone(), prev_shape));
+            }
+            let res = match &drawn {
+                Drawn3D::Boxes(boxes) => stream.log_static(path.clone(), boxes),
+                Drawn3D::Capsules(capsules) => stream.log_static(path.clone(), capsules),
+                Drawn3D::Ellipsoids(ellipsoids) => stream.log_static(path.clone(), ellipsoids),
+            };
+            self.check(res);
+            state.static_shapes.insert(path.clone(), shape.clone());
+        }
+        let pose_unchanged = matches!(
+            state.last.get(path),
+            Some(Primitive::Body3D { pose: prev_pose, .. }) if prev_pose == pose
+        );
+        if !pose_unchanged {
+            self.log_at(stream, path.clone(), times, &frame::draw_pose3(*pose));
+        }
+        state.last.insert(path.clone(), part.clone());
+        true
+    }
+
+    /// Logs a scene's parts.
+    ///
+    /// A 2-D part is logged temporally only when it differs from what was last
+    /// logged at its path; a 3-D body logs its [`Shape3D`] statically on first
+    /// appearance or shape change (clearing the prior static archetype when
+    /// the variant changes) and its [`Pose3`](rlevo_core::render::Pose3)
+    /// temporally via `Transform3D` when the pose changes. A part absent from
+    /// this frame is cleared temporally via `Clear::flat()` (which clears
+    /// temporal poses while leaving static 3-D shapes in the static store). A
+    /// scalar part is logged as a time series every frame.
     fn log_scene(
         &self,
         stream: &RecordingStream,
@@ -857,8 +994,18 @@ impl TrialStream {
         scene: &Scene,
         times: &[(&'static str, i64)],
     ) {
+        #[cfg(feature = "live")]
+        let before_key = (
+            state.dim.is_drawn(),
+            state.dim.is_3d(),
+            state.bounds.is_some(),
+            state.camera_target.is_some(),
+        );
         if state.bounds.is_none() {
             state.bounds = scene.bounds();
+        }
+        if state.camera_target.is_none() {
+            state.camera_target = scene.camera_target().and_then(frame::optional_part_path);
         }
         let root = self.frame_root();
         let mut present = HashSet::new();
@@ -869,6 +1016,12 @@ impl TrialStream {
                 continue;
             }
             let path = root.join(&frame::part_path(name));
+            if matches!(part, Primitive::Body3D { .. }) {
+                if self.log_body3d_part(stream, state, name, &path, part, times) {
+                    present.insert(path);
+                }
+                continue;
+            }
             if state.last.get(&path) == Some(part) {
                 present.insert(path);
                 continue;
@@ -884,20 +1037,31 @@ impl TrialStream {
                 }
                 continue;
             };
+            if let Some(prev_shape) = state.static_shapes.remove(&path) {
+                self.check(frame::clear_shape3d(stream, path.clone(), &prev_shape));
+            }
+            if matches!(state.last.get(&path), Some(Primitive::Body3D { .. })) {
+                self.log_at(
+                    stream,
+                    path.clone(),
+                    times,
+                    &rerun::Transform3D::clear_fields(),
+                );
+            }
+            if state.dim.record_2d() && !state.warned_mixed {
+                state.warned_mixed = true;
+                tracing::warn!(
+                    target: "rlevo_rerun",
+                    part = name,
+                    "trial mixes 2-D and 3-D scene parts; classifying spatial view as 3-D"
+                );
+            }
             match &drawn {
                 Drawn::Points(points) => self.log_at(stream, path.clone(), times, points),
                 Drawn::LineStrips(strips) => self.log_at(stream, path.clone(), times, strips),
                 Drawn::Boxes(boxes) => self.log_at(stream, path.clone(), times, boxes),
                 Drawn::Image(image) => self.log_at(stream, path.clone(), times, image),
             }
-            let first_drawn = !state.drawn;
-            state.drawn = true;
-            #[cfg(feature = "live")]
-            if first_drawn {
-                self.layout_dirty.store(true, Ordering::Release);
-            }
-            #[cfg(not(feature = "live"))]
-            let _ = first_drawn;
             state.last.insert(path.clone(), part.clone());
             present.insert(path);
         }
@@ -911,6 +1075,18 @@ impl TrialStream {
             state.last.remove(&path);
             self.log_at(stream, path, times, &rerun::Clear::flat());
         }
+        #[cfg(feature = "live")]
+        {
+            let after_key = (
+                state.dim.is_drawn(),
+                state.dim.is_3d(),
+                state.bounds.is_some(),
+                state.camera_target.is_some(),
+            );
+            if after_key != before_key {
+                self.layout_dirty.store(true, Ordering::Release);
+            }
+        }
     }
 
     /// The trial's frame root, `/env/<env name>/<label>/<trial idx>`.
@@ -922,10 +1098,18 @@ impl TrialStream {
     /// The view the trial's frames want in the blueprint, when it drew any.
     pub(crate) fn frame_view(&self) -> Option<FrameView> {
         let state = self.frames.lock();
-        state.drawn.then(|| FrameView {
+        state.dim.is_drawn().then(|| FrameView {
             env_name: self.identity.env_name.clone(),
             trial_idx: self.identity.trial_idx,
-            bounds: state.bounds,
+            space: if state.dim.is_3d() {
+                FrameSpace::ThreeD {
+                    camera_target: state.camera_target.clone(),
+                }
+            } else {
+                FrameSpace::TwoD {
+                    bounds: state.bounds,
+                }
+            },
         })
     }
 

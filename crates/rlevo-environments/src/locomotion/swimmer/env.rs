@@ -1336,3 +1336,74 @@ mod tests {
         }
     }
 }
+
+/// Draws the 3-segment planar swimmer in right-handed `+z`-up 3-D world
+/// coordinates via `Rapier3DWorld::draw_bodies`: `segment0`, `segment1`, and
+/// `segment2` (X-aligned capsules), the scalars `x_position` and `y_position`
+/// (`segment0` world position), and `camera_target = "segment0"` (ADR 0124).
+///
+/// # Panics
+///
+/// `scene` panics if a body handle names no body in its world, a body's
+/// collider handle is missing, or a collider has an unsupported shape — each
+/// requiring a programming error in this crate (ADRs 0109, 0124).
+impl rlevo_core::render::SceneSource for Swimmer {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        let root_pos = Rapier3DBackend::get_pose(&self.world, self.state.segment0).position;
+        self.world
+            .draw_bodies(&[
+                ("segment0", self.state.segment0),
+                ("segment1", self.state.segment1),
+                ("segment2", self.state.segment2),
+            ])
+            .with_scalar("x_position", f64::from(root_pos[0]))
+            .with_scalar("y_position", f64::from(root_pos[1]))
+            .with_camera_target("segment0")
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point3, Primitive, SceneSource, Shape3D};
+
+    use super::{Swimmer, SwimmerConfig};
+
+    #[test]
+    fn swimmer_draws_3d_segments_xy_positions_and_camera_target() {
+        let config = SwimmerConfig::default();
+        let mut env = Swimmer::with_config(config.clone()).expect("valid config");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        assert_eq!(scene.camera_target(), Some("segment0"));
+
+        let part = |name: &str| scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p);
+        let half_l = config.segment_length * 0.5;
+        let expected_seg = Shape3D::capsule(
+            Point3::new(-half_l, 0.0, 0.0),
+            Point3::new(half_l, 0.0, 0.0),
+            config.segment_radius,
+        );
+
+        let mut seg0_pos = None;
+        for name in ["segment0", "segment1", "segment2"] {
+            let Some(Primitive::Body3D { shape, pose, .. }) = part(name) else {
+                panic!("expected Body3D for {name}");
+            };
+            assert_eq!(shape, &expected_seg);
+            if name == "segment0" {
+                seg0_pos = Some(pose.position);
+            }
+        }
+        let seg0_pos = seg0_pos.expect("segment0 present");
+
+        let Some(Primitive::Scalar { values: xv, .. }) = part("x_position") else {
+            panic!("expected Scalar for x_position");
+        };
+        let Some(Primitive::Scalar { values: yv, .. }) = part("y_position") else {
+            panic!("expected Scalar for y_position");
+        };
+        assert!((xv[0] - f64::from(seg0_pos.x)).abs() < 1e-6);
+        assert!((yv[0] - f64::from(seg0_pos.y)).abs() < 1e-6);
+    }
+}

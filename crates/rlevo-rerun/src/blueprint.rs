@@ -53,14 +53,14 @@ use std::path::Path;
 use rerun::external::re_log_msg::{BlueprintActivationCommand, LogMsg};
 use rerun::external::re_log_types::RecordingId;
 use rerun::external::re_sdk_types::blueprint::archetypes::{
-    ContainerBlueprint, PanelBlueprint, PlotLegend, TimeAxis, TimePanelBlueprint, ViewBlueprint,
-    ViewContents, ViewportBlueprint, VisualBounds2D,
+    ContainerBlueprint, EyeControls3D, LineGrid3D, PanelBlueprint, PlotLegend, TimeAxis,
+    TimePanelBlueprint, ViewBlueprint, ViewContents, ViewportBlueprint, VisualBounds2D,
 };
 use rerun::external::re_sdk_types::blueprint::components::{
     ColumnShare, ContainerKind, Corner2D, IncludedContent, PanelState, QueryExpression,
     RootContainer, TimeRange, TimelineName, ViewClass, VisualBounds2D as Bounds,
 };
-use rerun::external::re_sdk_types::components::{Name, Visible};
+use rerun::external::re_sdk_types::components::{Name, Plane3D, Visible};
 use rerun::external::re_sdk_types::encodings::{Bool, Float32, Range1D, Range2D, Uuid};
 use rerun::external::re_types_core::encodings::TimeRange as Range;
 use rerun::{EntityPath, EntityPathPart, RecordingStreamBuilder};
@@ -69,8 +69,8 @@ use rlevo_core::render::Rect;
 use crate::fan::{self, FanView};
 use crate::frame::view_ranges;
 use crate::trial::{
-    FNV1A_OFFSET, FrameView, TrialKind, fnv1a_64, frame_origin, metric_label_root, metric_origin,
-    rerun_app_id, summary_origin,
+    FNV1A_OFFSET, FrameSpace, FrameView, TrialKind, fnv1a_64, frame_origin, metric_label_root,
+    metric_origin, rerun_app_id, summary_origin,
 };
 
 /// Column shares for an environment's `Horizontal` split (spatial left,
@@ -163,8 +163,10 @@ struct ViewSpec {
 enum ViewKind {
     /// A metric's series, the run's trials of one environment overlaid.
     Series,
-    /// A trial's frames, in the region its scene's bounds ask for, if any.
-    Frames(Option<Rect>),
+    /// A trial's 2-D frames, in the region its scene's bounds ask for, if any.
+    Frames2D(Option<Rect>),
+    /// A trial's 3-D frames (`+z` up), with an optional full entity path to track.
+    Frames3D { tracking_entity: Option<EntityPath> },
     /// A trial's fan: the members' entities, listed, since the trial index
     /// ends each path and a query takes only a trailing `/**`.
     Fan(Vec<EntityPath>),
@@ -236,6 +238,22 @@ fn series_view(env: &str, metric: &str, phase: Option<&str>) -> ViewSpec {
     }
 }
 
+/// Builds a `ViewSpec` for a single trial's 2-D or 3-D frame view in `env`.
+fn frame_view_spec(env: &str, label: &str, view: &FrameView) -> ViewSpec {
+    let origin = frame_origin(env, label, view.trial_idx);
+    let kind = match &view.space {
+        FrameSpace::TwoD { bounds } => ViewKind::Frames2D(*bounds),
+        FrameSpace::ThreeD { camera_target } => ViewKind::Frames3D {
+            tracking_entity: camera_target.as_ref().map(|rel| origin.join(rel)),
+        },
+    };
+    ViewSpec {
+        title: format!("{env}, trial {}", view.trial_idx),
+        origin,
+        kind,
+    }
+}
+
 /// Builds the per-environment layouts for every environment in `env_names`
 /// that has at least one frame view, fan view, or metric view. Environments
 /// with nothing to show are omitted so no empty container is ever emitted.
@@ -255,11 +273,7 @@ pub(crate) fn layout(
             drawn.sort_by_key(|view| view.trial_idx);
             let frame_views: Vec<ViewSpec> = drawn
                 .into_iter()
-                .map(|view| ViewSpec {
-                    title: format!("{env}, trial {}", view.trial_idx),
-                    origin: frame_origin(env, label, view.trial_idx),
-                    kind: ViewKind::Frames(view.bounds),
-                })
+                .map(|view| frame_view_spec(env, label, view))
                 .collect();
 
             let mut own_fans: Vec<&FanView> =
@@ -399,7 +413,9 @@ fn log_view(
     // keep `label` and their own kind tag so titles never collide.
     let view_id = match view.kind {
         ViewKind::Series => id(&["view", application, env, &view.title]),
-        ViewKind::Frames(_) => id(&["frame-view", application, label, env, &view.title]),
+        ViewKind::Frames2D(_) | ViewKind::Frames3D { .. } => {
+            id(&["frame-view", application, label, env, &view.title])
+        }
         ViewKind::Fan(_) => id(&["fan-view", application, label, env, &view.title]),
         ViewKind::Summary => id(&["summary-view", application, label]),
     };
@@ -409,14 +425,18 @@ fn log_view(
             .iter()
             .map(|entity| QueryExpression(format!("+ {entity}").into()))
             .collect(),
-        ViewKind::Series | ViewKind::Frames(_) | ViewKind::Summary => {
+        ViewKind::Series
+        | ViewKind::Frames2D(_)
+        | ViewKind::Frames3D { .. }
+        | ViewKind::Summary => {
             vec![QueryExpression("$origin/**".into())]
         }
     };
     blueprint.log(format!("{path}/ViewContents"), &ViewContents::new(contents))?;
     let class = match view.kind {
         ViewKind::Series | ViewKind::Fan(_) => "TimeSeries",
-        ViewKind::Frames(_) => "2D",
+        ViewKind::Frames2D(_) => "2D",
+        ViewKind::Frames3D { .. } => "3D",
         ViewKind::Summary => "TextDocument",
     };
     blueprint.log(
@@ -444,9 +464,9 @@ fn log_view(
                     .with_visible(Visible(Bool(true))),
             )?;
         }
-        // A frame view shows the latest frame at the cursor, so it needs no
+        // A 2-D frame view shows the latest frame at the cursor, so it needs no
         // range; its bounds are the scene's own.
-        ViewKind::Frames(Some(bounds)) => {
+        ViewKind::Frames2D(Some(bounds)) => {
             let (x_range, y_range) = view_ranges(bounds);
             blueprint.log(
                 format!("{path}/VisualBounds2D"),
@@ -456,7 +476,23 @@ fn log_view(
                 })),
             )?;
         }
-        ViewKind::Frames(None) | ViewKind::Summary => {}
+        // A 3-D frame view renders the z = 0 ground grid explicitly on the XY
+        // plane and optionally follows a moving root entity.
+        ViewKind::Frames3D { tracking_entity } => {
+            blueprint.log(
+                format!("{path}/LineGrid3D"),
+                &LineGrid3D::new()
+                    .with_visible(Visible(Bool(true)))
+                    .with_plane(Plane3D::XY),
+            )?;
+            if let Some(target) = tracking_entity {
+                blueprint.log(
+                    format!("{path}/EyeControls3D"),
+                    &EyeControls3D::new().with_tracking_entity(target.to_string()),
+                )?;
+            }
+        }
+        ViewKind::Frames2D(None) | ViewKind::Summary => {}
     }
     Ok(IncludedContent(format!("/{path}").into()))
 }
@@ -925,7 +961,7 @@ mod tests {
         let frames = vec![FrameView {
             env_name: "grid".to_string(),
             trial_idx: 0,
-            bounds: None,
+            space: FrameSpace::TwoD { bounds: None },
         }];
         let envs = ["grid".to_string()];
         let layouts = layout(
@@ -951,6 +987,58 @@ mod tests {
         )
         .expect("blueprint store builds");
         assert_ne!(messages.len(), 0);
+    }
+
+    #[test]
+    fn frames_3d_layout_resolves_tracking_entity_and_builds_blueprint() {
+        let frames = vec![
+            FrameView {
+                env_name: "swimmer".to_string(),
+                trial_idx: 0,
+                space: FrameSpace::ThreeD {
+                    camera_target: Some(EntityPath::from("segment0")),
+                },
+            },
+            FrameView {
+                env_name: "reacher".to_string(),
+                trial_idx: 0,
+                space: FrameSpace::ThreeD {
+                    camera_target: None,
+                },
+            },
+        ];
+        let envs = ["swimmer".to_string(), "reacher".to_string()];
+        let layouts = layout(
+            TrialKind::Episodic,
+            "ppo",
+            &envs,
+            &BTreeMap::new(),
+            &frames,
+            &[],
+        );
+        assert_eq!(layouts.len(), 2);
+        assert_eq!(
+            layouts[0].frames[0].kind,
+            ViewKind::Frames3D {
+                tracking_entity: Some(EntityPath::from("/env/swimmer/ppo/0/segment0")),
+            }
+        );
+        assert_eq!(
+            layouts[1].frames[0].kind,
+            ViewKind::Frames3D {
+                tracking_entity: None,
+            }
+        );
+        let (messages, activation) = build(
+            TrialKind::Episodic,
+            "rlevo-episodic:reacher:swimmer",
+            "ppo",
+            &layouts,
+            false,
+        )
+        .expect("3-D blueprint builds");
+        assert!(!messages.is_empty());
+        assert!(activation.make_default && !activation.make_active);
     }
 
     #[test]

@@ -1777,5 +1777,120 @@ mod tests {
             assert!(sink.live_url().is_none());
             assert!(sink.run.is_none());
         }
+
+        #[test]
+        fn live_stage_2_upgrades_to_3d_view_with_line_grid_and_tracking_entity_before_suite_end() {
+            use rlevo_core::render::{Point3, Pose3};
+
+            if !rerun::decide_logging_enabled(true) {
+                return;
+            }
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (mut sink, captured) = start_with_capture(
+                dir.path(),
+                "0000000000000a04",
+                "ppo",
+                vec!["swimmer".to_string()],
+            );
+            let t0 = TrialInfo::new(
+                TrialKey {
+                    env_idx: 0,
+                    trial_idx: 0,
+                },
+                "swimmer".to_string(),
+                1,
+            );
+            sink.on_trial_start(&t0);
+
+            // Frame 0 arrives with a 2-D part first, then Stage 1 fires on episode 0.
+            let none = BTreeMap::new();
+            let scene_2d = Scene::new().with_points("marker", [Point2::new(0.0, 0.0)]);
+            sink.on_frame(
+                &t0,
+                &Frame::new(Phase::Evaluation, 0, 0, 0, None, &none, Some(&scene_2d)),
+            );
+            let ep0 = EpisodeSummary::new(Phase::Evaluation, 0, 5.0, 4, EpisodeStatus::Terminated);
+            sink.on_episode(&t0, &ep0);
+
+            let stage1 = DecodedLive::decode(&captured.lock());
+            assert_eq!(stage1.activations.len(), 1, "Stage 1 sent");
+            let stage1_views = stage1.view_titles_and_classes(&stage1.activations[0]);
+            assert!(
+                stage1_views
+                    .iter()
+                    .any(|(title, cls)| title == "swimmer, trial 0" && cls == "2D"),
+                "Stage 1 starts with 2D frame view: {stage1_views:?}"
+            );
+
+            // Expire debounce, then deliver a 3-D frame with `camera_target` before `on_suite_end`.
+            let expired = Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .expect("subtract 2s");
+            sink.run.as_mut().unwrap().live_bp.last_sent = Some(expired);
+
+            let scene_3d = Scene::new()
+                .with_capsule3d(
+                    "segment0",
+                    Point3::new(-0.5, 0.0, 0.0),
+                    Point3::new(0.5, 0.0, 0.0),
+                    0.1,
+                    Pose3::IDENTITY,
+                )
+                .with_camera_target("segment0");
+            sink.on_frame(
+                &t0,
+                &Frame::new(
+                    Phase::Evaluation,
+                    0,
+                    1,
+                    1,
+                    Some(1.0),
+                    &none,
+                    Some(&scene_3d),
+                ),
+            );
+
+            let stage2 = DecodedLive::decode(&captured.lock());
+            assert_eq!(
+                stage2.activations.len(),
+                2,
+                "Stage 2 refresh must fire before on_suite_end when 3-D + camera_target arrive"
+            );
+            stage2.assert_all_activations_default_not_active();
+            let stage2_bp_id = &stage2.activations[1].blueprint_id;
+            let stage2_views = stage2.view_titles_and_classes(&stage2.activations[1]);
+            assert!(
+                stage2_views
+                    .iter()
+                    .any(|(title, cls)| title == "swimmer, trial 0" && cls == "3D"),
+                "Stage 2 must upgrade frame view to 3D: {stage2_views:?}"
+            );
+
+            let bp_store = stage2.blueprints.get(stage2_bp_id).expect("stage 2 store");
+            let entities: BTreeSet<String> = bp_store
+                .all_entities_sorted()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                entities.iter().any(|e| e.ends_with("/LineGrid3D")),
+                "Stage 2 3-D view must include LineGrid3D: {entities:?}"
+            );
+            let tracking: Vec<String> = bp_store
+                .iter_physical_chunks()
+                .filter(|c| c.entity_path().to_string().ends_with("/EyeControls3D"))
+                .flat_map(|c| {
+                    c.iter_slices::<String>("EyeControls3D:tracking_entity".into())
+                        .flatten()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                tracking,
+                vec!["/env/swimmer/ppo/0/segment0".to_string()],
+                "Stage 2 3-D view must track /env/swimmer/ppo/0/segment0"
+            );
+        }
     }
 }
