@@ -8,7 +8,7 @@
 //! # Run with
 //!
 //! ```bash
-//! cargo run -p rlevo-examples --example rerun_toy_text --features rerun
+//! cargo run -p rlevo-examples --example rerun_frozen_lake --features rerun
 //! ```
 
 use std::path::PathBuf;

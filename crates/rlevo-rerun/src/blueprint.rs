@@ -1,44 +1,66 @@
-//! The run's blueprint: the layout the viewer opens a run's metrics in.
+//! The run's blueprint: the layout the viewer opens a run's metrics,
+//! frames, fans, and run summary in.
 //!
-//! A tab per environment, and in it a grid of one time-series view per
-//! metric, each rooted where every trial of that environment logs the
-//! metric, so the trials' seeds overlay. What is laid out ([`layout`]) is
-//! kept apart from writing it ([`write()`]), so it is tested without a file.
+//! What is laid out ([`layout`]) is kept apart from writing it ([`write()`]),
+//! so layout grouping and container rules are tested without disk I/O.
+//!
+//! # Layout structure
+//!
+//! - Every non-empty environment's outermost node is a `Container` carrying
+//!   `display_name = env_name`, so `ViewportBlueprint::with_root_container`
+//!   always points at a `/container/<uuid>` and multi-environment tab bars
+//!   always display environment names.
+//! - Metrics are grouped per environment into non-empty `Tabs` (unwrapped to
+//!   a single `Grid` when only one tab is non-empty):
+//!   - **Overview:** `episode_return` and `episode_length` (`train`, `eval`)
+//!     for episodic runs; `ea/{best_fitness,best_fitness_ever,mean_fitness,worst_fitness}`
+//!     and `coea/{binding_fitness,best_fitness_a,best_fitness_b,mean_fitness_a,mean_fitness_b}`
+//!     for generation runs.
+//!   - **Population:** per-trial fan views (`<family>, trial <n>`).
+//!   - **Diagnostics:** `rl/*`, non-headline `ea/*` and `coea/*`, and custom
+//!     metrics.
+//!   - **Environment:** `env/*` frame rewards, reward components, and scene
+//!     scalars.
+//!   - **Summary:** static Markdown `TextDocument` view at `/summary/<label>`,
+//!     placed as the trailing tab inside metric `Tabs` for a single-environment
+//!     run and as a top-level sibling tab beside the environments for a
+//!     multi-environment run.
+//! - When an environment drew frames, its spatial view (or `Grid` of spatial
+//!   views if multiple trials drew) sits on the left of a `Horizontal` split
+//!   (`col_shares = [0.4, 0.6]`) paired with its metric/summary pane on the
+//!   right (or wrapped in a `Grid` named for the environment when no right
+//!   pane exists).
+//! - Every `TimeSeries` view sets its time-axis range to `TimeRange::EVERYTHING`
+//!   (keeping independent axes because Rerun 0.43.2's `LinkAxis::LinkToGlobal`
+//!   overrides per-view `view_range` and clips runs longer than 2,000 ticks to
+//!   cursor ±1,000, leaving training curves blank; tracked in #1228) and pins
+//!   its `PlotLegend` to `Corner2D::RightBottom`.
+//! - The Selection Panel starts collapsed (`PanelState::Collapsed`); the
+//!   Blueprint and Time panels start expanded (`PanelState::Expanded`).
 //!
 //! # Why the store is written by hand
 //!
-//! rerun has builders for a blueprint (`rerun::blueprint::Blueprint` and
-//! its views and containers), and this module does not use them, because
-//! of one setting they cannot make. A time-series view that names no range
-//! for its time axis shows, once its data spans more than 2,000 ticks of a
-//! sequence timeline, only the 1,000 ticks either side of the time cursor:
-//! a run of 8,000 training steps opens on its last thousand, with every
-//! training curve empty. The range is a property of the view, logged
-//! beside it in the blueprint store, and at rerun 0.43 the builders have no
-//! setter for it and no way to add to the store they write.
-//!
-//! So [`store`] logs the store's entities itself, as the builders do
-//! inside: each view, its contents and its time axis, each container, the
-//! viewport's root and the time panel. The archetypes are rerun's own
-//! (`rerun::external::re_sdk_types`), so a name rerun changes is a compile
-//! error here. rerun marks them unstable; they are the one part of this
-//! crate that follows rerun's blueprint data model, not its builders.
+//! rerun's builders draw random UUIDs for views and containers and omit
+//! `TimeAxis` range/link setters at 0.43. Writing the blueprint store
+//! directly with deterministic FNV-1a IDs lets multi-algorithm comparisons
+//! share container and metric-view IDs while configuring `TimeAxis`,
+//! `PlotLegend`, `VisualBounds2D`, and panel states cleanly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rerun::external::re_log_msg::{BlueprintActivationCommand, LogMsg};
 use rerun::external::re_log_types::RecordingId;
 use rerun::external::re_sdk_types::blueprint::archetypes::{
-    ContainerBlueprint, TimeAxis, TimePanelBlueprint, ViewBlueprint, ViewContents,
-    ViewportBlueprint, VisualBounds2D,
+    ContainerBlueprint, PanelBlueprint, PlotLegend, TimeAxis, TimePanelBlueprint, ViewBlueprint,
+    ViewContents, ViewportBlueprint, VisualBounds2D,
 };
 use rerun::external::re_sdk_types::blueprint::components::{
-    ContainerKind, IncludedContent, QueryExpression, RootContainer, TimeRange, TimelineName,
-    ViewClass, VisualBounds2D as Bounds,
+    ColumnShare, ContainerKind, Corner2D, IncludedContent, PanelState, QueryExpression,
+    RootContainer, TimeRange, TimelineName, ViewClass, VisualBounds2D as Bounds,
 };
-use rerun::external::re_sdk_types::components::Name;
-use rerun::external::re_sdk_types::encodings::{Range1D, Range2D, Uuid};
+use rerun::external::re_sdk_types::components::{Name, Visible};
+use rerun::external::re_sdk_types::encodings::{Bool, Float32, Range1D, Range2D, Uuid};
 use rerun::external::re_types_core::encodings::TimeRange as Range;
 use rerun::{EntityPath, EntityPathPart, RecordingStreamBuilder};
 use rlevo_core::render::Rect;
@@ -47,20 +69,35 @@ use crate::fan::{self, FanView};
 use crate::frame::view_ranges;
 use crate::trial::{
     FNV1A_OFFSET, FrameView, TrialKind, fnv1a_64, frame_origin, metric_label_root, metric_origin,
-    rerun_app_id,
+    rerun_app_id, summary_origin,
 };
 
-/// The metrics whose views come first in every environment, in order. The
-/// rest follow in the set's order, which keeps `rl/` and `ea/` names
-/// together.
-const EPISODES: [(&str, Option<&str>); 4] = [
+/// Column shares for an environment's `Horizontal` split (spatial left,
+/// metrics right).
+pub(crate) const SPATIAL_SPLIT_SHARES: [f32; 2] = [0.4, 0.6];
+
+/// Headline episodic metrics placed in the **Overview** tab, in order.
+const OVERVIEW_EPISODIC: [(&str, Option<&str>); 4] = [
     ("episode_return", Some("train")),
     ("episode_return", Some("eval")),
     ("episode_length", Some("train")),
     ("episode_length", Some("eval")),
 ];
 
-/// One view: its title, and the entity it is rooted at.
+/// Headline generation metrics placed in the **Overview** tab, in order.
+const OVERVIEW_GENERATION: [&str; 9] = [
+    "ea/best_fitness",
+    "ea/best_fitness_ever",
+    "ea/mean_fitness",
+    "ea/worst_fitness",
+    "coea/binding_fitness",
+    "coea/best_fitness_a",
+    "coea/best_fitness_b",
+    "coea/mean_fitness_a",
+    "coea/mean_fitness_b",
+];
+
+/// One view: its title, origin, and kind.
 #[derive(Debug, PartialEq)]
 struct ViewSpec {
     title: String,
@@ -78,13 +115,23 @@ enum ViewKind {
     /// A trial's fan: the members' entities, listed, since the trial index
     /// ends each path and a query takes only a trailing `/**`.
     Fan(Vec<EntityPath>),
+    /// The run's static Markdown summary document.
+    Summary,
 }
 
-/// One environment's grid: its name and its views, in order.
+/// One non-empty metric tab inside an environment's layout.
 #[derive(Debug, PartialEq)]
-struct EnvLayout {
-    name: String,
+struct TabSpec {
+    name: &'static str,
     views: Vec<ViewSpec>,
+}
+
+/// One non-empty environment's spatial views and grouped metric tabs.
+#[derive(Debug, PartialEq)]
+pub(crate) struct EnvLayout {
+    pub(crate) name: String,
+    frames: Vec<ViewSpec>,
+    tabs: Vec<TabSpec>,
 }
 
 /// Why a blueprint could not be written.
@@ -108,30 +155,6 @@ impl std::fmt::Display for BlueprintError {
     }
 }
 
-/// The pairs of `names`, in the order an environment's views show them:
-/// episode return then length, each training before evaluation, then the
-/// rest in the set's order.
-fn ordered<'a>(
-    names: &'a BTreeSet<(String, Option<&'static str>)>,
-) -> Vec<(&'a str, Option<&'static str>)> {
-    let logged = |metric: &str, phase: Option<&str>| {
-        names
-            .iter()
-            .any(|(name, logged)| name == metric && *logged == phase)
-    };
-    let mut pairs: Vec<(&str, Option<&'static str>)> = EPISODES
-        .into_iter()
-        .filter(|&(metric, phase)| logged(metric, phase))
-        .collect();
-    pairs.extend(
-        names
-            .iter()
-            .map(|(name, phase)| (name.as_str(), *phase))
-            .filter(|pair| !EPISODES.contains(pair)),
-    );
-    pairs
-}
-
 /// A view's title: the metric's name, and its phase when it has one.
 fn title(metric: &str, phase: Option<&str>) -> String {
     match phase {
@@ -140,63 +163,133 @@ fn title(metric: &str, phase: Option<&str>) -> String {
     }
 }
 
-/// Every environment's grid: its trials' frame views, then its trials'
-/// fans, then a view for every pair of `names` that is not a fan's member,
-/// rooted at the pair's origin in that environment.
-fn layout(
+/// Whether `(metric, phase)` belongs to the **Overview** tab for `kind`.
+fn is_overview(kind: TrialKind, metric: &str, phase: Option<&str>) -> bool {
+    match kind {
+        TrialKind::Episodic => OVERVIEW_EPISODIC.contains(&(metric, phase)),
+        TrialKind::Generation => phase.is_none() && OVERVIEW_GENERATION.contains(&metric),
+    }
+}
+
+/// Builds a `ViewSpec` for a single series metric in `env`.
+fn series_view(env: &str, metric: &str, phase: Option<&str>) -> ViewSpec {
+    ViewSpec {
+        title: title(metric, phase),
+        // From the one function the trials' paths come from, so free text is
+        // escaped as it is there, and omitting `label` lets routed
+        // multi-label runs overlay in the same view.
+        origin: metric_origin(env, metric, phase),
+        kind: ViewKind::Series,
+    }
+}
+
+/// Builds the per-environment layouts for every environment in `env_names`
+/// that has at least one frame view, fan view, or metric view. Environments
+/// with nothing to show are omitted so no empty container is ever emitted.
+pub(crate) fn layout(
+    kind: TrialKind,
     label: &str,
     env_names: &[String],
-    names: &BTreeSet<(String, Option<&'static str>)>,
+    metrics_by_env: &BTreeMap<String, BTreeSet<(String, Option<&'static str>)>>,
     frames: &[FrameView],
     fans: &[FanView],
 ) -> Vec<EnvLayout> {
-    let pairs: Vec<(&str, Option<&'static str>)> = ordered(names)
-        .into_iter()
-        .filter(|&(metric, phase)| fan::member(metric, phase).is_none())
-        .collect();
     env_names
         .iter()
-        .map(|env| {
-            // A trial's frames first, in trial order, then the metrics.
+        .filter_map(|env| {
             let mut drawn: Vec<&FrameView> =
                 frames.iter().filter(|view| view.env_name == *env).collect();
             drawn.sort_by_key(|view| view.trial_idx);
-            let frame_views = drawn.into_iter().map(|view| ViewSpec {
-                title: format!("{env}, trial {}", view.trial_idx),
-                origin: frame_origin(env, label, view.trial_idx),
-                kind: ViewKind::Frames(view.bounds),
-            });
-            // A fan per family, each trial's in trial order, whatever order
-            // the trials ended in.
-            let mut own: Vec<&FanView> = fans.iter().filter(|fan| fan.env_name == *env).collect();
-            own.sort_by(|a, b| (&a.family, a.trial_idx).cmp(&(&b.family, b.trial_idx)));
-            let fan_views = own.into_iter().map(|fan| ViewSpec {
-                title: format!("{}, trial {}", fan.family, fan.trial_idx),
-                origin: fan::origin(&fan.family),
-                kind: ViewKind::Fan(
-                    fan.members
+            let frame_views: Vec<ViewSpec> = drawn
+                .into_iter()
+                .map(|view| ViewSpec {
+                    title: format!("{env}, trial {}", view.trial_idx),
+                    origin: frame_origin(env, label, view.trial_idx),
+                    kind: ViewKind::Frames(view.bounds),
+                })
+                .collect();
+
+            let mut own_fans: Vec<&FanView> =
+                fans.iter().filter(|fan| fan.env_name == *env).collect();
+            own_fans.sort_by(|a, b| (&a.family, a.trial_idx).cmp(&(&b.family, b.trial_idx)));
+            let fan_views: Vec<ViewSpec> = own_fans
+                .into_iter()
+                .map(|fan| ViewSpec {
+                    title: format!("{}, trial {}", fan.family, fan.trial_idx),
+                    origin: fan::origin(&fan.family),
+                    kind: ViewKind::Fan(
+                        fan.members
+                            .iter()
+                            .map(|&place| {
+                                let metric = format!("{}/{}", fan.family, fan::MEMBERS[place]);
+                                metric_label_root(env, label, &metric, None).join(&EntityPath::new(
+                                    vec![EntityPathPart::new(fan.trial_idx.to_string())],
+                                ))
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect();
+
+            let mut overview = Vec::new();
+            let mut diagnostics = Vec::new();
+            let mut environment = Vec::new();
+
+            if let Some(names) = metrics_by_env.get(env) {
+                let has = |metric: &str, phase: Option<&str>| {
+                    names
                         .iter()
-                        .map(|&place| {
-                            let metric = format!("{}/{}", fan.family, fan::MEMBERS[place]);
-                            metric_label_root(env, label, &metric, None).join(&EntityPath::new(
-                                vec![EntityPathPart::new(fan.trial_idx.to_string())],
-                            ))
-                        })
-                        .collect(),
-                ),
-            });
-            let series = pairs.iter().map(|&(metric, phase)| ViewSpec {
-                title: title(metric, phase),
-                // From the one function the trials' paths come from, so
-                // free text is escaped as it is there, and omitting `label`
-                // lets routed multi-label runs overlay in the same view.
-                origin: metric_origin(env, metric, phase),
-                kind: ViewKind::Series,
-            });
-            EnvLayout {
-                name: env.clone(),
-                views: frame_views.chain(fan_views).chain(series).collect(),
+                        .any(|(name, logged)| name == metric && *logged == phase)
+                };
+                match kind {
+                    TrialKind::Episodic => {
+                        for &(metric, phase) in &OVERVIEW_EPISODIC {
+                            if has(metric, phase) {
+                                overview.push(series_view(env, metric, phase));
+                            }
+                        }
+                    }
+                    TrialKind::Generation => {
+                        for &metric in &OVERVIEW_GENERATION {
+                            if has(metric, None) {
+                                overview.push(series_view(env, metric, None));
+                            }
+                        }
+                    }
+                }
+                for (metric, phase) in names {
+                    if fan::member(metric, *phase).is_some() || is_overview(kind, metric, *phase) {
+                        continue;
+                    }
+                    let view = series_view(env, metric, *phase);
+                    if metric.starts_with("env/") {
+                        environment.push(view);
+                    } else {
+                        diagnostics.push(view);
+                    }
+                }
             }
+
+            let mut tabs = Vec::new();
+            for (name, views) in [
+                ("Overview", overview),
+                ("Population", fan_views),
+                ("Diagnostics", diagnostics),
+                ("Environment", environment),
+            ] {
+                if !views.is_empty() {
+                    tabs.push(TabSpec { name, views });
+                }
+            }
+
+            if frame_views.is_empty() && tabs.is_empty() {
+                return None;
+            }
+            Some(EnvLayout {
+                name: env.clone(),
+                frames: frame_views,
+                tabs,
+            })
         })
         .collect()
 }
@@ -234,14 +327,284 @@ fn hyphenated(id: [u8; 16]) -> String {
     )
 }
 
-/// The blueprint store of `layout`, as the messages that make it up: a tab
-/// per environment, or, with one environment, its grid alone. See the
-/// [module docs](self) for why it is written entity by entity.
+fn container_ref(container_id: [u8; 16]) -> IncludedContent {
+    IncludedContent(format!("/container/{}", hyphenated(container_id)).into())
+}
+
+/// Logs one view entity and its properties into `blueprint`, returning its
+/// `/view/<uuid>` reference for inclusion in a parent container.
+fn log_view(
+    blueprint: &rerun::RecordingStream,
+    application: &str,
+    label: &str,
+    env_name: Option<&str>,
+    view: &ViewSpec,
+) -> Result<IncludedContent, rerun::RecordingStreamError> {
+    let env = env_name.unwrap_or("");
+    // Metric views omit `label` so two algorithms on the same task share
+    // view IDs and overlay cleanly; per-trial frame, fan, and summary views
+    // keep `label` and their own kind tag so titles never collide.
+    let view_id = match view.kind {
+        ViewKind::Series => id(&["view", application, env, &view.title]),
+        ViewKind::Frames(_) => id(&["frame-view", application, label, env, &view.title]),
+        ViewKind::Fan(_) => id(&["fan-view", application, label, env, &view.title]),
+        ViewKind::Summary => id(&["summary-view", application, label]),
+    };
+    let path = format!("view/{}", hyphenated(view_id));
+    let contents: Vec<QueryExpression> = match &view.kind {
+        ViewKind::Fan(entities) => entities
+            .iter()
+            .map(|entity| QueryExpression(format!("+ {entity}").into()))
+            .collect(),
+        ViewKind::Series | ViewKind::Frames(_) | ViewKind::Summary => {
+            vec![QueryExpression("$origin/**".into())]
+        }
+    };
+    blueprint.log(format!("{path}/ViewContents"), &ViewContents::new(contents))?;
+    let class = match view.kind {
+        ViewKind::Series | ViewKind::Fan(_) => "TimeSeries",
+        ViewKind::Frames(_) => "2D",
+        ViewKind::Summary => "TextDocument",
+    };
+    blueprint.log(
+        path.clone(),
+        &ViewBlueprint::new(ViewClass(class.into()))
+            .with_display_name(Name(view.title.clone().into()))
+            .with_space_origin(view.origin.to_string()),
+    )?;
+    match &view.kind {
+        // The whole run, not the viewer's ±1,000-tick window around the
+        // cursor, with a consistently pinned legend. `LinkAxis::LinkToGlobal`
+        // is intentionally omitted at rerun 0.43.2 (tracked in #1228): linking
+        // to global ignores per-view `view_range` and has no global view-range
+        // blueprint archetype, which clips >2,000-step runs and leaves
+        // training curves blank on open.
+        ViewKind::Series | ViewKind::Fan(_) => {
+            blueprint.log(
+                format!("{path}/TimeAxis"),
+                &TimeAxis::new().with_view_range(TimeRange(Range::EVERYTHING)),
+            )?;
+            blueprint.log(
+                format!("{path}/PlotLegend"),
+                &PlotLegend::new()
+                    .with_corner(Corner2D::RightBottom)
+                    .with_visible(Visible(Bool(true))),
+            )?;
+        }
+        // A frame view shows the latest frame at the cursor, so it needs no
+        // range; its bounds are the scene's own.
+        ViewKind::Frames(Some(bounds)) => {
+            let (x_range, y_range) = view_ranges(bounds);
+            blueprint.log(
+                format!("{path}/VisualBounds2D"),
+                &VisualBounds2D::new(Bounds(Range2D {
+                    x_range: Range1D(x_range),
+                    y_range: Range1D(y_range),
+                })),
+            )?;
+        }
+        ViewKind::Frames(None) | ViewKind::Summary => {}
+    }
+    Ok(IncludedContent(format!("/{path}").into()))
+}
+
+fn summary_view_spec(label: &str) -> ViewSpec {
+    ViewSpec {
+        title: "Summary".to_string(),
+        origin: summary_origin(label),
+        kind: ViewKind::Summary,
+    }
+}
+
+/// Logs the metric pane (single unwrapped `Grid` or `Tabs`) for one
+/// environment, returning its container UUID and reference when non-empty.
+fn log_metric_pane(
+    blueprint: &rerun::RecordingStream,
+    application: &str,
+    label: &str,
+    env: &EnvLayout,
+    has_frames: bool,
+    summary_inline: bool,
+) -> Result<Option<([u8; 16], IncludedContent)>, rerun::RecordingStreamError> {
+    if env.tabs.is_empty() {
+        return Ok(None);
+    }
+    if env.tabs.len() == 1 && !summary_inline {
+        let tab = &env.tabs[0];
+        let mut views = Vec::with_capacity(tab.views.len());
+        for view in &tab.views {
+            views.push(log_view(
+                blueprint,
+                application,
+                label,
+                Some(&env.name),
+                view,
+            )?);
+        }
+        let (grid_id, display_name) = if has_frames {
+            (
+                id(&["tab-grid", application, &env.name, tab.name]),
+                tab.name,
+            )
+        } else {
+            (id(&["env-grid", application, &env.name]), env.name.as_str())
+        };
+        blueprint.log(
+            format!("container/{}", hyphenated(grid_id)),
+            &ContainerBlueprint::new(ContainerKind::Grid)
+                .with_display_name(Name(display_name.into()))
+                .with_contents(views),
+        )?;
+        return Ok(Some((grid_id, container_ref(grid_id))));
+    }
+
+    let mut tab_contents = Vec::with_capacity(env.tabs.len() + usize::from(summary_inline));
+    for tab in &env.tabs {
+        let mut views = Vec::with_capacity(tab.views.len());
+        for view in &tab.views {
+            views.push(log_view(
+                blueprint,
+                application,
+                label,
+                Some(&env.name),
+                view,
+            )?);
+        }
+        let grid_id = id(&["tab-grid", application, &env.name, tab.name]);
+        blueprint.log(
+            format!("container/{}", hyphenated(grid_id)),
+            &ContainerBlueprint::new(ContainerKind::Grid)
+                .with_display_name(Name(tab.name.into()))
+                .with_contents(views),
+        )?;
+        tab_contents.push(container_ref(grid_id));
+    }
+    if summary_inline {
+        let summary_view = summary_view_spec(label);
+        tab_contents.push(log_view(
+            blueprint,
+            application,
+            label,
+            None,
+            &summary_view,
+        )?);
+    }
+    let (tabs_id, display_name) = if has_frames {
+        (id(&["metric-tabs", application, &env.name]), "Metrics")
+    } else {
+        (id(&["env-tabs", application, &env.name]), env.name.as_str())
+    };
+    blueprint.log(
+        format!("container/{}", hyphenated(tabs_id)),
+        &ContainerBlueprint::new(ContainerKind::Tabs)
+            .with_display_name(Name(display_name.into()))
+            .with_contents(tab_contents),
+    )?;
+    Ok(Some((tabs_id, container_ref(tabs_id))))
+}
+
+/// Logs one environment's container subtree and returns its outermost
+/// container UUID (guaranteed to be a `Container`, carrying
+/// `display_name = env.name`).
+fn log_env_container(
+    blueprint: &rerun::RecordingStream,
+    application: &str,
+    label: &str,
+    env: &EnvLayout,
+    summary_inline: bool,
+) -> Result<[u8; 16], rerun::RecordingStreamError> {
+    let has_frames = !env.frames.is_empty();
+    let metric_pane = log_metric_pane(
+        blueprint,
+        application,
+        label,
+        env,
+        has_frames,
+        summary_inline,
+    )?;
+
+    if !has_frames {
+        // Guaranteed `Some` because `layout` omits environments with neither
+        // frames nor metric tabs.
+        let (outer_id, _) = metric_pane.expect("non-empty environment without frames has metrics");
+        return Ok(outer_id);
+    }
+
+    // Build spatial views for this environment.
+    let mut frame_refs = Vec::with_capacity(env.frames.len());
+    for view in &env.frames {
+        frame_refs.push(log_view(
+            blueprint,
+            application,
+            label,
+            Some(&env.name),
+            view,
+        )?);
+    }
+
+    let right_content: Option<IncludedContent> = if let Some((_, content)) = metric_pane {
+        Some(content)
+    } else if summary_inline {
+        let summary_view = summary_view_spec(label);
+        Some(log_view(
+            blueprint,
+            application,
+            label,
+            None,
+            &summary_view,
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(right) = right_content {
+        let left = if frame_refs.len() == 1 {
+            frame_refs.remove(0)
+        } else {
+            let frames_grid = id(&["frames-grid", application, &env.name]);
+            blueprint.log(
+                format!("container/{}", hyphenated(frames_grid)),
+                &ContainerBlueprint::new(ContainerKind::Grid)
+                    .with_display_name(Name("Frames".into()))
+                    .with_contents(frame_refs),
+            )?;
+            container_ref(frames_grid)
+        };
+        let split_id = id(&["env-split", application, &env.name]);
+        blueprint.log(
+            format!("container/{}", hyphenated(split_id)),
+            &ContainerBlueprint::new(ContainerKind::Horizontal)
+                .with_display_name(Name(env.name.clone().into()))
+                .with_contents([left, right])
+                .with_col_shares(
+                    SPATIAL_SPLIT_SHARES
+                        .into_iter()
+                        .map(|s| ColumnShare(Float32(s))),
+                ),
+        )?;
+        Ok(split_id)
+    } else {
+        // Frames-only environment with no right pane: always wrap in a Grid
+        // carrying `display_name = env.name` so the outermost node is
+        // unconditionally a Container (valid `RootContainer` and tab title).
+        let grid_id = id(&["env-frames", application, &env.name]);
+        blueprint.log(
+            format!("container/{}", hyphenated(grid_id)),
+            &ContainerBlueprint::new(ContainerKind::Grid)
+                .with_display_name(Name(env.name.clone().into()))
+                .with_contents(frame_refs),
+        )?;
+        Ok(grid_id)
+    }
+}
+
+/// The blueprint store of `env_layouts`, as the messages that make it up.
 fn store(
     kind: TrialKind,
     application: &str,
     label: &str,
-    layout: &[EnvLayout],
+    env_layouts: &[EnvLayout],
+    has_summary: bool,
 ) -> Result<Vec<LogMsg>, rerun::RecordingStreamError> {
     let (blueprint, messages) = RecordingStreamBuilder::new(rerun_app_id(application))
         .recording_id(RecordingId::random())
@@ -250,118 +613,80 @@ fn store(
     // The viewer reads a blueprint's rows on this timeline.
     blueprint.set_time_sequence("blueprint", 0);
 
-    let mut grids = Vec::new();
-    for env in layout {
-        let mut views = Vec::new();
-        for view in &env.views {
-            // Metric views omit `label` so two algorithms on the same task
-            // share view IDs and overlay cleanly; per-trial frame and fan
-            // views keep `label` and their own kind tag so titles never
-            // collide.
-            let view_id = match view.kind {
-                ViewKind::Series => id(&["view", application, &env.name, &view.title]),
-                ViewKind::Frames(_) => {
-                    id(&["frame-view", application, label, &env.name, &view.title])
-                }
-                ViewKind::Fan(_) => id(&["fan-view", application, label, &env.name, &view.title]),
-            };
-            let path = format!("view/{}", hyphenated(view_id));
-            let contents: Vec<QueryExpression> = match &view.kind {
-                ViewKind::Fan(entities) => entities
-                    .iter()
-                    .map(|entity| QueryExpression(format!("+ {entity}").into()))
-                    .collect(),
-                _ => vec![QueryExpression("$origin/**".into())],
-            };
-            blueprint.log(format!("{path}/ViewContents"), &ViewContents::new(contents))?;
-            let class = match view.kind {
-                ViewKind::Series | ViewKind::Fan(_) => "TimeSeries",
-                ViewKind::Frames(_) => "2D",
-            };
-            blueprint.log(
-                path.clone(),
-                &ViewBlueprint::new(ViewClass(class.into()))
-                    .with_display_name(Name(view.title.clone().into()))
-                    .with_space_origin(view.origin.to_string()),
-            )?;
-            match &view.kind {
-                // The whole run, not the viewer's window around the cursor.
-                ViewKind::Series | ViewKind::Fan(_) => blueprint.log(
-                    format!("{path}/TimeAxis"),
-                    &TimeAxis::new().with_view_range(TimeRange(Range::EVERYTHING)),
-                )?,
-                // A frame view shows the latest frame at the cursor, so it
-                // needs no range; its bounds are the scene's own.
-                ViewKind::Frames(Some(bounds)) => {
-                    let (x_range, y_range) = view_ranges(bounds);
-                    blueprint.log(
-                        format!("{path}/VisualBounds2D"),
-                        &VisualBounds2D::new(Bounds(Range2D {
-                            x_range: Range1D(x_range),
-                            y_range: Range1D(y_range),
-                        })),
-                    )?;
-                }
-                ViewKind::Frames(None) => {}
-            }
-            views.push(IncludedContent(format!("/{path}").into()));
-        }
-        let grid = id(&["grid", application, &env.name]);
-        blueprint.log(
-            format!("container/{}", hyphenated(grid)),
-            &ContainerBlueprint::new(ContainerKind::Grid)
-                .with_display_name(Name(env.name.clone().into()))
-                .with_contents(views),
-        )?;
-        grids.push(grid);
+    let summary_inline = has_summary && env_layouts.len() == 1;
+    let summary_top_level = has_summary && env_layouts.len() > 1;
+
+    let mut env_containers = Vec::with_capacity(env_layouts.len());
+    for env in env_layouts {
+        env_containers.push(log_env_container(
+            &blueprint,
+            application,
+            label,
+            env,
+            summary_inline,
+        )?);
     }
 
-    let root = if let [only] = grids[..] {
+    let root = if let [only] = env_containers[..] {
         only
     } else {
         let tabs = id(&["tabs", application]);
-        let contents = grids
-            .iter()
-            .map(|grid| IncludedContent(format!("/container/{}", hyphenated(*grid)).into()));
+        let mut contents: Vec<IncludedContent> =
+            env_containers.into_iter().map(container_ref).collect();
+        if summary_top_level {
+            let summary_view = summary_view_spec(label);
+            contents.push(log_view(
+                &blueprint,
+                application,
+                label,
+                None,
+                &summary_view,
+            )?);
+        }
         blueprint.log(
             format!("container/{}", hyphenated(tabs)),
             &ContainerBlueprint::new(ContainerKind::Tabs).with_contents(contents),
         )?;
         tabs
     };
+
     blueprint.log(
         "viewport",
         &ViewportBlueprint::new().with_root_container(RootContainer(Uuid { bytes: root })),
     )?;
     blueprint.log(
+        "blueprint_panel",
+        &PanelBlueprint::new().with_state(PanelState::Expanded),
+    )?;
+    blueprint.log(
+        "selection_panel",
+        &PanelBlueprint::new().with_state(PanelState::Collapsed),
+    )?;
+    blueprint.log(
         "time_panel",
-        &TimePanelBlueprint::new().with_timeline(TimelineName(timeline(kind).into())),
+        &TimePanelBlueprint::new()
+            .with_state(PanelState::Expanded)
+            .with_timeline(TimelineName(timeline(kind).into())),
     )?;
     Ok(messages.take())
 }
 
-/// Writes the blueprint of a run of `kind` to `path`: for each of
-/// `env_names`, a view of every metric in `names`. It is sent as the
-/// application's default, not as the active blueprint, so a layout the
-/// viewer has kept for the application stands.
-#[expect(clippy::too_many_arguments, reason = "internal blueprint writer")]
+/// Writes the blueprint of a run of `kind` to `path` for pre-computed
+/// non-empty `env_layouts`. Sent as the application's default, not active,
+/// so a layout the viewer has kept for the application stands.
 pub(crate) fn write(
     path: &Path,
     kind: TrialKind,
     application: &str,
     label: &str,
-    env_names: &[String],
-    names: &BTreeSet<(String, Option<&'static str>)>,
-    frames: &[FrameView],
-    fans: &[FanView],
+    env_layouts: &[EnvLayout],
+    has_summary: bool,
 ) -> Result<(), BlueprintError> {
-    let messages = store(
-        kind,
-        application,
-        label,
-        &layout(label, env_names, names, frames, fans),
-    )
-    .map_err(BlueprintError::Stream)?;
+    if env_layouts.is_empty() {
+        return Err(BlueprintError::Nothing);
+    }
+    let messages = store(kind, application, label, env_layouts, has_summary)
+        .map_err(BlueprintError::Stream)?;
     // Before the file is opened: with rerun switched off there is no store,
     // and no file is left behind for it.
     let blueprint_id = messages
@@ -397,6 +722,17 @@ mod tests {
             .collect()
     }
 
+    type MetricEntry<'a> = (&'a str, Option<&'static str>);
+
+    fn by_env(
+        entries: &[(&str, &[MetricEntry<'_>])],
+    ) -> BTreeMap<String, BTreeSet<(String, Option<&'static str>)>> {
+        entries
+            .iter()
+            .map(|(env, pairs)| ((*env).to_string(), names(pairs)))
+            .collect()
+    }
+
     /// An ID is its parts and nothing else: the same again for the same
     /// parts, another for any other, and not the same for two splittings of
     /// one text.
@@ -429,65 +765,131 @@ mod tests {
     }
 
     #[test]
-    fn episodes_come_first_training_before_evaluation_then_the_rest_in_set_order() {
-        let set = names(&[
-            ("rl/policy_loss", None),
-            ("episode_length", Some("eval")),
-            ("ea/best_fitness", None),
-            ("episode_return", Some("eval")),
-            ("episode_length", Some("train")),
-            ("episode_return", Some("train")),
-            ("rl/entropy", None),
-        ]);
-        assert_eq!(
-            ordered(&set),
-            [
-                ("episode_return", Some("train")),
+    fn episodic_metrics_group_into_overview_diagnostics_and_environment() {
+        let metrics = by_env(&[(
+            "cartpole",
+            &[
+                ("rl/policy_loss", None),
+                ("episode_length", Some("eval")),
                 ("episode_return", Some("eval")),
                 ("episode_length", Some("train")),
-                ("episode_length", Some("eval")),
-                ("ea/best_fitness", None),
+                ("episode_return", Some("train")),
                 ("rl/entropy", None),
-                ("rl/policy_loss", None),
-            ]
-        );
-    }
+                ("env/reward", None),
+                ("agent.qlearn_updates", None),
+            ],
+        )]);
+        let envs = ["cartpole".to_string()];
+        let layouts = layout(TrialKind::Episodic, "ppo", &envs, &metrics, &[], &[]);
+        assert_eq!(layouts.len(), 1);
+        let tabs = &layouts[0].tabs;
+        let tab_names: Vec<&str> = tabs.iter().map(|t| t.name).collect();
+        assert_eq!(tab_names, ["Overview", "Diagnostics", "Environment"]);
 
-    #[test]
-    fn an_episode_metric_not_logged_has_no_view() {
-        let set = names(&[("episode_return", Some("eval")), ("loss", None)]);
+        let overview_titles: Vec<&str> = tabs[0].views.iter().map(|v| v.title.as_str()).collect();
         assert_eq!(
-            ordered(&set),
-            [("episode_return", Some("eval")), ("loss", None)]
+            overview_titles,
+            [
+                "episode_return (train)",
+                "episode_return (eval)",
+                "episode_length (train)",
+                "episode_length (eval)",
+            ]
         );
+        let diag_titles: Vec<&str> = tabs[1].views.iter().map(|v| v.title.as_str()).collect();
+        assert_eq!(
+            diag_titles,
+            ["agent.qlearn_updates", "rl/entropy", "rl/policy_loss"]
+        );
+        let env_titles: Vec<&str> = tabs[2].views.iter().map(|v| v.title.as_str()).collect();
+        assert_eq!(env_titles, ["env/reward"]);
     }
 
     #[test]
-    fn a_title_is_the_name_and_its_phase() {
-        let set = names(&[
-            ("episode_return", Some("train")),
-            ("episode_return", Some("eval")),
-            ("rl/policy_loss", None),
-        ]);
-        let envs = ["cartpole".to_string(), "env 1/b".to_string()];
-        let grids = layout("my run", &envs, &set, &[], &[]);
-        assert_eq!(grids.len(), 2);
-        for (grid, env) in grids.iter().zip(&envs) {
-            assert_eq!(&grid.name, env);
-            let expected: Vec<ViewSpec> = [
-                ("episode_return (train)", "episode_return", Some("train")),
-                ("episode_return (eval)", "episode_return", Some("eval")),
-                ("rl/policy_loss", "rl/policy_loss", None),
-            ]
-            .into_iter()
-            .map(|(title, metric, phase)| ViewSpec {
-                title: title.to_string(),
-                origin: metric_origin(env, metric, phase),
-                kind: ViewKind::Series,
-            })
-            .collect();
-            assert_eq!(grid.views, expected);
-        }
+    fn generation_and_coea_metrics_group_headlines_fans_and_diagnostics() {
+        let metrics = by_env(&[(
+            "sphere",
+            &[
+                ("ea/best_fitness", None),
+                ("ea/best_fitness_ever", None),
+                ("ea/mean_fitness", None),
+                ("ea/worst_fitness", None),
+                ("ea/sigma", None),
+                ("coea/binding_fitness", None),
+                ("coea/best_fitness_a", None),
+                ("coea/best_fitness_b", None),
+                ("coea/mean_fitness_a", None),
+                ("coea/mean_fitness_b", None),
+                ("coea/hof_size_a", None),
+                ("ea/fitness/median", None),
+                ("custom/score", None),
+            ],
+        )]);
+        let fans = vec![FanView {
+            env_name: "sphere".to_string(),
+            family: "ea/fitness".to_string(),
+            trial_idx: 0,
+            members: BTreeSet::from([2]),
+        }];
+        let envs = ["sphere".to_string()];
+        let layouts = layout(TrialKind::Generation, "cmaes", &envs, &metrics, &[], &fans);
+        assert_eq!(layouts.len(), 1);
+        let tabs = &layouts[0].tabs;
+        let tab_names: Vec<&str> = tabs.iter().map(|t| t.name).collect();
+        assert_eq!(tab_names, ["Overview", "Population", "Diagnostics"]);
+        let overview: Vec<&str> = tabs[0].views.iter().map(|v| v.title.as_str()).collect();
+        assert_eq!(overview, OVERVIEW_GENERATION);
+        assert_eq!(tabs[1].views[0].title, "ea/fitness, trial 0");
+        let diag: Vec<&str> = tabs[2].views.iter().map(|v| v.title.as_str()).collect();
+        assert_eq!(diag, ["coea/hof_size_a", "custom/score", "ea/sigma"]);
+    }
+
+    #[test]
+    fn multi_env_metrics_stay_isolated_and_empty_envs_are_omitted() {
+        let metrics = by_env(&[("a", &[("rl/alpha", None)]), ("c", &[("env/temp", None)])]);
+        let envs = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let layouts = layout(TrialKind::Episodic, "ppo", &envs, &metrics, &[], &[]);
+        let names: Vec<&str> = layouts.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"], "empty env `b` is skipped");
+        assert_eq!(layouts[0].tabs.len(), 1);
+        assert_eq!(layouts[0].tabs[0].name, "Diagnostics");
+        assert_eq!(layouts[0].tabs[0].views[0].title, "rl/alpha");
+        assert_eq!(layouts[1].tabs.len(), 1);
+        assert_eq!(layouts[1].tabs[0].name, "Environment");
+        assert_eq!(layouts[1].tabs[0].views[0].title, "env/temp");
+    }
+
+    #[test]
+    fn frames_only_without_summary_wraps_in_container_and_single_tab_unwraps() {
+        let frames = vec![FrameView {
+            env_name: "grid".to_string(),
+            trial_idx: 0,
+            bounds: None,
+        }];
+        let envs = ["grid".to_string()];
+        let layouts = layout(
+            TrialKind::Episodic,
+            "ppo",
+            &envs,
+            &BTreeMap::new(),
+            &frames,
+            &[],
+        );
+        assert_eq!(layouts.len(), 1);
+        assert_eq!(layouts[0].tabs.len(), 0);
+        assert_eq!(layouts[0].frames.len(), 1);
+
+        // `store` must succeed with `has_summary = false` and emit a valid
+        // `/container/` root (never a bare `/view/`).
+        let messages = store(
+            TrialKind::Episodic,
+            "rlevo-episodic:grid",
+            "ppo",
+            &layouts,
+            false,
+        )
+        .expect("blueprint store builds");
+        assert_ne!(messages.len(), 0);
     }
 
     #[test]

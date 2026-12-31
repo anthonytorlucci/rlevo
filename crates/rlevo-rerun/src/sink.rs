@@ -5,18 +5,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rlevo_harness::metrics::Metric;
+use rlevo_harness::metrics::{Metric, is_harness_reserved};
 use rlevo_harness::sink::{Boundary, Frame, RunSink};
 use rlevo_harness::suite::{SuiteInfo, TrialInfo, TrialKey};
-use rlevo_harness::summary::{EpisodeSummary, SuiteSummary, TrialSummary};
+use rlevo_harness::summary::{EpisodeSummary, Phase, SuiteSummary, TrialSummary};
 
 use crate::band::{self, BandFile, EnvSeries};
 use crate::blueprint;
 use crate::fan::{self, FanView};
 use crate::registry::{self, RunState};
+use crate::summary::{self, SummaryInput};
 use crate::trial::{
     FrameView, TrialIdentity, TrialKind, TrialStream, application_id, env_name, env_names,
-    file_safe, sequence,
+    file_safe, sequence, trial_file_name,
 };
 
 /// Where a [`RerunSink`] writes and what it calls the run.
@@ -174,15 +175,18 @@ pub struct RerunSink {
     written: Vec<PathBuf>,
     /// The environment IDs of this run's suite, in its order.
     env_ids: Vec<String>,
-    /// The metrics the run's recorded trials logged, each a name and its
-    /// phase, gathered as each trial is written.
-    metric_names: BTreeSet<(String, Option<&'static str>)>,
+    /// The metrics each environment's recorded trials logged, keyed by
+    /// `env_name`, gathered as each trial is written.
+    metric_names: BTreeMap<String, BTreeSet<(String, Option<&'static str>)>>,
     /// The trials of the run that drew frames, gathered as each is written.
     frame_views: Vec<FrameView>,
     /// The fans the run's trials logged, gathered as each is written.
     fan_views: Vec<FanView>,
     /// The trials this process wrote, as `(environment index, trial index)`.
     recorded: BTreeSet<(usize, usize)>,
+    /// Trials attempted in this process whose `.rrd` file could not be opened,
+    /// kept apart from earlier checkpointed recordings during resume recovery.
+    failed_open: BTreeSet<(usize, usize)>,
     /// What each environment's trials kept for its band, by environment
     /// index, gathered as each trial is written.
     series: BTreeMap<usize, EnvSeries>,
@@ -217,10 +221,11 @@ impl RerunSink {
             kindless: Vec::new(),
             written: Vec::new(),
             env_ids: Vec::new(),
-            metric_names: BTreeSet::new(),
+            metric_names: BTreeMap::new(),
             frame_views: Vec::new(),
             fan_views: Vec::new(),
             recorded: BTreeSet::new(),
+            failed_open: BTreeSet::new(),
             series: BTreeMap::new(),
             blueprint: None,
             histograms_skipped: BTreeSet::new(),
@@ -233,11 +238,11 @@ impl RerunSink {
     /// reached an episode or a generation is written when the suite ends,
     /// and listed then.
     ///
-    /// Trial files only: the run's bands and blueprint are not among them.
-    /// A band is `<run directory>/<run label>.<environment
-    /// index>-<environment>.band.rrd` and the blueprint
-    /// `<run directory>/<run label>.rbl`, with free text cleaned as in a
-    /// trial file's name.
+    /// Trial files only: the run's bands, summary, and blueprint are not
+    /// among them. A band is `<run directory>/<run label>.<environment
+    /// index>-<environment>.band.rrd`, the run summary `<run directory>/<run
+    /// label>.summary.rrd`, and the blueprint `<run directory>/<run
+    /// label>.rbl`, with free text cleaned as in a trial file's name.
     /// [`viewer_instructions`](Self::viewer_instructions) names the
     /// blueprint when it was written.
     #[must_use]
@@ -335,7 +340,9 @@ impl RerunSink {
     /// Writes the end of a trial whose stream is open, and closes it.
     fn finish(&mut self, ended: &Ended, stream_kind: TrialKind) {
         let entry = &ended.stream;
+        let id = entry.identity();
         let Some(stream) = entry.stream(stream_kind) else {
+            self.failed_open.insert((id.env_idx, id.trial_idx));
             return;
         };
         if let Some(unread) = entry.take_held() {
@@ -346,12 +353,14 @@ impl RerunSink {
         }
         entry.send_properties(stream, &ended.facts);
         entry.flush(stream);
-        let id = entry.identity();
         self.recorded.insert((id.env_idx, id.trial_idx));
         let mut logged = entry.take_logged();
         self.fan_views
             .extend(fan::views(&id.env_name, id.trial_idx, &logged));
-        self.metric_names.append(&mut logged);
+        self.metric_names
+            .entry(id.env_name.clone())
+            .or_default()
+            .append(&mut logged);
         self.frame_views.extend(entry.frame_view());
         self.series.entry(id.env_idx).or_default().add(
             id.trial_idx,
@@ -466,33 +475,63 @@ impl RerunSink {
         }
     }
 
-    /// The fans of this process's trials, and a fan for each family of them
-    /// for every trial of the report this process did not write: one an
-    /// earlier process ran before a resume. Their files are in the run
-    /// directory, and the blueprint is rewritten whole, so without this their
-    /// fans would be in no view. Such a trial is given the families, and the
-    /// members, this process's trials of its environment logged, or of any
-    /// environment when none of its trials ran here.
+    /// Whether `trial` belongs to an earlier process before a resume and has
+    /// an on-disk `.rrd` recording in the current run directory.
+    ///
+    /// Trials written by this process are already in `self.recorded`; trials
+    /// whose `.rrd` failed to open in this process are tracked in
+    /// `self.failed_open` (and have no file on disk), so neither is treated
+    /// as a checkpointed earlier recording.
+    fn has_checkpointed_recording(&self, trial: &TrialSummary) -> bool {
+        let key = (trial.key.env_idx, trial.key.trial_idx);
+        if self.recorded.contains(&key) || self.failed_open.contains(&key) {
+            return false;
+        }
+        let Some(run) = &self.run else {
+            return false;
+        };
+        let file = trial_file_name(
+            &self.config.run_label,
+            trial.key.env_idx,
+            &trial.env_id,
+            trial.key.trial_idx,
+        );
+        run.dir.join(file).is_file()
+    }
+
+    /// The fans of this process's trials, plus any fan views for checkpointed
+    /// earlier trials whose `.rrd` files exist in the run directory.
+    ///
+    /// Fans are recovered first from each checkpointed trial's non-reserved
+    /// `scalars`/`counters` via [`fan::views`]. Only when that yields none and
+    /// the trial did not error (synthetic summaries with empty scalar maps)
+    /// does it fall back strictly to same-environment families logged by this
+    /// process — never across environments.
     fn with_earlier_fans(&self, report: &SuiteSummary) -> Vec<FanView> {
         let mut fans = self.fan_views.clone();
         for trial in &report.trials {
-            let key = (trial.key.env_idx, trial.key.trial_idx);
-            if self.recorded.contains(&key) {
+            if !self.has_checkpointed_recording(trial) {
                 continue;
             }
+            let key = (trial.key.env_idx, trial.key.trial_idx);
             let env = env_name(&self.env_ids, key.0).unwrap_or_else(|| trial.env_id.clone());
-            let here: Vec<&FanView> = self
-                .fan_views
-                .iter()
-                .filter(|f| f.env_name == env)
+            let logged: BTreeSet<(String, Option<&'static str>)> = trial
+                .scalars
+                .keys()
+                .chain(trial.counters.keys())
+                .filter(|name| !is_harness_reserved(name))
+                .map(|name| (name.clone(), None))
                 .collect();
-            let known: Vec<&FanView> = if here.is_empty() {
-                self.fan_views.iter().collect()
-            } else {
-                here
-            };
+            let recovered = fan::views(&env, key.1, &logged);
+            if !recovered.is_empty() {
+                fans.extend(recovered);
+                continue;
+            }
+            if trial.errored {
+                continue;
+            }
             let mut families: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
-            for fan in known {
+            for fan in self.fan_views.iter().filter(|f| f.env_name == env) {
                 families
                     .entry(fan.family.as_str())
                     .or_default()
@@ -508,28 +547,102 @@ impl RerunSink {
         fans
     }
 
-    /// Writes the run's blueprint, `<run directory>/<label>.rbl`, with the
-    /// label cleaned as a trial file's is, and notes where.
+    /// Per-environment metrics of this process's recorded trials, augmented
+    /// with metrics recovered from `report.trials` for any checkpointed trial
+    /// with an on-disk `.rrd` recording (matching [`Self::with_earlier_fans`]).
     ///
-    /// Not when nothing says the run's kind, which its application ID
-    /// follows; not when this process recorded no trial of the run, so a
-    /// resumed run that wrote nothing leaves the earlier blueprint as it
-    /// was; and not when there is no run, or nothing to lay out: a suite
-    /// that names no environment, or trials that logged no metric. A
-    /// blueprint of empty grids would stand in for the viewer's own layout
-    /// and show less than it.
-    fn write_blueprint(&mut self, report: &SuiteSummary) {
+    /// A `TrialSummary` carries evaluation episodes and final non-harness
+    /// scalar/counter metrics, not training-only episodes, `UpdateLayer`
+    /// losses, or frames; those exist only for environments run in this
+    /// process.
+    fn with_earlier_metrics(
+        &self,
+        report: &SuiteSummary,
+    ) -> BTreeMap<String, BTreeSet<(String, Option<&'static str>)>> {
+        let mut metrics = self.metric_names.clone();
+        for trial in &report.trials {
+            if !self.has_checkpointed_recording(trial) {
+                continue;
+            }
+            let env =
+                env_name(&self.env_ids, trial.key.env_idx).unwrap_or_else(|| trial.env_id.clone());
+            let entry = metrics.entry(env).or_default();
+            for name in trial.scalars.keys().chain(trial.counters.keys()) {
+                if !is_harness_reserved(name) {
+                    entry.insert((name.clone(), None));
+                }
+            }
+            if trial
+                .episodes
+                .iter()
+                .any(|ep| ep.phase == Phase::Evaluation)
+            {
+                entry.insert(("episode_return".to_string(), Some("eval")));
+                entry.insert(("episode_length".to_string(), Some("eval")));
+            }
+        }
+        metrics
+    }
+
+    /// Writes the run's static Markdown summary (`<run directory>/<label>.summary.rrd`)
+    /// and blueprint (`<run directory>/<label>.rbl`) under one shared gate so
+    /// the Summary tab and `.summary.rrd` stay 1-to-1 in sync.
+    ///
+    /// Skipped when nothing says the run's kind, when this process recorded no
+    /// trial of the run (preserving earlier files on a no-op resume), when
+    /// `env_ids` is empty, or when every environment has nothing to lay out.
+    fn write_summary_and_blueprint(&mut self, report: &SuiteSummary) {
         let (Some(run), Some(kind)) = (&self.run, self.seen_kind) else {
             return;
         };
-        if self.written.is_empty() || self.env_ids.is_empty() || self.metric_names.is_empty() {
+        if self.written.is_empty() || self.env_ids.is_empty() {
             return;
         }
         let env_names = env_names(&self.env_ids);
         let app_id = application_id(kind, &env_names);
         let label = &self.config.run_label;
-        let path = run.dir.join(format!("{}.rbl", file_safe(label)));
+        let metrics = self.with_earlier_metrics(report);
         let fans = self.with_earlier_fans(report);
+        let env_layouts =
+            blueprint::layout(kind, label, &env_names, &metrics, &self.frame_views, &fans);
+        if env_layouts.is_empty() {
+            return;
+        }
+
+        let summary_path = run.dir.join(format!("{}.summary.rrd", file_safe(label)));
+        let summary_input = SummaryInput {
+            kind,
+            app_id: &app_id,
+            run_id: &run.id,
+            label,
+            sdk_version: &self.sdk_version,
+            env_ids: &self.env_ids,
+            report,
+        };
+        let has_summary = match summary::write(&summary_path, &summary_input) {
+            Ok(0) => true,
+            Ok(refused) => {
+                self.failures += refused;
+                tracing::warn!(
+                    target: "rlevo_rerun",
+                    path = %summary_path.display(),
+                    refused,
+                    "the run's summary could not be logged cleanly; omitting the Summary tab"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "rlevo_rerun",
+                    path = %summary_path.display(),
+                    %error,
+                    "could not open the run's summary file; omitting the Summary tab"
+                );
+                false
+            }
+        };
+
+        let path = run.dir.join(format!("{}.rbl", file_safe(label)));
         if !fans.is_empty()
             && (label.contains("$origin")
                 || fans
@@ -542,16 +655,7 @@ impl RerunSink {
                  query reads as its origin; those fan views show nothing"
             );
         }
-        match blueprint::write(
-            &path,
-            kind,
-            &app_id,
-            label,
-            &env_names,
-            &self.metric_names,
-            &self.frame_views,
-            &fans,
-        ) {
+        match blueprint::write(&path, kind, &app_id, label, &env_layouts, has_summary) {
             Ok(()) => self.blueprint = Some(path),
             Err(error) => tracing::warn!(
                 target: "rlevo_rerun",
@@ -576,6 +680,7 @@ impl RunSink for RerunSink {
         self.frame_views.clear();
         self.fan_views.clear();
         self.recorded.clear();
+        self.failed_open.clear();
         self.series.clear();
         self.blueprint = None;
         self.histograms_skipped.clear();
@@ -773,8 +878,13 @@ impl RunSink for RerunSink {
             facts,
         };
         match (ended.stream.opened(), self.seen_kind) {
-            // Opening failed: the trial is not recorded.
-            (Some(false), _) => {}
+            // Opening failed during logging: record the key so
+            // `has_checkpointed_recording` never mistakes a pre-existing
+            // regular file at this path for an earlier checkpoint.
+            (Some(false), _) => {
+                self.failed_open
+                    .insert((trial.key.env_idx, trial.key.trial_idx));
+            }
             // Every trial of a run is of one kind, so a kind any of them
             // has shown is this one's too, whether or not it got as far as
             // an episode or a generation itself.
@@ -796,24 +906,24 @@ impl RunSink for RerunSink {
             self.finish(&ended, kind);
         }
         self.write_bands(report);
-        self.write_blueprint(report);
-        // A view rooted at a metric shows everything below it, so a metric
-        // whose name is another's prefix would draw the other's trials too.
-        // Names alone: one name under two phases is not its own prefix.
-        let names: BTreeSet<&str> = self
-            .metric_names
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        for name in &names {
-            let below = format!("{name}/");
-            if let Some(longer) = names.iter().find(|n| n.starts_with(&below)) {
-                tracing::warn!(
-                    target: "rlevo_rerun",
-                    metric = %name,
-                    also = %longer,
-                    "one metric's name is a prefix of another's; a view of the first shows both"
-                );
+        self.write_summary_and_blueprint(report);
+        // A view rooted at a metric shows everything below it, so within an
+        // environment a metric whose name is another's prefix would draw the
+        // other's trials too. Names alone: one name under two phases is not
+        // its own prefix.
+        for (env, pairs) in &self.metric_names {
+            let names: BTreeSet<&str> = pairs.iter().map(|(name, _)| name.as_str()).collect();
+            for name in &names {
+                let below = format!("{name}/");
+                if let Some(longer) = names.iter().find(|n| n.starts_with(&below)) {
+                    tracing::warn!(
+                        target: "rlevo_rerun",
+                        env = %env,
+                        metric = %name,
+                        also = %longer,
+                        "one metric's name is a prefix of another's; a view of the first shows both"
+                    );
+                }
             }
         }
         let unattributed = self.unattributed_updates();
@@ -880,5 +990,60 @@ mod tests {
         drop(sink);
         assert!(registry::recording("00000000000000c2").is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A trial whose `.rrd` fails to open during logging (`opened() == Some(false)`)
+    /// is recorded in `failed_open` during `on_trial_end`, so even if a regular
+    /// file exists at that path on disk, `has_checkpointed_recording` returns
+    /// `false` and never recovers it as an earlier checkpoint.
+    #[test]
+    fn failed_open_during_logging_blocks_existing_file_recovery() {
+        if !rerun::decide_logging_enabled(true) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_id = "00000000000000f1";
+        let run_dir = dir.path().join(run_id);
+        let rrd_path = run_dir.join("x.0-env.0.rrd");
+        std::fs::create_dir_all(&rrd_path).expect("block trial path with dir");
+
+        let mut sink = RerunSink::new(RerunConfig::new(dir.path(), "x")).expect("a sink");
+        sink.on_suite_start(&suite(run_id));
+        let info = TrialInfo::new(
+            TrialKey {
+                env_idx: 0,
+                trial_idx: 0,
+            },
+            "env".to_string(),
+            0,
+        );
+        sink.on_trial_start(&info);
+        sink.on_metrics(
+            &info,
+            Boundary::Generation { generation: 1 },
+            &[Metric::Scalar {
+                name: "ea/best_fitness".to_string(),
+                value: 0.5,
+            }],
+        );
+        let mut report = TrialSummary::new(info.key, "env".to_string(), 0);
+        report.scalars.insert("ea/best_fitness".to_string(), 0.5);
+        sink.on_trial_end(&info, &report);
+
+        assert!(
+            sink.failed_open.contains(&(0, 0)),
+            "failed-open trial must be tracked when on_trial_end sees opened() == Some(false)"
+        );
+
+        // Replace the blocking directory with a real regular file on disk:
+        // `Path::is_file()` is now true, so only `failed_open` prevents
+        // misclassifying this trial as a checkpointed earlier recording.
+        std::fs::remove_dir(&rrd_path).expect("remove dir");
+        std::fs::write(&rrd_path, b"stale").expect("write regular file");
+        assert!(rrd_path.is_file());
+        assert!(
+            !sink.has_checkpointed_recording(&report),
+            "failed_open must override an existing regular file at the trial path"
+        );
     }
 }

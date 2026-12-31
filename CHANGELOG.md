@@ -11,6 +11,42 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Rerun blueprint UX, Markdown run summary, 2-D/band visual polish, and
+  widened UI manifest guard** (`rlevo-rerun`, `xtask`):
+  - Tracked logged metrics per environment in `RerunSink` (with
+    checkpointed-trial recovery on resume) so multi-environment blueprints
+    never emit empty views for another environment's metrics and skip
+    environments with no recorded frames, fans, or metrics.
+  - Structured the default `.rbl` blueprint around a `Horizontal` split
+    (`0.4` spatial / `0.6` metrics when frames exist) and non-empty metric
+    `Tabs` (`Overview` including `coea/{binding_fitness,best_fitness_a,best_fitness_b,mean_fitness_a,mean_fitness_b}`, `Population` for fans,
+    `Diagnostics`, `Environment`, unwrapped to an environment-named `Grid`
+    when only one tab is non-empty); collapsed the Selection Panel by default,
+    kept Blueprint and Time panels expanded, pinned `PlotLegend` at
+    `Corner2D::RightBottom`, and preserved `TimeRange::EVERYTHING` on
+    independent time axes (deferring `LinkAxis::LinkToGlobal` to #1228 because
+    Rerun 0.43.2 overrides per-view `view_range` under global linking) as well
+    as `make_default: true, make_active: false` and label-free cross-run
+    container/series IDs.
+  - Logged a static Markdown `TextDocument` run summary to
+    `<label>.summary.rrd` at `/summary/<label>` (mapping empty labels to
+    `/summary/_`, excluded from `RerunSink::files()`) on `on_suite_end`,
+    displaying suite metadata, provenance, per-environment `task_hash` / seed
+    counts / headline stats, and trial errors in a `Summary` tab (inline on
+    single-environment suites, top-level sibling tab on multi-environment
+    suites).
+  - Polished 2-D frame rendering and cross-seed bands without changing
+    `rlevo-core::Scene`: deterministic `draw_order` layering (`Image` `0.0` <
+    `Boxes2D` `10.0` < `LineStrips2D` `20.0` < `Points2D` `30.0`), explicit
+    screen-space UI-point radii (`Points2D` `4.5`, `LineStrips2D` `1.5`),
+    semantic final-segment part colouring with non-colliding fallback hues,
+    and cross-seed bands rendered in each label's shared RGB hue with
+    full-opacity `mean` (`alpha = 255`, width `2.5`) and translucent
+    `lo`/`hi` bounds (`alpha = 110`, width `1.0`).
+  - Renamed `xtask`'s `no-manifest-names-a-terminal-ui` guard to
+    `no-manifest-names-a-ui-crate` and widened it to reject `leptos` and
+    `wasm-bindgen` alongside `ratatui` and `crossterm` across all workspace
+    manifests.
 - **`learner-examples` outside-in probe (`xtask`; ADR 0094):**
   - Registered `learner-examples` in `PROBES` (`xtask/src/commands/probe/mod.rs`),
     dynamically scheduled in parallel by `.github/workflows/crate-tests.yml`
@@ -904,6 +940,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **`justfile` `santa-fe-ant-stochastic` recipe:** Fixed the
+  `santa-fe-ant-stochastic` recipe to invoke the `santa_fe_ant_stochastic`
+  example instead of `santa_fe_ant_deterministic`, and corrected adjacent
+  Santa Fe comment typos.
 - **Crate-wide RL doc contracts, lint/style sweep, and agent orchestration
   tests** (`rlevo_reinforcement_learning`):
   - Fixed `ppg::losses::policy_kl_categorical`'s doc comment claiming scalar

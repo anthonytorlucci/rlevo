@@ -219,6 +219,9 @@ struct FrameState {
 
 impl FrameState {
     fn colour(&mut self, name: &str) -> rerun::Color {
+        if let Some(colour) = frame::semantic_colour(name) {
+            return colour;
+        }
         let index = self
             .order
             .iter()
@@ -227,7 +230,7 @@ impl FrameState {
                 self.order.push(name.to_string());
                 self.order.len() - 1
             });
-        frame::colour(index)
+        frame::fallback_colour(index)
     }
 }
 
@@ -351,6 +354,19 @@ pub(crate) fn frame_origin(env_name: &str, label: &str, trial_idx: usize) -> Ent
     ])
 }
 
+/// `/summary/<label>`: where the run's static Markdown summary document is
+/// logged. An empty label maps to `_` (matching [`file_safe`] and
+/// [`frame::part_path`]) so `.rrd` decoding via `EntityPath::parse_forgiving`
+/// and `.rbl` view origins round-trip losslessly without collapsing to
+/// `/summary`.
+pub(crate) fn summary_origin(label: &str) -> EntityPath {
+    let segment = if label.is_empty() { "_" } else { label };
+    EntityPath::new(vec![
+        EntityPathPart::new("summary"),
+        EntityPathPart::new(segment),
+    ])
+}
+
 /// `name` with every character a file name cannot safely hold replaced. An
 /// empty name becomes `_`: a file named from it would begin with a dot, and
 /// a shell's `*.rrd` passes over such a file.
@@ -369,16 +385,30 @@ pub(crate) fn file_safe(name: &str) -> String {
         .collect()
 }
 
+/// On-disk file name for one trial recording: `<label>.<env_idx>-<env_id>.<trial_idx>.rrd`,
+/// with label and environment ID cleaned by [`file_safe`].
+pub(crate) fn trial_file_name(
+    label: &str,
+    env_idx: usize,
+    env_id: &str,
+    trial_idx: usize,
+) -> String {
+    // The indices keep two environments whose names clean to the same text in
+    // two files.
+    format!(
+        "{}.{env_idx}-{}.{trial_idx}.rrd",
+        file_safe(label),
+        file_safe(env_id),
+    )
+}
+
 impl TrialStream {
     pub(crate) fn new(identity: TrialIdentity, output_dir: &std::path::Path) -> Self {
-        // The indices keep two environments whose names clean to the same
-        // text in two files.
-        let file = format!(
-            "{}.{}-{}.{}.rrd",
-            file_safe(&identity.label),
+        let file = trial_file_name(
+            &identity.label,
             identity.env_idx,
-            file_safe(&identity.env_id),
-            identity.trial_idx
+            &identity.env_id,
+            identity.trial_idx,
         );
         Self {
             path: output_dir.join(file),
@@ -915,6 +945,11 @@ mod tests {
             path(&["metrics", "loss", "train", "env 1/b", "my run/a"])
         );
         assert_eq!(labeled.len(), 5);
+
+        let summary = summary_origin("my run/a");
+        assert_eq!(summary, path(&["summary", "my run/a"]));
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary_origin(""), path(&["summary", "_"]));
     }
 
     #[test]

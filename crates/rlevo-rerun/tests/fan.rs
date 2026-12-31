@@ -352,13 +352,13 @@ fn generation_trial(sink: &mut RerunSink, env: &str, idx: usize, names: &[String
     report
 }
 
-/// The titles of the views in the first grid, in the grid's order.
+/// The titles of the views in the `Population` grid, in the grid's order.
 fn grid_titles(layout: &Layout) -> Vec<String> {
     let grid = layout
         .containers
         .iter()
-        .find(|c| c.kind == "Grid")
-        .expect("a grid");
+        .find(|c| c.kind == "Grid" && c.name.as_deref() == Some("Population"))
+        .expect("a Population grid");
     grid.contents
         .iter()
         .map(|entity| {

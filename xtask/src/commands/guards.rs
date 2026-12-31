@@ -15,7 +15,7 @@
 //! | `only-umbrella-and-sinks-depend-on-harness` | no published crate depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`) (`docs/rules.md` section 10, ADR 0084) | `cargo metadata` |
 //! | `umbrella-defaults-carry-no-viz` | `rlevo`'s default features turn on no viz, recording or `rerun` feature (ADR 0084) | `cargo metadata` |
 //! | `published-graphs-reach-no-viz` | no published crate reaches a viz package at its default features, in its build or its test build; `rlevo-rerun` alone may reach `rerun`, and a viz package only through it (`docs/rules.md` section 10) | `cargo tree` |
-//! | `no-manifest-names-a-terminal-ui` | no workspace member names `ratatui` or `crossterm`, in any dependency section or behind any feature (ADR 0096) | `cargo metadata` |
+//! | `no-manifest-names-a-ui-crate` | no workspace member names `ratatui`, `crossterm`, `leptos`, or `wasm-bindgen`, in any dependency section or behind any feature (ADR 0096, ADR 0105) | `cargo metadata` |
 //! | `katex-headers-identical` | the `katex-header.html` copies stay byte-identical (`CLAUDE.md`) | the files |
 //!
 //! One line per guard goes to stderr, and the last line is the verdict:
@@ -57,10 +57,11 @@ const VIZ_PACKAGES: &[&str] = &[
     "rerun",
 ];
 
-/// The terminal-UI stack. Stricter than [`VIZ_PACKAGES`]: no workspace
-/// manifest names one at all, so the live TUI deleted by ADR 0096 cannot
+/// Retired UI stacks (terminal TUI and WASM web client). Stricter than
+/// [`VIZ_PACKAGES`]: no workspace manifest names one at all, so the live TUI
+/// deleted by ADR 0096 and the WASM report client deleted by ADR 0105 cannot
 /// return behind a feature flag.
-const TERMINAL_UI_PACKAGES: &[&str] = &["ratatui", "crossterm"];
+const BANNED_UI_PACKAGES: &[&str] = &["ratatui", "crossterm", "leptos", "wasm-bindgen"];
 
 /// The crate whose sources must not name the environment contract.
 const EVOLUTION: &str = "rlevo-evolution";
@@ -112,7 +113,7 @@ pub fn handle_command(_args: &GuardsCmdArgs, _env: Environment, _ctx: Context) -
         only_umbrella_and_sinks_depend_on_harness(&metadata),
         umbrella_defaults_carry_no_viz(&metadata)?,
         published_graphs_reach_no_viz(&metadata)?,
-        no_manifest_names_a_terminal_ui(&metadata),
+        no_manifest_names_a_ui_crate(&metadata),
         katex_headers_identical(&root)?,
     ];
 
@@ -437,12 +438,12 @@ fn published_graphs_reach_no_viz(metadata: &Value) -> Result<Verdict> {
     })
 }
 
-// ---- no-manifest-names-a-terminal-ui ---------------------------------------
+// ---- no-manifest-names-a-ui-crate ------------------------------------------
 
 /// `cargo metadata` lists every dependency a manifest declares, optional or
 /// not, in every section and for every target, so one pass sees them all.
-fn no_manifest_names_a_terminal_ui(metadata: &Value) -> Verdict {
-    let name = "no-manifest-names-a-terminal-ui";
+fn no_manifest_names_a_ui_crate(metadata: &Value) -> Verdict {
+    let name = "no-manifest-names-a-ui-crate";
     let mut violations = Vec::new();
     let mut manifests = 0;
     for pkg in packages(metadata) {
@@ -450,7 +451,7 @@ fn no_manifest_names_a_terminal_ui(metadata: &Value) -> Verdict {
         let pkg_name = pkg["name"].as_str().unwrap_or_default();
         for dep in pkg["dependencies"].as_array().into_iter().flatten() {
             let dep_name = dep["name"].as_str().unwrap_or_default();
-            if TERMINAL_UI_PACKAGES.contains(&dep_name) {
+            if BANNED_UI_PACKAGES.contains(&dep_name) {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
                 violations.push(format!(
                     "{pkg_name}'s manifest names {dep_name} as a {kind} dependency"
@@ -466,7 +467,7 @@ fn no_manifest_names_a_terminal_ui(metadata: &Value) -> Verdict {
         violations,
         checked: format!(
             "{manifests} manifests, none names {}",
-            TERMINAL_UI_PACKAGES.join(" or ")
+            BANNED_UI_PACKAGES.join(", ")
         ),
     }
 }
@@ -674,11 +675,11 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_ui_dependency_fails_in_any_section_and_any_member() {
+    fn a_banned_ui_dependency_fails_in_any_section_and_any_member() {
         let tracing = json!({ "name": "tracing", "kind": null, "optional": false });
         let clean = workspace(&[package_with("rlevo-harness", &json!([tracing]), &json!({}))]);
         assert_eq!(
-            no_manifest_names_a_terminal_ui(&clean).violations,
+            no_manifest_names_a_ui_crate(&clean).violations,
             Vec::<String>::new()
         );
 
@@ -686,6 +687,9 @@ mod tests {
             json!({ "name": "ratatui", "kind": null, "optional": true }),
             json!({ "name": "crossterm", "kind": "dev", "optional": false }),
             json!({ "name": "ratatui", "kind": "build", "optional": false }),
+            json!({ "name": "leptos", "kind": null, "optional": true }),
+            json!({ "name": "wasm-bindgen", "kind": "dev", "optional": false }),
+            json!({ "name": "wasm-bindgen", "kind": "build", "optional": false }),
         ] {
             let dirty = workspace(&[package_with(
                 "rlevo-harness",
@@ -693,30 +697,33 @@ mod tests {
                 &json!({}),
             )]);
             assert_eq!(
-                no_manifest_names_a_terminal_ui(&dirty).violations.len(),
+                no_manifest_names_a_ui_crate(&dirty).violations.len(),
                 1,
                 "{dep}"
             );
         }
 
-        let mut unpublished = package_with(
-            "rlevo-examples",
-            &json!([{ "name": "ratatui", "kind": null, "optional": false }]),
-            &json!({}),
-        );
-        unpublished["publish"] = json!([]);
-        assert_eq!(
-            no_manifest_names_a_terminal_ui(&workspace(&[unpublished]))
-                .violations
-                .len(),
-            1
-        );
+        for banned in ["ratatui", "leptos", "wasm-bindgen"] {
+            let mut unpublished = package_with(
+                "rlevo-examples",
+                &json!([{ "name": banned, "kind": null, "optional": false }]),
+                &json!({}),
+            );
+            unpublished["publish"] = json!([]);
+            assert_eq!(
+                no_manifest_names_a_ui_crate(&workspace(&[unpublished]))
+                    .violations
+                    .len(),
+                1,
+                "{banned}"
+            );
+        }
     }
 
     #[test]
-    fn a_terminal_ui_guard_over_no_members_fails() {
+    fn a_ui_crate_guard_over_no_members_fails() {
         assert_eq!(
-            no_manifest_names_a_terminal_ui(&workspace(&[])).violations,
+            no_manifest_names_a_ui_crate(&workspace(&[])).violations,
             ["no workspace member found; this guard checks nothing"]
         );
     }
