@@ -15,7 +15,7 @@
 //! | `only-umbrella-and-sinks-depend-on-harness` | no published crate depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`) (`docs/rules.md` section 10, ADR 0084) | `cargo metadata` |
 //! | `umbrella-defaults-carry-no-viz` | `rlevo`'s default features turn on no viz, recording or `rerun` feature (ADR 0084) | `cargo metadata` |
 //! | `published-graphs-reach-no-viz` | no published crate reaches a viz package at its default features, in its build or its test build; `rlevo-rerun` alone may reach `rerun`, and a viz package only through it (`docs/rules.md` section 10) | `cargo tree` |
-//! | `rerun-defaults-reach-no-server` | `rlevo-rerun`'s default features do not reach `re_grpc_server` (`docs/rules.md` section 10, ADR 0123) | `cargo tree` |
+//! | `rerun-defaults-reach-no-server` | `rlevo-rerun`'s default features do not reach `re_relay_server` or `re_grpc_server` (`docs/rules.md` section 10, ADR 0123) | `cargo tree` |
 //! | `no-manifest-names-a-ui-crate` | no workspace member names `ratatui`, `crossterm`, `leptos`, or `wasm-bindgen`, in any dependency section or behind any feature (ADR 0096, ADR 0105) | `cargo metadata` |
 //! | `katex-headers-identical` | the `katex-header.html` copies stay byte-identical (`CLAUDE.md`) | the files |
 //!
@@ -80,9 +80,10 @@ const RERUN_ADAPTER: &str = "rlevo-rerun";
 /// its gRPC client, and `crossterm` sits under a table printer.
 const RERUN: &str = "rerun";
 
-/// Live streaming gRPC server crate: opt-in behind `rlevo-rerun/live` and
-/// forbidden in `rlevo-rerun`'s default dependency graph (ADR 0123).
-const RERUN_GRPC_SERVER: &str = "re_grpc_server";
+/// Live streaming server crates: opt-in behind `rlevo-rerun/live` and
+/// forbidden in `rlevo-rerun`'s default dependency graph (ADR 0123;
+/// `re_grpc_server` was renamed to `re_relay_server` in rerun 0.47).
+const RERUN_SERVER_CRATES: &[&str] = &["re_relay_server", "re_grpc_server"];
 
 /// Legacy feature name still rejected defensively in umbrella defaults.
 const RECORD: &str = "record";
@@ -446,25 +447,32 @@ fn published_graphs_reach_no_viz(metadata: &Value) -> Result<Verdict> {
 
 // ---- rerun-defaults-reach-no-server ----------------------------------------
 
-/// Whether `names` (the resolved default dependency graph of `rlevo-rerun`)
-/// contains [`RERUN_GRPC_SERVER`].
-fn default_graph_reaches_server(names: &BTreeSet<String>) -> bool {
-    names.contains(RERUN_GRPC_SERVER)
+/// Returns any forbidden server crates present in `names` (the resolved
+/// default dependency graph of `rlevo-rerun`).
+fn default_graph_server_crates(names: &BTreeSet<String>) -> Vec<&'static str> {
+    RERUN_SERVER_CRATES
+        .iter()
+        .copied()
+        .filter(|&pkg| names.contains(pkg))
+        .collect()
 }
 
 fn rerun_defaults_reach_no_server() -> Result<Verdict> {
     let name = "rerun-defaults-reach-no-server";
     let names = resolved_names(RERUN_ADAPTER, None)?;
     let mut violations = Vec::new();
-    if default_graph_reaches_server(&names) {
+    for server in default_graph_server_crates(&names) {
         violations.push(format!(
-            "{RERUN_ADAPTER} reaches {RERUN_GRPC_SERVER} at its default features (`cargo tree -e normal,dev -p {RERUN_ADAPTER} -i {RERUN_GRPC_SERVER}`)"
+            "{RERUN_ADAPTER} reaches {server} at its default features (`cargo tree -e normal,dev -p {RERUN_ADAPTER} -i {server}`)"
         ));
     }
     Ok(Verdict {
         name,
         violations,
-        checked: format!("{RERUN_ADAPTER} default graph does not reach {RERUN_GRPC_SERVER}"),
+        checked: format!(
+            "{RERUN_ADAPTER} default graph does not reach {}",
+            RERUN_SERVER_CRATES.join(", ")
+        ),
     })
 }
 
@@ -759,17 +767,13 @@ mod tests {
     }
 
     #[test]
-    fn rerun_defaults_server_guard_detects_re_grpc_server() {
-        let clean = names(&["rlevo-rerun", "rerun", "re_sdk", "re_grpc_client"]);
-        assert!(!default_graph_reaches_server(&clean));
+    fn rerun_defaults_server_guard_detects_server_crates() {
+        let clean = names(&["rlevo-rerun", "rerun", "re_sdk", "re_relay_client"]);
+        assert!(default_graph_server_crates(&clean).is_empty());
 
-        let dirty = names(&[
-            "rlevo-rerun",
-            "rerun",
-            "re_sdk",
-            "re_grpc_client",
-            "re_grpc_server",
-        ]);
-        assert!(default_graph_reaches_server(&dirty));
+        for forbidden in ["re_relay_server", "re_grpc_server"] {
+            let dirty = names(&["rlevo-rerun", "rerun", "re_sdk", forbidden]);
+            assert_eq!(default_graph_server_crates(&dirty), vec![forbidden]);
+        }
     }
 }

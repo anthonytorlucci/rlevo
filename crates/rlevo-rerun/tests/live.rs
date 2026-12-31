@@ -1,5 +1,5 @@
 //! End-to-end integration tests for `rlevo-rerun/live` (loopback gRPC server,
-//! wire-level `re_grpc_client::read::stream` read-back, on-disk `.rrd`/`.rbl`
+//! wire-level `re_relay_client::read::stream` read-back, on-disk `.rrd`/`.rbl`
 //! verification, bind-error fallback, 200 ms flush cadence + env override,
 //! memory-limit eviction, generation runs, `RERUN=off`, and fixed-port reuse).
 
@@ -11,8 +11,8 @@ use std::process::Command;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use rerun::external::re_grpc_client::read::stream as read_grpc_stream;
-use rerun::external::re_uri::{ProxyUri, RedapUri};
+use rerun::external::re_relay_client::read::stream as read_relay_stream;
+use rerun::external::re_uri::{RedapUri, RelayUri};
 use rlevo_core::environment::EpisodeStatus;
 use rlevo_core::render::{Image, Point2, Scene};
 use rlevo_harness::metrics::Metric;
@@ -33,10 +33,10 @@ fn ensure_update_layer() {
     });
 }
 
-fn parse_proxy_uri(url: &str) -> ProxyUri {
+fn parse_relay_uri(url: &str) -> RelayUri {
     match url.parse::<RedapUri>().expect("valid rerun URI") {
-        RedapUri::Proxy(proxy) => proxy,
-        other => panic!("expected ProxyUri, got {other:?}"),
+        RedapUri::Relay(relay) => relay,
+        other => panic!("expected RelayUri, got {other:?}"),
     }
 }
 
@@ -49,7 +49,7 @@ fn drain_grpc_messages(
     max_wait: Duration,
 ) -> (Vec<String>, bool) {
     let handle = re_async::AsyncRuntimeHandle::new_native(rt.handle().clone());
-    let rx = read_grpc_stream(&handle, parse_proxy_uri(url));
+    let rx = read_relay_stream(&handle, parse_relay_uri(url));
     let deadline = Instant::now() + max_wait;
     let mut messages = Vec::new();
     let mut got_any = false;
@@ -220,8 +220,8 @@ fn multi_trial_live_grpc_wire_and_on_disk_readback() {
         .live_url()
         .expect("live_url must be Some when live server binds");
     assert!(
-        url.starts_with("rerun+http://127.0.0.1:") && url.ends_with("/proxy"),
-        "live_url must be loopback 127.0.0.1 proxy URI, got: {url}"
+        url.starts_with("rerun+http://127.0.0.1:") && url.ends_with("/relay"),
+        "live_url must be loopback 127.0.0.1 relay URI, got: {url}"
     );
 
     let rt = new_test_runtime();
@@ -660,7 +660,7 @@ fn generation_ea_coea_rerun_off_and_fixed_port_reuse() {
     let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
     let fixed_port = probe.local_addr().expect("local addr").port();
     drop(probe);
-    let expected_url = format!("rerun+http://127.0.0.1:{fixed_port}/proxy");
+    let expected_url = format!("rerun+http://127.0.0.1:{fixed_port}/relay");
 
     let dir = tempfile::tempdir().expect("temp dir");
     let mut sink = RerunSink::new(
@@ -688,7 +688,7 @@ fn generation_ea_coea_rerun_off_and_fixed_port_reuse() {
     // Keep an active gRPC client connected to Suite A while starting Suite B on
     // the exact same fixed port.
     let handle = re_async::AsyncRuntimeHandle::new_native(rt.handle().clone());
-    let active_client = read_grpc_stream(&handle, parse_proxy_uri(&expected_url));
+    let active_client = read_relay_stream(&handle, parse_relay_uri(&expected_url));
     let mut ea_wire = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {

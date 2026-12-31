@@ -112,7 +112,7 @@ median, q75, whisker_hi}` are drawn so.
 ## Live mode (`live` feature)
 
 By default `rlevo-rerun` writes only `.rrd` / `.rbl` files and does not build
-`re_grpc_server`. Enable the opt-in `live` feature to stream a running suite
+`re_relay_server`. Enable the opt-in `live` feature to stream a running suite
 into a local Rerun viewer over loopback gRPC (`127.0.0.1`) while still writing
 the exact same on-disk recordings:
 
@@ -126,7 +126,7 @@ use rlevo_rerun::{LiveConfig, RerunConfig, RerunSink};
 let config = RerunConfig::new("runs", "ppo").with_live(LiveConfig::default());
 let mut sink = RerunSink::new(config)?;
 // When `on_suite_start` runs, `sink.live_url()` returns
-// `Some("rerun+http://127.0.0.1:9876/proxy")` and logs `rerun <url>` via
+// `Some("rerun+http://127.0.0.1:9876/relay")` and logs `rerun <url>` via
 // `tracing::info!`.
 ```
 

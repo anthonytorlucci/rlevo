@@ -15,8 +15,8 @@ categories.workspace = true
 
 [features]
 default = []
-# Live gRPC streaming server (`rerun/server`). Off by default so offline
-# consumers do not build `re_grpc_server`.
+# Live gRPC relay server (`rerun/server`). Off by default so offline
+# consumers do not build `re_relay_server`.
 live = ["rerun/server"]
 
 [dependencies]
@@ -31,7 +31,7 @@ rlevo-harness = { path = "../rlevo-harness", version = "0.6.1" }
 # A caret within one minor, not an exact pin: patch fixes reach users, and a
 # researcher's own `rerun` in the same minor resolves beside this one. `sdk`
 # alone: no viewer, no server.
-rerun = { version = "0.43.2", default-features = false, features = ["sdk"] }
+rerun = { version = "0.47.0", default-features = false, features = ["sdk"] }
 # The trial map is shared between the sink and its tracing layer; the
 # workspace's lock for sink state (ADR 0010).
 parking_lot = { workspace = true }
@@ -52,10 +52,10 @@ tempfile = "3"
 # A real generation run for the fan's test: a strategy, and a landscape as
 # its fitness.
 rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1" }
-# Clean async runtime handles for driving `re_grpc_client::read::stream` in
-# live integration tests (neither pulls any viz crate or `re_grpc_server`).
+# Clean async runtime handles for driving `re_relay_client::read::stream` in
+# live integration tests (neither pulls any viz crate or `re_relay_server`).
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
-re_async = "0.43.2"
+re_async = "0.47.0"
 
 [[test]]
 name = "live"

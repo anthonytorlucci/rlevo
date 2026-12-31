@@ -371,7 +371,7 @@ impl RerunSink {
         ))
     }
 
-    /// The live gRPC proxy URI (`rerun+http://127.0.0.1:<port>/proxy`) for
+    /// The live Rerun Relay URI (`rerun+http://127.0.0.1:<port>/relay`) for
     /// the active run when live streaming is enabled and the server bound
     /// successfully.
     ///
@@ -1610,7 +1610,7 @@ mod tests {
                 start_with_capture(dir.path(), run_id, "ppo", vec!["cartpole".to_string()]);
             assert_eq!(
                 sink.live_url().as_deref(),
-                Some("rerun+http://127.0.0.1:9876/proxy")
+                Some("rerun+http://127.0.0.1:9876/relay")
             );
 
             let t0 = TrialInfo::new(
