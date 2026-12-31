@@ -128,7 +128,7 @@ depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`)
 on no viz, recording or `rerun` feature; no published crate reaches a viz
 package at its default features, in its build or its tests, but `rlevo-rerun`,
 which may reach `rerun` and a viz package only through it; `rlevo-rerun`'s
-default features do not reach `re_grpc_server`
+default features do not reach `re_relay_server` or `re_grpc_server`
 (`rerun-defaults-reach-no-server`, ADR 0123); no workspace
 manifest names `ratatui`, `crossterm`, `leptos`, or `wasm-bindgen`
 (`no-manifest-names-a-ui-crate`, ADR 0096, ADR 0105); and the six

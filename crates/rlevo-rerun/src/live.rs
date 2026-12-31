@@ -6,16 +6,16 @@
 //! `.rrd` / `.rbl` files.
 
 use std::collections::HashMap;
-use std::net::TcpListener;
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rerun::external::re_log_msg::{BlueprintActivationCommand, LogMsg};
-use rerun::grpc_server::GrpcServerSink;
+use rerun::relay_server::{RelayServerSink, RelayServerSinkError};
 use rerun::sink::{LogSink, SinkFlushError};
-use rerun::{MemoryLimit, ServerOptions};
+use rerun::{IfPortInUse, MemoryLimit, ServerOptions};
 
 /// Loopback bind address for the live gRPC server. Never exposed on
 /// non-loopback interfaces (`0.0.0.0`).
@@ -26,16 +26,12 @@ const BIND_IP: &str = "127.0.0.1";
 /// suite or masks an on-disk `FileSink` error.
 pub(crate) const LIVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Startup readiness barrier timeout after constructing [`GrpcServerSink`].
+/// Startup readiness barrier timeout after constructing [`RelayServerSink`].
 const STARTUP_BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum ephemeral-port bind retries when `port == 0` hits a TOCTOU collision
-/// between probing an OS-assigned port and [`GrpcServerSink::new`] re-binding it.
-const EPHEMERAL_RETRIES: usize = 3;
-
 /// Grace window for re-binding a loopback port that this process recently
-/// stopped, accommodating [`GrpcServerSink::drop`]'s asynchronous server thread
-/// exit without delaying failure on externally occupied ports.
+/// stopped, accommodating [`RelayServerSink::drop`]'s asynchronous server
+/// thread exit without delaying failure on externally occupied ports.
 const PORT_RELEASE_GRACE: Duration = Duration::from_millis(250);
 
 /// Poll interval while waiting for a recently stopped port to release.
@@ -134,41 +130,17 @@ pub(crate) fn server_options(config: LiveConfig) -> ServerOptions {
     }
 }
 
-/// Synchronously probes binding `(BIND_IP, port)` and returns the actual bound
-/// port, waiting briefly only if `port` was recently released by a dropped
-/// [`LiveServer`] in this process.
-fn probe_bind(port: u16) -> Result<u16, std::io::Error> {
-    let grace_deadline = if port != 0 {
-        let mut map = RECENTLY_STOPPED.lock();
-        let now = Instant::now();
-        map.retain(|_, &mut dropped_at| {
-            now.saturating_duration_since(dropped_at) < PORT_RELEASE_GRACE
-        });
-        map.get(&port)
-            .map(|&dropped_at| dropped_at + PORT_RELEASE_GRACE)
-    } else {
-        None
-    };
-
-    loop {
-        match TcpListener::bind((BIND_IP, port)) {
-            Ok(listener) => {
-                let bound = listener.local_addr()?.port();
-                drop(listener);
-                if port != 0 {
-                    RECENTLY_STOPPED.lock().remove(&port);
-                }
-                return Ok(bound);
-            }
-            Err(err)
-                if err.kind() == std::io::ErrorKind::AddrInUse
-                    && grace_deadline.is_some_and(|deadline| Instant::now() < deadline) =>
-            {
-                std::thread::sleep(PORT_RELEASE_POLL);
-            }
-            Err(err) => return Err(err),
-        }
+/// Returns the grace deadline for re-binding `port` if a recently dropped
+/// [`LiveServer`] in this process owned it.
+fn recent_port_deadline(port: u16) -> Option<Instant> {
+    if port == 0 {
+        return None;
     }
+    let mut map = RECENTLY_STOPPED.lock();
+    let now = Instant::now();
+    map.retain(|_, &mut dropped_at| now.saturating_duration_since(dropped_at) < PORT_RELEASE_GRACE);
+    map.get(&port)
+        .map(|&dropped_at| dropped_at + PORT_RELEASE_GRACE)
 }
 
 /// Suite-scoped live gRPC server owned by `Run` in [`crate::RerunSink`].
@@ -191,71 +163,69 @@ impl std::fmt::Debug for LiveServer {
 }
 
 impl LiveServer {
-    /// Starts a loopback-only Rerun gRPC server for `config`.
+    /// Starts a loopback-only Rerun Relay server for `config`.
     ///
-    /// Probes the socket synchronously first so bind conflicts surface
-    /// immediately, then verifies startup readiness with a bounded
-    /// `flush_blocking` barrier on [`GrpcServerSink`] (retrying up to three
-    /// times when `config.port == 0` hits an ephemeral-port TOCTOU collision).
+    /// [`RelayServerSink::new`] binds the TCP listener synchronously with
+    /// [`IfPortInUse::Fail`] (selecting an OS-assigned port directly when
+    /// `config.port == 0` with no TOCTOU probe), then verifies startup
+    /// readiness with a bounded `flush_blocking` barrier.
     pub(crate) fn start(config: LiveConfig) -> Result<Self, String> {
-        let max_attempts = if config.port == 0 {
-            EPHEMERAL_RETRIES
-        } else {
-            1
-        };
-        let mut last_error = String::new();
+        let grace_deadline = recent_port_deadline(config.port);
 
-        for attempt in 0..max_attempts {
-            let bound_port = match probe_bind(config.port) {
-                Ok(port) => port,
-                Err(error) => {
-                    return Err(format!("could not bind {BIND_IP}:{}: {error}", config.port));
-                }
-            };
-
-            let grpc_sink = match GrpcServerSink::new(BIND_IP, bound_port, server_options(config)) {
-                Ok(sink) => sink,
-                Err(error) => {
-                    return Err(format!(
-                        "invalid bind address {BIND_IP}:{bound_port}: {error}"
-                    ));
-                }
-            };
-
-            match grpc_sink.flush_blocking(STARTUP_BARRIER_TIMEOUT) {
-                Ok(()) => {
-                    // Format directly from raw `origin.{scheme, host, port}`
-                    // rather than `ProxyUri::to_string()` or `Origin::as_url()`,
-                    // because `re_uri`'s `Display` rewrites `0.0.0.0` to
-                    // `127.0.0.1` and would mask a non-loopback bind bug.
-                    let uri = grpc_sink.uri();
-                    let origin = &uri.origin;
-                    let url = format!("{}://{}:{}/proxy", origin.scheme, origin.host, origin.port);
-                    return Ok(Self {
-                        sink: Some(Box::new(grpc_sink)),
-                        url,
-                        port: origin.port,
-                        bound_socket: true,
-                        warned_error: AtomicBool::new(false),
-                    });
-                }
-                Err(SinkFlushError::Failed { message }) => {
-                    last_error =
-                        format!("gRPC server failed to start on {BIND_IP}:{bound_port}: {message}");
-                    if config.port == 0 && attempt + 1 < max_attempts {
-                        continue;
+        let relay_sink = loop {
+            match RelayServerSink::new(
+                BIND_IP,
+                config.port,
+                IfPortInUse::Fail,
+                server_options(config),
+            ) {
+                Ok(sink) => {
+                    if config.port != 0 {
+                        RECENTLY_STOPPED.lock().remove(&config.port);
                     }
-                    return Err(last_error);
+                    break sink;
                 }
-                Err(SinkFlushError::Timeout) => {
+                Err(RelayServerSinkError::Listen { err, .. })
+                    if err.kind() == ErrorKind::AddrInUse
+                        && grace_deadline.is_some_and(|deadline| Instant::now() < deadline) =>
+                {
+                    std::thread::sleep(PORT_RELEASE_POLL);
+                }
+                Err(error) => {
                     return Err(format!(
-                        "timed out waiting for gRPC server startup on {BIND_IP}:{bound_port}"
+                        "could not start Rerun relay on {BIND_IP}:{}: {error}",
+                        config.port
                     ));
                 }
             }
-        }
+        };
 
-        Err(last_error)
+        let uri = relay_sink.uri();
+        let origin = &uri.origin;
+        match relay_sink.flush_blocking(STARTUP_BARRIER_TIMEOUT) {
+            Ok(()) => {
+                // Format directly from raw `origin.{scheme, host, port}`
+                // rather than `RelayUri::to_string()` or `Origin::as_url()`,
+                // because `re_uri`'s `Display` rewrites `0.0.0.0` to
+                // `127.0.0.1` and would mask a non-loopback bind bug.
+                let url = format!("{}://{}:{}/relay", origin.scheme, origin.host, origin.port);
+                Ok(Self {
+                    sink: Some(Box::new(relay_sink)),
+                    url,
+                    port: origin.port,
+                    bound_socket: true,
+                    warned_error: AtomicBool::new(false),
+                })
+            }
+            Err(SinkFlushError::Failed { message }) => Err(format!(
+                "Rerun relay failed to start on {BIND_IP}:{}: {message}",
+                origin.port
+            )),
+            Err(SinkFlushError::Timeout) => Err(format!(
+                "timed out waiting for Rerun relay startup on {BIND_IP}:{}",
+                origin.port
+            )),
+        }
     }
 
     /// Wraps an arbitrary [`LogSink`] for deterministic in-process tests
@@ -264,14 +234,14 @@ impl LiveServer {
     pub(crate) fn from_test_sink(port: u16, sink: Box<dyn LogSink>) -> Self {
         Self {
             sink: Some(sink),
-            url: format!("rerun+http://{BIND_IP}:{port}/proxy"),
+            url: format!("rerun+http://{BIND_IP}:{port}/relay"),
             port,
             bound_socket: false,
             warned_error: AtomicBool::new(false),
         }
     }
 
-    /// The proxy URI a Rerun viewer connects to (`rerun+http://127.0.0.1:<port>/proxy`).
+    /// The relay URI a Rerun viewer connects to (`rerun+http://127.0.0.1:<port>/relay`).
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
@@ -326,7 +296,7 @@ impl LiveServer {
 
 impl Drop for LiveServer {
     fn drop(&mut self) {
-        // Drop the underlying `GrpcServerSink` FIRST so its blocking flush
+        // Drop the underlying `RelayServerSink` FIRST so its blocking flush
         // finishes and `server_shutdown_signal.stop()` is signalled before
         // recording the release timestamp.
         drop(self.sink.take());
@@ -380,6 +350,7 @@ impl LogSink for SharedLiveSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -419,7 +390,7 @@ mod tests {
             url.starts_with("rerun+http://127.0.0.1:"),
             "live server must bind loopback 127.0.0.1, got: {url}"
         );
-        assert!(url.ends_with("/proxy"), "expected /proxy URI, got: {url}");
+        assert!(url.ends_with("/relay"), "expected /relay URI, got: {url}");
         assert_eq!(server.connect_command(), format!("rerun {url}"));
         assert_ne!(server.port, 0);
     }
@@ -450,12 +421,12 @@ mod tests {
         drop(probe);
 
         let first = LiveServer::start(LiveConfig::new().with_port(port)).expect("first bind");
-        assert_eq!(first.url(), format!("rerun+http://127.0.0.1:{port}/proxy"));
+        assert_eq!(first.url(), format!("rerun+http://127.0.0.1:{port}/relay"));
         drop(first);
 
         let second = LiveServer::start(LiveConfig::new().with_port(port))
             .expect("second bind on same fixed port after drop must succeed");
-        assert_eq!(second.url(), format!("rerun+http://127.0.0.1:{port}/proxy"));
+        assert_eq!(second.url(), format!("rerun+http://127.0.0.1:{port}/relay"));
         drop(second);
     }
 

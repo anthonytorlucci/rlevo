@@ -464,6 +464,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   still the numerically lower end. A report's trial carries the last
   generation's five.
 
+### Changed
+
+- **Upgraded `rlevo-rerun` to Rerun SDK `0.47.0`** (`rlevo-rerun`, `xtask`):
+  - Bumped `rerun` and `re_async` from `0.43.2` to `0.47.0` with zero public
+    API delta on `rlevo-rerun`.
+  - Migrated `rlevo-rerun/live` from `GrpcServerSink` (`/proxy`) to
+    `rerun::relay_server::RelayServerSink` (`/relay`, `IfPortInUse::Fail`),
+    removing the ephemeral-port TOCTOU probe now that `RelayServerSink::new`
+    binds synchronously on `127.0.0.1` and supports `port = 0` directly.
+  - Updated `xtask`'s `rerun-defaults-reach-no-server` guard to reject both
+    `re_relay_server` (`0.47+`) and legacy `re_grpc_server` in `rlevo-rerun`'s
+    default dependency graph.
+
 ### Deprecated
 
 - **Thirteen shipped environments in `rlevo-environments` are deprecated in
