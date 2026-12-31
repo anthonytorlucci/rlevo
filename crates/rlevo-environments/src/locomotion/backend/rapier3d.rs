@@ -299,10 +299,80 @@ impl Rapier3DWorld {
     pub(crate) fn body_mut(&mut self, handle: RigidBodyHandle) -> &mut RigidBody {
         self.bodies.get_mut(handle).expect(MISSING_BODY)
     }
+
+    /// Builds a right-handed `+z`-up 3-D [`rlevo_core::render::Scene`] from the
+    /// colliders attached to each `(name, handle)` pair, in caller order.
+    ///
+    /// Each collider's world pose (`collider.translation()`,
+    /// `collider.rotation()`) already composes any local collider offset onto
+    /// its parent body pose. A body with one collider is emitted as `name`; a
+    /// body with multiple colliders is emitted as `"{name}/{idx}"`.
+    ///
+    /// Supported collider shapes: `Cuboid` → [`rlevo_core::render::Shape3D::cuboid`],
+    /// `Capsule` → [`rlevo_core::render::Shape3D::capsule`], and `Ball` →
+    /// [`rlevo_core::render::Shape3D::sphere`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a handle names no body in this world (ADR 0109), if a body's
+    /// collider handle names no collider in this world, or if a collider has an
+    /// unsupported shape.
+    #[must_use]
+    pub(crate) fn draw_bodies(
+        &self,
+        bodies: &[(&str, RigidBodyHandle)],
+    ) -> rlevo_core::render::Scene {
+        use rlevo_core::render::{Point3, Pose3, Quaternion, Scene, Shape3D};
+
+        let mut scene = Scene::new();
+        for &(name, handle) in bodies {
+            let body = self.body(handle);
+            let colliders = body.colliders();
+            let multi = colliders.len() > 1;
+            for (idx, &collider_handle) in colliders.iter().enumerate() {
+                let collider = self.colliders.get(collider_handle).expect(MISSING_COLLIDER);
+                let shape = match collider.shape().as_typed_shape() {
+                    TypedShape::Cuboid(cuboid) => {
+                        let h = cuboid.half_extents;
+                        Shape3D::cuboid([h.x, h.y, h.z])
+                    }
+                    TypedShape::Capsule(capsule) => {
+                        let a = capsule.segment.a;
+                        let b = capsule.segment.b;
+                        Shape3D::capsule(
+                            Point3::new(a.x, a.y, a.z),
+                            Point3::new(b.x, b.y, b.z),
+                            capsule.radius,
+                        )
+                    }
+                    TypedShape::Ball(ball) => Shape3D::sphere(ball.radius),
+                    other => {
+                        panic!("unsupported Rapier3D collider shape on body `{name}`: {other:?}")
+                    }
+                };
+                let t = collider.translation();
+                let q = collider.rotation();
+                let pose = Pose3::new(
+                    Point3::new(t.x, t.y, t.z),
+                    Quaternion::new(q.w, q.x, q.y, q.z),
+                );
+                let part_name = if multi {
+                    format!("{name}/{idx}")
+                } else {
+                    name.to_string()
+                };
+                scene = scene.with_body3d(part_name, shape, pose);
+            }
+        }
+        scene
+    }
 }
 
 /// What a body lookup says when its handle names nothing.
 const MISSING_BODY: &str = "a body handle names a body in the world it is read from";
+
+/// What a collider lookup says when a body's collider handle names nothing.
+const MISSING_COLLIDER: &str = "a body's collider handle names a collider in the world";
 
 /// Tagged handle covering both rapier joint kinds.
 ///
@@ -1436,5 +1506,123 @@ mod tests {
             contact_branch_a,
             "restored world must replay Branch A contact wrench bit-for-bit"
         );
+    }
+
+    #[test]
+    fn draw_bodies_emits_cuboid_capsules_ball_and_non_axis_aligned_orientation() {
+        use rlevo_core::render::{Point3, Primitive, Quaternion, Shape3D};
+
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, 0.0), 0.01, 1);
+
+        let box_body =
+            world.add_body(RigidBodyBuilder::fixed().translation(Vector::new(1.0, -2.0, 0.5)));
+        world.add_collider(ColliderBuilder::cuboid(0.2, 0.1, 0.05), box_body);
+
+        // Non-axis-aligned unit quaternion with 4 distinct components.
+        let raw_q = Rotation::from_xyzw(0.2, -0.4, 0.66, 0.6).normalize();
+        let cap_z = world.add_body(
+            RigidBodyBuilder::fixed()
+                .translation(Vector::new(0.0, 0.0, 1.2))
+                .rotation(raw_q.to_scaled_axis()),
+        );
+        world.add_collider(ColliderBuilder::capsule_z(0.3, 0.04), cap_z);
+
+        let cap_x = world.add_body(RigidBodyBuilder::fixed());
+        world.add_collider(ColliderBuilder::capsule_x(0.15, 0.02), cap_x);
+
+        let ball =
+            world.add_body(RigidBodyBuilder::fixed().translation(Vector::new(0.3, 0.4, 0.0)));
+        world.add_collider(ColliderBuilder::ball(0.01), ball);
+
+        let scene = world.draw_bodies(&[
+            ("cart", box_body),
+            ("pole", cap_z),
+            ("link", cap_x),
+            ("target", ball),
+        ]);
+        let parts: Vec<_> = scene.parts().collect();
+        assert_eq!(parts.len(), 4);
+
+        assert_eq!(parts[0].0, "cart");
+        let Primitive::Body3D { shape, pose, .. } = parts[0].1 else {
+            panic!("expected Body3D for cart");
+        };
+        assert_eq!(shape, &Shape3D::cuboid([0.2, 0.1, 0.05]));
+        assert_eq!(pose.position, Point3::new(1.0, -2.0, 0.5));
+        assert_eq!(pose.orientation, Quaternion::IDENTITY);
+
+        assert_eq!(parts[1].0, "pole");
+        let Primitive::Body3D { shape, pose, .. } = parts[1].1 else {
+            panic!("expected Body3D for pole");
+        };
+        assert_eq!(
+            shape,
+            &Shape3D::capsule(
+                Point3::new(0.0, 0.0, -0.3),
+                Point3::new(0.0, 0.0, 0.3),
+                0.04
+            )
+        );
+        // Orientation must round-trip scalar-first (w, x, y, z), up to quaternion double-cover sign.
+        let sign = if pose.orientation.w.signum() == raw_q.w.signum() {
+            1.0
+        } else {
+            -1.0
+        };
+        assert!((pose.orientation.w - sign * raw_q.w).abs() < 1e-5);
+        assert!((pose.orientation.x - sign * raw_q.x).abs() < 1e-5);
+        assert!((pose.orientation.y - sign * raw_q.y).abs() < 1e-5);
+        assert!((pose.orientation.z - sign * raw_q.z).abs() < 1e-5);
+
+        assert_eq!(parts[2].0, "link");
+        let Primitive::Body3D { shape, .. } = parts[2].1 else {
+            panic!("expected Body3D for link");
+        };
+        assert_eq!(
+            shape,
+            &Shape3D::capsule(
+                Point3::new(-0.15, 0.0, 0.0),
+                Point3::new(0.15, 0.0, 0.0),
+                0.02
+            )
+        );
+
+        assert_eq!(parts[3].0, "target");
+        let Primitive::Body3D { shape, pose, .. } = parts[3].1 else {
+            panic!("expected Body3D for target");
+        };
+        assert_eq!(shape, &Shape3D::sphere(0.01));
+        assert_eq!(pose.position, Point3::new(0.3, 0.4, 0.0));
+    }
+
+    #[test]
+    fn draw_bodies_namespaces_multi_collider_body_by_index() {
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, 0.0), 0.01, 1);
+        let body = world.add_body(RigidBodyBuilder::fixed());
+        world.add_collider(ColliderBuilder::ball(0.1), body);
+        world.add_collider(
+            ColliderBuilder::cuboid(0.2, 0.2, 0.2).translation(Vector::new(0.5, 0.0, 0.0)),
+            body,
+        );
+
+        let scene = world.draw_bodies(&[("compound", body)]);
+        let names: Vec<&str> = scene.parts().map(|(n, _)| n).collect();
+        assert_eq!(names, ["compound/0", "compound/1"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a body handle names a body in the world")]
+    fn draw_bodies_panics_on_missing_body_handle() {
+        let world = Rapier3DWorld::new(Vector::new(0.0, 0.0, 0.0), 0.01, 1);
+        let _ = world.draw_bodies(&[("ghost", RigidBodyHandle::invalid())]);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported Rapier3D collider shape")]
+    fn draw_bodies_panics_on_unsupported_collider_shape() {
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, 0.0), 0.01, 1);
+        let body = world.add_body(RigidBodyBuilder::fixed());
+        world.add_collider(ColliderBuilder::cylinder(0.2, 0.1), body);
+        let _ = world.draw_bodies(&[("drum", body)]);
     }
 }

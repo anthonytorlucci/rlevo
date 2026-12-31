@@ -1,9 +1,10 @@
-//! A scene's parts as rerun archetypes: the one place the scene's `+y` up
-//! becomes the viewer's `+y` down, and where parts get their colours,
-//! draw order, and screen-space radii.
+//! A scene's parts as rerun archetypes: the one place 2-D `+y` up becomes
+//! the viewer's `+y` down, 3-D `+z`-up bodies become static shapes plus
+//! temporal `Transform3D` poses, and parts get their colours, draw order, and
+//! screen-space radii.
 
 use rerun::{EntityPath, EntityPathPart};
-use rlevo_core::render::{Point2, Primitive, Rect};
+use rlevo_core::render::{Point2, Pose3, Primitive, Rect, Shape3D};
 
 /// Deterministic draw-order layering so foreground actors and markers always
 /// render above structural tiles and background images.
@@ -17,12 +18,19 @@ pub(crate) const DRAW_ORDER_POINTS: f32 = 30.0;
 pub(crate) const POINT_RADIUS_UI: f32 = 4.5;
 pub(crate) const LINE_RADIUS_UI: f32 = 1.5;
 
-/// The parts a frame's scene draws, as the archetype each is logged as.
+/// The 2-D parts a frame's scene draws, as the archetype each is logged as.
 pub(crate) enum Drawn {
     Points(rerun::Points2D),
     LineStrips(rerun::LineStrips2D),
     Boxes(rerun::Boxes2D),
     Image(rerun::Image),
+}
+
+/// The 3-D static geometry a [`Primitive::Body3D`] part draws.
+pub(crate) enum Drawn3D {
+    Boxes(rerun::Boxes3D),
+    Capsules(rerun::Capsules3D),
+    Ellipsoids(rerun::Ellipsoids3D),
 }
 
 /// A categorical palette (Tableau 10), chosen for hues that stay apart. The
@@ -68,7 +76,7 @@ pub(crate) fn semantic_colour(name: &str) -> Option<rerun::Color> {
         "goal" | "target" | "destination" | "food" => PALETTE[4],
         "floor" | "ground" | "track" | "hill" | "eaten" | "frozen" => PALETTE[9],
         "wall" | "walls" | "obstacle" => OBSTACLE_RGB,
-        "agent" | "taxi" | "cart" | "hull" | "car" | "player" => PALETTE[0],
+        "agent" | "taxi" | "cart" | "hull" | "car" | "player" | "torso" | "segment0" => PALETTE[0],
         _ => return None,
     };
     Some(rerun::Color::from_rgb(r, g, b))
@@ -147,19 +155,114 @@ pub(crate) fn draw(part: &Primitive, colour: rerun::Color) -> Option<Drawn> {
     })
 }
 
-/// A part's name as path parts below the trial's frame root: `/` makes a
-/// level, empty levels are dropped, and a name with none is `_`. rerun
-/// escapes each part.
-pub(crate) fn part_path(name: &str) -> EntityPath {
-    let mut parts: Vec<EntityPathPart> = name
+/// Unit quaternion rotating `+Z = (0, 0, 1)` onto `d / length`.
+///
+/// Computed in pure `f32` so `rlevo-rerun` does not need `rerun/glam` (which
+/// pulls a duplicate `glam` minor alongside `rapier3d`; see ADR 0124).
+fn rotation_from_plus_z(d: [f32; 3], length: f32) -> rerun::Quaternion {
+    if !length.is_finite() || length <= f32::EPSILON {
+        return rerun::Quaternion::IDENTITY;
+    }
+    let u = [d[0] / length, d[1] / length, d[2] / length];
+    if !u[0].is_finite() || !u[1].is_finite() || !u[2].is_finite() {
+        return rerun::Quaternion::IDENTITY;
+    }
+    let dot = u[2];
+    if dot >= 1.0 - 1e-6 {
+        return rerun::Quaternion::IDENTITY;
+    }
+    if dot <= -1.0 + 1e-6 {
+        // 180° about +X maps +Z to -Z.
+        return rerun::Quaternion::from_xyzw([1.0, 0.0, 0.0, 0.0]);
+    }
+    // Half-angle quaternion for +Z × u = (-u.y, u.x, 0) and w = 1 + (+Z · u).
+    let cx = -u[1];
+    let cy = u[0];
+    let w = 1.0 + dot;
+    let norm = (cx * cx + cy * cy + w * w).sqrt();
+    if !norm.is_finite() || norm <= f32::EPSILON {
+        return rerun::Quaternion::IDENTITY;
+    }
+    rerun::Quaternion::from_xyzw([cx / norm, cy / norm, 0.0, w / norm])
+}
+
+/// Static 3-D geometry for `shape` in `colour`, or `None` for a `Shape3D`
+/// variant newer than this crate.
+pub(crate) fn draw_shape3d(shape: &Shape3D, colour: rerun::Color) -> Option<Drawn3D> {
+    Some(match shape {
+        Shape3D::Box { half_extents, .. } => Drawn3D::Boxes(
+            rerun::Boxes3D::from_half_sizes([*half_extents])
+                .with_colors([colour])
+                .with_fill_mode(rerun::FillMode::Solid),
+        ),
+        Shape3D::Capsule { a, b, radius, .. } => {
+            let d = [b.x - a.x, b.y - a.y, b.z - a.z];
+            let raw_len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let (length, quat) = if !raw_len.is_finite() || raw_len <= f32::EPSILON {
+                (0.0, rerun::Quaternion::IDENTITY)
+            } else {
+                (raw_len, rotation_from_plus_z(d, raw_len))
+            };
+            Drawn3D::Capsules(
+                rerun::Capsules3D::from_lengths_and_radii([length], [*radius])
+                    .with_translations([[a.x, a.y, a.z]])
+                    .with_quaternions([quat])
+                    .with_colors([colour])
+                    .with_fill_mode(rerun::FillMode::Solid),
+            )
+        }
+        Shape3D::Sphere { radius, .. } => Drawn3D::Ellipsoids(
+            rerun::Ellipsoids3D::from_radii([*radius])
+                .with_colors([colour])
+                .with_fill_mode(rerun::FillMode::Solid),
+        ),
+        _ => return None,
+    })
+}
+
+/// World-frame [`Pose3`] as a rerun [`rerun::Transform3D`], delegating
+/// scalar-first `[w, x, y, z]` conversion to [`rerun::Quaternion::from_wxyz`].
+pub(crate) fn draw_pose3(pose: Pose3) -> rerun::Transform3D {
+    let p = pose.position;
+    let q = pose.orientation;
+    rerun::Transform3D::from_translation_rotation(
+        [p.x, p.y, p.z],
+        rerun::Quaternion::from_wxyz([q.w, q.x, q.y, q.z]),
+    )
+}
+
+/// Statically clears the component fields of `shape`'s archetype at `path` so
+/// replacing one `Shape3D` variant with another never leaves stale static
+/// components co-rendering.
+pub(crate) fn clear_shape3d(
+    stream: &rerun::RecordingStream,
+    path: EntityPath,
+    shape: &Shape3D,
+) -> Result<(), rerun::RecordingStreamError> {
+    match shape {
+        Shape3D::Box { .. } => stream.log_static(path, &rerun::Boxes3D::clear_fields()),
+        Shape3D::Capsule { .. } => stream.log_static(path, &rerun::Capsules3D::clear_fields()),
+        Shape3D::Sphere { .. } => stream.log_static(path, &rerun::Ellipsoids3D::clear_fields()),
+        _ => Ok(()),
+    }
+}
+
+/// A part's name as path parts below the trial's frame root, or `None` when
+/// the name contains no non-empty `/` segments.
+pub(crate) fn optional_part_path(name: &str) -> Option<EntityPath> {
+    let parts: Vec<EntityPathPart> = name
         .split('/')
         .filter(|part| !part.is_empty())
         .map(EntityPathPart::new)
         .collect();
-    if parts.is_empty() {
-        parts.push(EntityPathPart::new("_"));
-    }
-    EntityPath::new(parts)
+    (!parts.is_empty()).then(|| EntityPath::new(parts))
+}
+
+/// A part's name as path parts below the trial's frame root: `/` makes a
+/// level, empty levels are dropped, and a name with none is `_`. rerun
+/// escapes each part.
+pub(crate) fn part_path(name: &str) -> EntityPath {
+    optional_part_path(name).unwrap_or_else(|| EntityPath::new(vec![EntityPathPart::new("_")]))
 }
 
 #[cfg(test)]
@@ -192,6 +295,72 @@ mod tests {
         assert_eq!(part_path("/tiles//lava/"), EntityPath::from("tiles/lava"));
         assert_eq!(part_path(""), EntityPath::from("_"));
         assert_eq!(part_path("//"), EntityPath::from("_"));
+
+        assert_eq!(
+            optional_part_path("tiles/wall"),
+            Some(EntityPath::from("tiles/wall"))
+        );
+        assert_eq!(
+            optional_part_path("/segment0/"),
+            Some(EntityPath::from("segment0"))
+        );
+        assert_eq!(optional_part_path(""), None);
+        assert_eq!(optional_part_path("///"), None);
+    }
+
+    #[test]
+    fn rotation_from_plus_z_maps_unit_z_onto_every_direction() {
+        fn rotate_z(quat: rerun::Quaternion) -> [f32; 3] {
+            let [qx, qy, qz, qw] = quat.xyzw();
+            // q * (0, 0, 1) * q^-1 for unit quaternion q = (qx, qy, qz, qw).
+            [
+                2.0 * (qx * qz + qw * qy),
+                2.0 * (qy * qz - qw * qx),
+                1.0 - 2.0 * (qx * qx + qy * qy),
+            ]
+        }
+
+        let cases: &[([f32; 3], [f32; 3])] = &[
+            ([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, -2.0], [0.0, 0.0, -1.0]),
+            ([1.5, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([-1.5, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+            ([0.0, 3.0, 0.0], [0.0, 1.0, 0.0]),
+            (
+                [1.0, -2.0, 3.0],
+                [
+                    1.0 / 14.0_f32.sqrt(),
+                    -2.0 / 14.0_f32.sqrt(),
+                    3.0 / 14.0_f32.sqrt(),
+                ],
+            ),
+        ];
+        for &(dir, expected) in cases {
+            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            let q = rotation_from_plus_z(dir, len);
+            let got = rotate_z(q);
+            for axis in 0..3 {
+                assert!(
+                    (got[axis] - expected[axis]).abs() < 1e-5,
+                    "dir={dir:?}: axis {axis} got {} expected {}",
+                    got[axis],
+                    expected[axis]
+                );
+            }
+        }
+
+        assert_eq!(
+            rotation_from_plus_z([0.0, 0.0, 0.0], 0.0),
+            rerun::Quaternion::IDENTITY
+        );
+        assert_eq!(
+            rotation_from_plus_z([f32::NAN, 0.0, 0.0], f32::NAN),
+            rerun::Quaternion::IDENTITY
+        );
+        assert_eq!(
+            rotation_from_plus_z([f32::INFINITY, 0.0, 0.0], f32::INFINITY),
+            rerun::Quaternion::IDENTITY
+        );
     }
 
     #[test]
@@ -232,7 +401,9 @@ mod tests {
         for name in ["tiles/wall", "walls", "obstacle"] {
             assert_eq!(semantic_colour(name), Some(slate), "{name}");
         }
-        for name in ["agent", "taxi", "cart", "hull", "car", "player"] {
+        for name in [
+            "agent", "taxi", "cart", "hull", "car", "player", "torso", "segment0",
+        ] {
             assert_eq!(semantic_colour(name), Some(blue), "{name}");
         }
         for name in [

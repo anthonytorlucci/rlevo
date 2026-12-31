@@ -1152,3 +1152,84 @@ mod tests {
         }
     }
 }
+
+/// Draws the planar 2-link arm and target in right-handed `+z`-up 3-D world
+/// coordinates via `Rapier3DWorld::draw_bodies`: `link1` and `link2`
+/// (X-aligned capsules) and `target` (sphere), with no camera target so the
+/// viewer orbits the fixed shoulder origin (ADR 0124).
+///
+/// # Panics
+///
+/// `scene` panics if a body handle names no body in its world, a body's
+/// collider handle is missing, or a collider has an unsupported shape — each
+/// requiring a programming error in this crate (ADRs 0109, 0124).
+impl rlevo_core::render::SceneSource for Reacher {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        self.world.draw_bodies(&[
+            ("link1", self.state.link1),
+            ("link2", self.state.link2),
+            ("target", self.state.target),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point3, Primitive, SceneSource, Shape3D};
+
+    use super::{Reacher, ReacherConfig};
+
+    #[test]
+    fn reacher_draws_3d_x_capsules_target_sphere_and_no_camera_target() {
+        let config = ReacherConfig::default();
+        let mut env = Reacher::with_config(config.clone()).expect("valid config");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        assert_eq!(scene.camera_target(), None);
+        assert_eq!(
+            scene.parts().count(),
+            3,
+            "only real colliders, no root scalars"
+        );
+
+        let part = |name: &str| scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p);
+        let half1 = config.link1_length * 0.5;
+        let half2 = config.link2_length * 0.5;
+
+        let Some(Primitive::Body3D { shape: s1, .. }) = part("link1") else {
+            panic!("expected Body3D for link1");
+        };
+        assert_eq!(
+            s1,
+            &Shape3D::capsule(
+                Point3::new(-half1, 0.0, 0.0),
+                Point3::new(half1, 0.0, 0.0),
+                config.link_radius,
+            )
+        );
+        let Some(Primitive::Body3D { shape: s2, .. }) = part("link2") else {
+            panic!("expected Body3D for link2");
+        };
+        assert_eq!(
+            s2,
+            &Shape3D::capsule(
+                Point3::new(-half2, 0.0, 0.0),
+                Point3::new(half2, 0.0, 0.0),
+                config.link_radius,
+            )
+        );
+        let Some(Primitive::Body3D {
+            shape: ts,
+            pose: tp,
+            ..
+        }) = part("target")
+        else {
+            panic!("expected Body3D for target");
+        };
+        assert_eq!(ts, &Shape3D::sphere(0.01));
+        assert!((tp.position.x - env.state.target_xy[0]).abs() < 1e-6);
+        assert!((tp.position.y - env.state.target_xy[1]).abs() < 1e-6);
+        assert!(tp.position.z.abs() < 1e-6);
+    }
+}

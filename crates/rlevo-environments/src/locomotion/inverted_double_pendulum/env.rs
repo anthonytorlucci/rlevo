@@ -1378,3 +1378,86 @@ mod tests {
         }
     }
 }
+
+/// Draws the cart and two-link pole in right-handed `+z`-up 3-D world
+/// coordinates via `Rapier3DWorld::draw_bodies`: `cart` (cuboid), `pole1`
+/// and `pole2` (Z-aligned capsules), the scalar `x_position` (cart world `x`),
+/// and `camera_target = "cart"` (ADR 0124).
+///
+/// # Panics
+///
+/// `scene` panics if a body handle names no body in its world, a body's
+/// collider handle is missing, or a collider has an unsupported shape — each
+/// requiring a programming error in this crate (ADRs 0109, 0124).
+impl rlevo_core::render::SceneSource for InvertedDoublePendulum {
+    fn scene(&self) -> rlevo_core::render::Scene {
+        let cart_x = f64::from(Rapier3DBackend::get_pose(&self.world, self.state.cart).position[0]);
+        self.world
+            .draw_bodies(&[
+                ("cart", self.state.cart),
+                ("pole1", self.state.pole1),
+                ("pole2", self.state.pole2),
+            ])
+            .with_scalar("x_position", cart_x)
+            .with_camera_target("cart")
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use rlevo_core::environment::Environment;
+    use rlevo_core::render::{Point3, Primitive, SceneSource, Shape3D};
+
+    use super::{InvertedDoublePendulum, InvertedDoublePendulumConfig};
+
+    #[test]
+    fn inverted_double_pendulum_draws_3d_cart_two_poles_x_position_and_camera_target() {
+        let config = InvertedDoublePendulumConfig::default();
+        let mut env = InvertedDoublePendulum::with_config(config.clone()).expect("valid config");
+        env.reset().expect("reset");
+        let scene = env.scene();
+        assert_eq!(scene.camera_target(), Some("cart"));
+
+        let part = |name: &str| scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p);
+        let Some(Primitive::Body3D {
+            shape: cart_shape,
+            pose: cart_pose,
+            ..
+        }) = part("cart")
+        else {
+            panic!("expected Body3D for cart");
+        };
+        assert_eq!(cart_shape, &Shape3D::cuboid(config.cart_half_extents));
+
+        let half_len = config.pole_length * 0.5;
+        let expected_pole = Shape3D::capsule(
+            Point3::new(0.0, 0.0, -half_len),
+            Point3::new(0.0, 0.0, half_len),
+            config.pole_radius,
+        );
+        let Some(Primitive::Body3D {
+            shape: p1_shape,
+            pose: p1_pose,
+            ..
+        }) = part("pole1")
+        else {
+            panic!("expected Body3D for pole1");
+        };
+        let Some(Primitive::Body3D {
+            shape: p2_shape,
+            pose: p2_pose,
+            ..
+        }) = part("pole2")
+        else {
+            panic!("expected Body3D for pole2");
+        };
+        assert_eq!(p1_shape, &expected_pole);
+        assert_eq!(p2_shape, &expected_pole);
+        assert!(p2_pose.position.z > p1_pose.position.z);
+
+        let Some(Primitive::Scalar { values, .. }) = part("x_position") else {
+            panic!("expected Scalar for x_position");
+        };
+        assert!((values[0] - f64::from(cart_pose.position.x)).abs() < 1e-6);
+    }
+}

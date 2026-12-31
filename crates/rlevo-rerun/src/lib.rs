@@ -67,21 +67,27 @@
 //!
 //! - the scene's parts below `/env/<environment>/<run label>/<trial>/<part>`.
 //!   A `/` in a part's name makes a level; empty levels are dropped, and a
-//!   name with none is `_`. Points, line strips and boxes are drawn with
+//!   name with none is `_`. 2-D points, line strips and boxes are drawn with
 //!   the scene's `+y` up turned to the viewer's `+y` down, and an image as
-//!   it is, row 0 at the top. Parts layer in deterministic draw order
+//!   it is, row 0 at the top. 2-D parts layer in deterministic draw order
 //!   (`Image` < `Boxes2D` < `LineStrips2D` < `Points2D`) with explicit
 //!   screen-space radii (`4.5` UI points for points, `1.5` UI points for
-//!   line strips). Semantic part names (matched on the final non-empty
-//!   segment) get fixed cues — hazards red, goals green, floors/tracks/ice
-//!   light grey, walls dark slate, actors blue — and all other parts fall
-//!   back to the remaining Tableau-10 hues first, so a scene names kinds as
-//!   parts (`tiles/wall`, `tiles/lava`) and sets no colour;
-//! - a part only when it differs from what was last logged at its path, so
-//!   a layout that holds still for an episode is one row. A part the last
-//!   scene had and this one has not is cleared at that frame, since the
-//!   viewer shows the latest value at its time cursor and would otherwise
-//!   go on drawing it;
+//!   line strips). 3-D rigid bodies ([`Primitive::Body3D`](rlevo_core::render::Primitive::Body3D),
+//!   right-handed `+z` up; ADR 0124) log `ViewCoordinates::RIGHT_HAND_Z_UP`
+//!   statically at `/env/<environment>/<run label>/<trial>`, solid-fill
+//!   `Boxes3D`/`Capsules3D`/`Ellipsoids3D` geometry statically once per shape
+//!   (clearing the prior static archetype on cross-variant replacement), and
+//!   per-frame world poses temporally via `Transform3D`. Semantic part names
+//!   (matched on the final non-empty segment) get fixed cues — hazards red,
+//!   goals green, floors/tracks/ice light grey, walls dark slate, actors
+//!   (`agent`, `cart`, `torso`, `segment0`, ...) blue — and all other parts
+//!   fall back to the remaining Tableau-10 hues first, so a scene names kinds
+//!   as parts (`tiles/wall`, `tiles/lava`, `cart`, `pole`) and sets no colour;
+//! - a 2-D part only when it differs from what was last logged at its path,
+//!   and a 3-D pose only when it changes, so static layouts cost one row. A
+//!   part the last scene had and this one has not is cleared temporally via
+//!   `Clear::flat()` at that frame (note that temporal clears do not remove
+//!   static 3-D geometry chunks from the static store);
 //! - the step's reward as the metric `env/reward`, each reward component as
 //!   `env/reward_component/<key>`, and each of the scene's scalar parts as
 //!   `env/<name>`, a series per named value. They are series like any other
@@ -113,9 +119,11 @@
 //! views in a structured container:
 //!
 //! - When an environment drew frames, a `Horizontal` split (`40% / 60%`)
-//!   places its 2-D spatial view(s) on the left and its metrics on the right
-//!   (or a `Grid` named for the environment if no metric or summary pane is
-//!   present).
+//!   places its spatial view(s) (`2D` with optional `VisualBounds2D`, or `3D`
+//!   with a visible `z = 0` `LineGrid3D` on `Plane3D::XY` and optional
+//!   `EyeControls3D::with_tracking_entity` when the scene names a
+//!   `camera_target`) on the left and its metrics on the right (or a `Grid`
+//!   named for the environment if no metric or summary pane is present).
 //! - Metrics are grouped into non-empty `Tabs` (unwrapped to a `Grid` when
 //!   only one tab is non-empty): **Overview** (episode return and length for
 //!   episodic runs; `ea/{best_fitness,best_fitness_ever,mean_fitness,worst_fitness}`

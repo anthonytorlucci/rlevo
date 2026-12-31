@@ -454,55 +454,23 @@ fn cart_half_z(config: &InvertedPendulumConfig) -> f32 {
     config.cart_half_extents[2]
 }
 
-/// Draws the cart and pole side on, in the x–z plane with `+z` up: `cart`, a
-/// box of the cart's half-extents; `pole`, a line strip from its hinge on the
-/// cart's top face to its tip; `com`, the pole's centre of mass; and
-/// `ground`, the floor at `z = 0`. It is a side view of a 3-D model, so
-/// motion out of that plane is not shown. Each frame's bounds and floor are
-/// centred on the cart, which has no rail ends; a sink that keeps the first
-/// frame's bounds, as the rerun sink does, opens on where the cart starts.
+/// Draws the cart and pole in right-handed `+z`-up 3-D world coordinates via
+/// `Rapier3DWorld::draw_bodies`: `cart` (cuboid), `pole` (Z-aligned
+/// capsule), the scalar `x_position` (cart world `x`), and `camera_target =
+/// "cart"` (ADR 0124).
 ///
 /// # Panics
 ///
-/// `scene` panics if a body handle the environment holds names no body in
-/// its world, which takes a programming error in this crate (ADR 0109).
+/// `scene` panics if a body handle names no body in its world, a body's
+/// collider handle is missing, or a collider has an unsupported shape — each
+/// requiring a programming error in this crate (ADRs 0109, 0124).
 impl rlevo_core::render::SceneSource for InvertedPendulum {
     fn scene(&self) -> rlevo_core::render::Scene {
-        use rlevo_core::render::{Point2, Rect, Scene};
-        const HALF_VIEW: f32 = 1.5;
-        let cart = Rapier3DBackend::get_pose(&self.world, self.state.cart).position;
-        let pole = Rapier3DBackend::get_pose(&self.world, self.state.pole).position;
-        let (cx, cz) = (cart[0], cart[2]);
-        let [hx, _, hz] = self.config.cart_half_extents;
-        // The joint is on the cart's top face and the pole is uniform, so the
-        // tip is the hinge reflected through the pole's centre.
-        let hinge = Point2::new(cx, cz + hz);
-        let tip = Point2::new(
-            2.0f32.mul_add(pole[0], -hinge.x),
-            2.0f32.mul_add(pole[2], -hinge.y),
-        );
-        let top = self.config.pole_length + 2.0 * hz + 0.3;
-        Scene::new()
-            .with_line_strips(
-                "ground",
-                [[
-                    Point2::new(cx - HALF_VIEW, 0.0),
-                    Point2::new(cx + HALF_VIEW, 0.0),
-                ]],
-            )
-            .with_boxes(
-                "cart",
-                [Rect::new(
-                    Point2::new(cx - hx, cz - hz),
-                    Point2::new(cx + hx, cz + hz),
-                )],
-            )
-            .with_line_strips("pole", [[hinge, tip]])
-            .with_points("com", [Point2::new(pole[0], pole[2])])
-            .with_bounds(Rect::new(
-                Point2::new(cx - HALF_VIEW, -0.3),
-                Point2::new(cx + HALF_VIEW, top),
-            ))
+        let cart_x = f64::from(Rapier3DBackend::get_pose(&self.world, self.state.cart).position[0]);
+        self.world
+            .draw_bodies(&[("cart", self.state.cart), ("pole", self.state.pole)])
+            .with_scalar("x_position", cart_x)
+            .with_camera_target("cart")
     }
 }
 
@@ -1405,34 +1373,61 @@ mod tests {
 #[cfg(test)]
 mod scene_tests {
     use rlevo_core::environment::Environment;
-    use rlevo_core::render::{Primitive, SceneSource};
+    use rlevo_core::render::{Point3, Primitive, SceneSource, Shape3D};
 
     use super::{InvertedPendulum, InvertedPendulumConfig};
 
-    /// The pole is drawn from its hinge on the cart's top face, at its own
-    /// length, standing above the cart.
+    /// The cart is drawn as a 3-D box, the pole as a Z-aligned 3-D capsule
+    /// standing above the cart top face in `+z`, with `x_position` and camera
+    /// tracking on `cart`.
     #[test]
-    fn the_pole_is_drawn_at_its_length_from_its_hinge() {
+    fn inverted_pendulum_draws_3d_cart_pole_x_position_and_camera_target() {
         let config = InvertedPendulumConfig::default();
         let mut env = InvertedPendulum::with_config(config.clone()).expect("valid config");
         env.reset().expect("reset");
         let scene = env.scene();
+        assert_eq!(scene.camera_target(), Some("cart"));
+
         let part = |name: &str| scene.parts().find(|(n, _)| *n == name).map(|(_, p)| p);
-        let Some(Primitive::LineStrips { strips, .. }) = part("pole") else {
-            panic!("pole")
+        let Some(Primitive::Body3D {
+            shape: cart_shape,
+            pose: cart_pose,
+            ..
+        }) = part("cart")
+        else {
+            panic!("expected Body3D for cart");
         };
-        let [hinge, tip] = strips[0][..] else {
-            panic!("two points")
+        assert_eq!(cart_shape, &Shape3D::cuboid(config.cart_half_extents));
+
+        let Some(Primitive::Body3D {
+            shape: pole_shape,
+            pose: pole_pose,
+            ..
+        }) = part("pole")
+        else {
+            panic!("expected Body3D for pole");
         };
-        let length = (tip.x - hinge.x).hypot(tip.y - hinge.y);
-        assert!((length - config.pole_length).abs() < 1e-3, "{length}");
-        assert!(tip.y > hinge.y);
-        let Some(Primitive::Boxes { boxes, .. }) = part("cart") else {
-            panic!("cart")
-        };
-        assert!(
-            (boxes[0].max().y - hinge.y).abs() < 1e-5,
-            "hinge on the top face"
+        let half_len = config.pole_length * 0.5;
+        assert_eq!(
+            pole_shape,
+            &Shape3D::capsule(
+                Point3::new(0.0, 0.0, -half_len),
+                Point3::new(0.0, 0.0, half_len),
+                config.pole_radius,
+            )
         );
+        let cart_top_z = cart_pose.position.z + config.cart_half_extents[2];
+        assert!(
+            pole_pose.position.z > cart_top_z,
+            "pole centre ({}) must stand above cart top face ({cart_top_z})",
+            pole_pose.position.z
+        );
+
+        let Some(Primitive::Scalar { values, names, .. }) = part("x_position") else {
+            panic!("expected Scalar for x_position");
+        };
+        assert_eq!(names.as_slice(), &[] as &[String]);
+        assert_eq!(values.len(), 1);
+        assert!((values[0] - f64::from(cart_pose.position.x)).abs() < 1e-6);
     }
 }

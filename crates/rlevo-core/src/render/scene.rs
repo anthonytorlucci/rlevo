@@ -1,20 +1,25 @@
 //! What an environment draws: a [`Scene`] of named parts, and the
 //! [`SceneSource`] trait an environment implements to supply one.
 //!
-//! A scene is a frame of an environment as geometry: points, line strips,
-//! boxes, an RGB image, and named scalars, each a *part* with a name. It
-//! carries no colours, sizes or styles. A viewer adapter (the rerun adapter,
-//! `rlevo-rerun`) decides how each part looks, so an environment author
-//! describes *what* is there and never *how* it is drawn, and depends on no
-//! viewer.
+//! A scene is a frame of an environment as geometry: 2-D points, line strips,
+//! boxes, an RGB image, 3-D rigid bodies ([`Shape3D`] + [`Pose3`]), and named
+//! scalars, each a *part* with a name. It carries no colours, sizes or styles.
+//! A viewer adapter (the rerun adapter, `rlevo-rerun`) decides how each part
+//! looks, so an environment author describes *what* is there and never *how* it
+//! is drawn, and depends on no viewer.
 //!
 //! # Coordinates
 //!
-//! Points, line strips, boxes and bounds are in the environment's own units,
-//! with **`+y` up**: a pole that stands upright has its tip above its hinge.
-//! A grid environment whose rows count down from the top turns row `r` into
-//! `y = height - 1 - r`. An [`Image`] is not geometry: its row 0 is its top
-//! row, as in the environment's own pixel observation.
+//! 2-D points, line strips, boxes and bounds are in the environment's own
+//! units, with **`+y` up**: a pole that stands upright has its tip above its
+//! hinge. A grid environment whose rows count down from the top turns row `r`
+//! into `y = height - 1 - r`. An [`Image`] is not geometry: its row 0 is its
+//! top row, as in the environment's own pixel observation.
+//!
+//! 3-D rigid bodies ([`Primitive::Body3D`]) use right-handed **`+z` up**
+//! coordinates in the environment's own units (matching `Rapier3D` locomotion
+//! worlds): `x` right, `y` forward, `z` up, with unit quaternions stored
+//! scalar-first as `(w, x, y, z)` in [`Quaternion`].
 //!
 //! # Parts and their names
 //!
@@ -27,7 +32,10 @@
 //!
 //! Part names should be the same from frame to frame. An adapter may log a
 //! part only when it changes, and clear a part that a frame no longer has,
-//! so a layout that holds still for an episode costs one row.
+//! so a layout that holds still for an episode costs one row. For 3-D bodies
+//! whose geometry is logged statically and poses temporally, removing a body
+//! from a later frame clears its temporal pose while the static shape remains
+//! in the viewer's static store.
 //!
 //! # Example
 //!
@@ -62,6 +70,170 @@ impl Point2 {
     #[must_use]
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
+    }
+}
+
+/// A 3-D point in an environment's own units, right-handed `+z` up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Point3 {
+    /// Rightward coordinate.
+    pub x: f32,
+    /// Forward coordinate.
+    pub y: f32,
+    /// Vertical coordinate, `+z` up.
+    pub z: f32,
+}
+
+impl Point3 {
+    /// Constructs a [`Point3`] from its `x`, `y`, and `z` coordinates.
+    #[must_use]
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+}
+
+/// A 3-D orientation as a scalar-first unit quaternion `(w, x, y, z)`.
+///
+/// [`Default`] returns [`Quaternion::IDENTITY`] (`w = 1`, `x = y = z = 0`),
+/// never the degenerate all-zero quaternion.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Quaternion {
+    /// Scalar (real) component.
+    pub w: f32,
+    /// Imaginary `i` component.
+    pub x: f32,
+    /// Imaginary `j` component.
+    pub y: f32,
+    /// Imaginary `k` component.
+    pub z: f32,
+}
+
+impl Quaternion {
+    /// The identity rotation (`w = 1`, `x = y = z = 0`).
+    pub const IDENTITY: Self = Self {
+        w: 1.0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    /// Constructs a [`Quaternion`] from scalar-first components `(w, x, y, z)`.
+    #[must_use]
+    pub const fn new(w: f32, x: f32, y: f32, z: f32) -> Self {
+        Self { w, x, y, z }
+    }
+
+    /// Constructs a [`Quaternion`] from a scalar-first `[w, x, y, z]` array.
+    #[must_use]
+    pub const fn from_wxyz([w, x, y, z]: [f32; 4]) -> Self {
+        Self { w, x, y, z }
+    }
+
+    /// Constructs a [`Quaternion`] from a scalar-last `[x, y, z, w]` array.
+    #[must_use]
+    pub const fn from_xyzw([x, y, z, w]: [f32; 4]) -> Self {
+        Self { w, x, y, z }
+    }
+}
+
+impl Default for Quaternion {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// A 3-D rigid-body pose: world-frame translation and orientation (`+z` up).
+///
+/// [`Default`] returns [`Pose3::IDENTITY`] (origin, identity rotation).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pose3 {
+    /// World-frame translation (`+z` up).
+    pub position: Point3,
+    /// World-frame orientation as a unit [`Quaternion`].
+    pub orientation: Quaternion,
+}
+
+impl Pose3 {
+    /// The identity pose at the origin with no rotation.
+    pub const IDENTITY: Self = Self {
+        position: Point3::new(0.0, 0.0, 0.0),
+        orientation: Quaternion::IDENTITY,
+    };
+
+    /// Constructs a [`Pose3`] from a position and orientation.
+    #[must_use]
+    pub const fn new(position: Point3, orientation: Quaternion) -> Self {
+        Self {
+            position,
+            orientation,
+        }
+    }
+
+    /// Constructs a [`Pose3`] at `position` with [`Quaternion::IDENTITY`].
+    #[must_use]
+    pub const fn from_position(position: Point3) -> Self {
+        Self {
+            position,
+            orientation: Quaternion::IDENTITY,
+        }
+    }
+}
+
+impl Default for Pose3 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// Body-local 3-D geometry for a [`Primitive::Body3D`] part.
+///
+/// Construct via [`Shape3D::cuboid`], [`Shape3D::capsule`], or
+/// [`Shape3D::sphere`]; match with a wildcard arm because later shapes and
+/// fields are non-breaking additions.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Shape3D {
+    /// A cuboid centered at the body origin with local half-extents `[hx, hy, hz]`.
+    #[non_exhaustive]
+    Box {
+        /// Half-extents along the body-local `x`, `y`, and `z` axes.
+        half_extents: [f32; 3],
+    },
+    /// A capsule around the body-local segment from `a` to `b` with hemisphere `radius`.
+    #[non_exhaustive]
+    Capsule {
+        /// First local segment endpoint.
+        a: Point3,
+        /// Second local segment endpoint.
+        b: Point3,
+        /// Radius of the cylinder and hemispherical caps.
+        radius: f32,
+    },
+    /// A sphere centered at the body origin with `radius`.
+    #[non_exhaustive]
+    Sphere {
+        /// Sphere radius.
+        radius: f32,
+    },
+}
+
+impl Shape3D {
+    /// A cuboid centered at the body origin with local `half_extents` `[hx, hy, hz]`.
+    #[must_use]
+    pub const fn cuboid(half_extents: [f32; 3]) -> Self {
+        Self::Box { half_extents }
+    }
+
+    /// A capsule extending between body-local endpoints `a` and `b` with `radius`.
+    #[must_use]
+    pub const fn capsule(a: Point3, b: Point3, radius: f32) -> Self {
+        Self::Capsule { a, b, radius }
+    }
+
+    /// A sphere centered at the body origin with `radius`.
+    #[must_use]
+    pub const fn sphere(radius: f32) -> Self {
+        Self::Sphere { radius }
     }
 }
 
@@ -182,6 +354,14 @@ pub enum Primitive {
         /// The image.
         image: Image,
     },
+    /// A 3-D rigid body: body-local [`Shape3D`] paired with its world-frame [`Pose3`] (`+z` up).
+    #[non_exhaustive]
+    Body3D {
+        /// Body-local geometry.
+        shape: Shape3D,
+        /// World-frame pose (`+z` up).
+        pose: Pose3,
+    },
     /// A value per step, or several values each with a name.
     ///
     /// A viewer shows a scalar part as series over time, not in the frame:
@@ -205,6 +385,7 @@ pub enum Primitive {
 pub struct Scene {
     parts: Vec<(String, Primitive)>,
     bounds: Option<Rect>,
+    camera_target: Option<String>,
 }
 
 impl Scene {
@@ -306,6 +487,37 @@ impl Scene {
         self.with(name, Primitive::Image { image })
     }
 
+    /// Adds a 3-D rigid body (`shape` at world-frame `pose`, `+z` up) as the part `name`.
+    #[must_use]
+    pub fn with_body3d(self, name: impl Into<String>, shape: Shape3D, pose: Pose3) -> Self {
+        self.with(name, Primitive::Body3D { shape, pose })
+    }
+
+    /// Adds a 3-D cuboid centered at its local origin with `half_extents` at world-frame `pose`.
+    #[must_use]
+    pub fn with_box3d(self, name: impl Into<String>, half_extents: [f32; 3], pose: Pose3) -> Self {
+        self.with_body3d(name, Shape3D::cuboid(half_extents), pose)
+    }
+
+    /// Adds a 3-D capsule around local segment `a`..`b` with `radius` at world-frame `pose`.
+    #[must_use]
+    pub fn with_capsule3d(
+        self,
+        name: impl Into<String>,
+        a: Point3,
+        b: Point3,
+        radius: f32,
+        pose: Pose3,
+    ) -> Self {
+        self.with_body3d(name, Shape3D::capsule(a, b, radius), pose)
+    }
+
+    /// Adds a 3-D sphere centered at its local origin with `radius` at world-frame `pose`.
+    #[must_use]
+    pub fn with_sphere3d(self, name: impl Into<String>, radius: f32, pose: Pose3) -> Self {
+        self.with_body3d(name, Shape3D::sphere(radius), pose)
+    }
+
     /// Adds one value as the scalar part `name`.
     #[must_use]
     pub fn with_scalar(self, name: impl Into<String>, value: f64) -> Self {
@@ -352,6 +564,14 @@ impl Scene {
         self
     }
 
+    /// Hints which part a 3-D viewer's camera should follow (e.g., `"cart"` or
+    /// `"segment0"`). Without it the viewer uses its default origin orbit.
+    #[must_use]
+    pub fn with_camera_target(mut self, part_name: impl Into<String>) -> Self {
+        self.camera_target = Some(part_name.into());
+        self
+    }
+
     /// The parts, in the order first given, each with its name.
     pub fn parts(&self) -> impl ExactSizeIterator<Item = (&str, &Primitive)> {
         self.parts.iter().map(|(name, part)| (name.as_str(), part))
@@ -361,6 +581,12 @@ impl Scene {
     #[must_use]
     pub const fn bounds(&self) -> Option<Rect> {
         self.bounds
+    }
+
+    /// The part name set with [`with_camera_target`](Self::with_camera_target), if any.
+    #[must_use]
+    pub fn camera_target(&self) -> Option<&str> {
+        self.camera_target.as_deref()
     }
 
     /// Whether the scene has no parts.
@@ -383,8 +609,9 @@ impl Scene {
 /// # Implementing it
 ///
 /// Return the same part names every frame, in the environment's own units
-/// with `+y` up (the [module docs](self) have the conventions). Keep it a
-/// read: copy or compute from the state, never step or reseed.
+/// with `+y` up in 2-D or right-handed `+z` up in 3-D (the [module docs](self)
+/// have the conventions). Keep it a read: copy or compute from the state,
+/// never step or reseed.
 ///
 /// ```
 /// use rlevo_core::render::{Point2, Scene, SceneSource};
@@ -582,5 +809,91 @@ mod tests {
         const P: Point2 = Point2::new(1.5, -2.5);
         assert!((P.x - 1.5).abs() < f32::EPSILON);
         assert!((P.y + 2.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn point3_quaternion_and_pose3_defaults_and_constructors() {
+        const P: Point3 = Point3::new(1.0, -2.0, 3.5);
+        assert_eq!(Point3::default(), Point3::new(0.0, 0.0, 0.0));
+        assert_eq!(
+            P,
+            Point3 {
+                x: 1.0,
+                y: -2.0,
+                z: 3.5
+            }
+        );
+
+        assert_eq!(Quaternion::default(), Quaternion::IDENTITY);
+        assert_eq!(Quaternion::IDENTITY, Quaternion::new(1.0, 0.0, 0.0, 0.0));
+        assert_eq!(
+            Quaternion::from_wxyz([0.6, 0.2, -0.4, 0.66]),
+            Quaternion::from_xyzw([0.2, -0.4, 0.66, 0.6])
+        );
+
+        assert_eq!(Pose3::default(), Pose3::IDENTITY);
+        assert_eq!(Pose3::from_position(P), Pose3::new(P, Quaternion::IDENTITY));
+    }
+
+    #[test]
+    fn scene_3d_builders_preserve_order_replace_in_place_and_keep_camera_target() {
+        let q = Quaternion::from_wxyz([0.6, 0.2, -0.4, 0.66]);
+        let cart_pose = Pose3::new(Point3::new(0.5, 0.0, 0.1), Quaternion::IDENTITY);
+        let pole_pose = Pose3::new(Point3::new(0.5, 0.0, 0.6), q);
+        let target_pose = Pose3::from_position(Point3::new(1.0, 2.0, 0.0));
+
+        let scene = Scene::new()
+            .with_box3d("cart", [0.2, 0.1, 0.05], cart_pose)
+            .with_capsule3d(
+                "pole",
+                Point3::new(0.0, 0.0, -0.3),
+                Point3::new(0.0, 0.0, 0.3),
+                0.04,
+                pole_pose,
+            )
+            .with_sphere3d("target", 0.01, target_pose)
+            .with_body3d("cart", Shape3D::cuboid([0.3, 0.1, 0.05]), cart_pose)
+            .with_camera_target("cart");
+
+        let parts: Vec<_> = scene.parts().collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].0, "cart", "replacement keeps original slot");
+        assert_eq!(
+            parts[0].1,
+            &Primitive::Body3D {
+                shape: Shape3D::cuboid([0.3, 0.1, 0.05]),
+                pose: cart_pose,
+            }
+        );
+        assert_eq!(
+            parts[1],
+            (
+                "pole",
+                &Primitive::Body3D {
+                    shape: Shape3D::capsule(
+                        Point3::new(0.0, 0.0, -0.3),
+                        Point3::new(0.0, 0.0, 0.3),
+                        0.04,
+                    ),
+                    pose: pole_pose,
+                }
+            )
+        );
+        assert_eq!(
+            parts[2],
+            (
+                "target",
+                &Primitive::Body3D {
+                    shape: Shape3D::sphere(0.01),
+                    pose: target_pose,
+                }
+            )
+        );
+        assert_eq!(Scene::new().camera_target(), None);
+        assert_eq!(scene.camera_target(), Some("cart"));
+        assert_eq!(
+            scene.with_camera_target("pole").camera_target(),
+            Some("pole")
+        );
     }
 }

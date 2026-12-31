@@ -57,8 +57,12 @@ layout with per-environment metric isolation (**Overview**, **Population**,
 **Diagnostics**, **Environment**, and **Summary**), full-run time-series
 framing, a pinned bottom-right legend, and the Selection Panel
 collapsed by default. 2-D scene parts render in deterministic draw order
-(`Image` < `Boxes2D` < `LineStrips2D` < `Points2D`) with UI-point radii and
-semantic part-name colours (falling back to non-colliding Tableau-10 hues).
+(`Image` < `Boxes2D` < `LineStrips2D` < `Points2D`) with UI-point radii, while
+3-D rigid-body scenes (`+z` up, ADR 0124) log `ViewCoordinates::RIGHT_HAND_Z_UP`
+and solid-fill `Boxes3D` / `Capsules3D` / `Ellipsoids3D` statically with
+per-frame `Transform3D` poses inside a `3D` view carrying a `z = 0`
+`LineGrid3D` and optional `EyeControls3D` camera tracking; both use semantic
+part-name colours (falling back to non-colliding Tableau-10 hues).
 One sink records run after run, each in its own directory.
 `viewer_instructions` names the viewer version that wrote the files and the
 command that opens them. With a blueprint, that command routes the files and

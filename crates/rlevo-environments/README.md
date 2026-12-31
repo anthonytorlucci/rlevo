@@ -245,7 +245,7 @@ To replay one specific episode bit-for-bit, call the inherent `reset_with_seed(s
 
 ### Drawing
 
-Every environment above that has a picture implements `rlevo_core::render::SceneSource`, so a suite given `Suite::with_scene(SceneSource::scene)` draws it in a sink such as `rlevo-rerun`'s: the grids, the toy-text games, classic control, the bandits, the Box2D environments and InvertedPendulum (a 2-D stick figure). `TimeLimit` forwards it. InvertedDoublePendulum, Swimmer and Reacher have no drawing yet, and `PixelGridEnv`'s observation can be drawn by any `Fn(&PixelGridEnv) -> Scene` given to `with_scene`.
+Every environment above that has a picture implements `rlevo_core::render::SceneSource`, so a suite given `Suite::with_scene(SceneSource::scene)` draws it in a sink such as `rlevo-rerun`'s: the grids, the toy-text games, classic control, the bandits, the Box2D environments, and all four 3-D locomotion environments (`InvertedPendulum`, `InvertedDoublePendulum`, `Reacher`, and `Swimmer`, drawn in right-handed `+z`-up coordinates via a shared `Rapier3DWorld` helper; ADR 0124). `TimeLimit` and `FrameStack` forward it, and `PixelGridEnv`'s observation can be drawn by any `Fn(&PixelGridEnv) -> Scene` given to `with_scene`.
 
 ### Episode Status
 
