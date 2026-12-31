@@ -32,8 +32,8 @@ fn run_suite(generations: usize) -> SuiteSummary {
     Evaluator::new(config).run_trials(
         "byoe-2",
         &["well-siting".into()],
-        |_key, seed, _agent_seed| GenerationTrial {
-            probe: evo_loop(seed, generations).expect("checked at build-loop"),
+        |_key, seed, _agent_seed| {
+            GenerationTrial::new(evo_loop(seed, generations).expect("checked at build-loop"))
         },
         &mut sink,
     )

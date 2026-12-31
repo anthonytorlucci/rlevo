@@ -34,9 +34,13 @@ green.
 | 4 | `wrap-landscape` | `src/engine.rs` builds (feature `engine`). `FromLandscape` reports `Minimize`, the default for a landscape that names no direction, and the check reads `well_siting.rs` as compiled to confirm it names none. Three sites score the landscape's own cost through the adapter | yes |
 | 5 | `build-loop` | `src/strategy.rs` builds (feature `strategy`): the shipped `(4+12)` evolution strategy in an `EvolutionaryLoop` over the wrapped landscape, with the device named through `rlevo::burn`. `EvolutionaryLoop::new` accepts its parameters | yes |
 | 6 | `run-trials` | `src/harness.rs` builds (feature `harness`). `Evaluator::run_trials`, with a `GenerationTrial` per trial, runs twice from one `base_seed`, with budgets of 1 and 30 generations. Each run returns 2 trials, none errored, with no episodes and `generations` equal to the budget. Per trial, `ea/best_fitness_ever` is finite, strictly lower after 30 generations than after one, and not below the surface's minimum | yes |
+| 7 | `stream-rerun` | `src/rerun.rs` builds (feature `rerun`). `MultiSink` (`JsonSink` + `RerunSink`) writes JSON and `.rrd` files under `rlevo-generation:well-siting` with verified provenance, `ea/best_fitness`, and the 5-member `ea/fitness/*` population fan across all 30 generations | yes |
+| 8 | `landscape-scene` | Trial 0 attaches `LandscapeScene::new(&WellSiting, Bounds::new(-5.12, 5.12), Bounds::new(-5.12, 5.12))` via `GenerationTrial::with_scene`; `tests/verify.rs` reads back static `ViewCoordinates::RIGHT_HAND_Z_UP`, a single wire-level static Viridis `Mesh3D` heightfield, 30 temporal `Points3D` population rows on `generation`, and the `.rbl` `3D` view with `VisibleTimeRanges` | yes |
 
 `xtask` checks steps 1, 2 and 3, which a `cargo` invocation can observe.
-The probe binary runs steps 4, 5 and 6 and reports them.
+The probe binary runs steps 4, 5 and 6 (and writes the Rerun artifacts for
+steps 7 and 8 under the `rerun` feature), and `tests/verify.rs` verifies
+steps 7 and 8 from disk.
 
 A generation trial reports its last generation's metrics only, so one run
 cannot show a fall. The one-generation run supplies each trial's starting
@@ -47,16 +51,18 @@ Today a run prints this, and exits zero:
 
 ```text
 BYOE-STEP 1 PASS scaffold :: probe created at <run>/probe (outside the workspace)
-BYOE-STEP 2 PASS add-deps :: rlevo alone is sufficient
+BYOE-STEP 2 PASS add-deps :: rlevo and rlevo-rerun are sufficient
 BYOE-STEP 3 PASS implement-landscape :: Landscape implemented against public API only; the file names nothing outside rlevo::core
 BYOE-STEP 4 PASS wrap-landscape :: FromLandscape scores 3 sites at the landscape's own cost and minimises; well_siting.rs names no direction
 BYOE-STEP 5 PASS build-loop :: EvolutionaryLoop::new accepts a (4+12)-ES on the landscape; the device is named through rlevo::burn
 BYOE-STEP 6 PASS run-trials :: 2 trials, none errored, no episodes, 30 generations each; ea/best_fitness_ever fell from 17.8378 to 9.9400 and 25.9830 to 9.9400 (minimum 9.9400)
+BYOE-STEP 7 PASS stream-rerun :: run_id=<id>, 2 .rrd files at `rlevo-generation:well-siting`, env_id=`well-siting`, provenance verified, 0 episodes, 30 generations of ea/best_fitness and 5-member fan
+BYOE-STEP 8 PASS landscape-scene :: static Mesh3D (2304 verts, 4418 tris, 1 wire row) + 30 Points3D generations + 3D blueprint view with `generation` VisibleTimeRanges
 BYOE-2 passes.
 ```
 
-The walk stops at the harness run. Recording the population and drawing
-the landscape are not walked yet, and the note line says so on every run.
+All eight steps of the walk are covered, including Rerun streaming of the
+population fan and the 3-D heightfield landscape scene.
 
 ## The landscape
 
@@ -76,6 +82,8 @@ alone, and leaves the direction to the trait's default.
 | `src/engine.rs` | the adapter and its check, step 4, behind the `engine` feature |
 | `src/strategy.rs` | the loop, step 5, behind the `strategy` feature |
 | `src/harness.rs` | the two suite runs and their checks, step 6, behind the `harness` feature |
+| `src/rerun.rs` | the `MultiSink` (`JsonSink` + `RerunSink`) + `LandscapeScene` run, steps 7–8, behind the `rerun` feature |
+| `tests/verify.rs` | on-disk read-back checks for JSON, `.rrd` series/fan/mesh/points, and `.rbl` 3-D view + `VisibleTimeRanges` (steps 7–8) |
 | `src/main.rs` | the binary: the `PROBE-STEP` lines |
 
 As for the thermostat, no workspace command compiles, lints or formats these

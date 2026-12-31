@@ -18,6 +18,9 @@
 //! - [`probe`] — how the evaluation harness drives a loop, through
 //!   `rlevo-core::evaluation::GenerationProbe`, and how that is built from
 //!   the three calls above.
+//! - [`scene`] — 3-D [`Scene`](rlevo_core::render::Scene) builders for 2-D
+//!   heightfield landscapes ([`LandscapeScene`]) and arbitrary-dimension
+//!   tensor genome clouds ([`GenomeCloudScene`]) (ADR 0125).
 //! - [`function_set`] — the shared [`FunctionSet`] opcode contract (and the
 //!   default [`ArithmeticFunctionSet`]) used by both Cartesian GP and Gene
 //!   Expression Programming.
@@ -51,6 +54,7 @@ pub mod probability_model;
 pub mod probe;
 pub mod rng;
 pub(crate) mod sampling;
+pub mod scene;
 pub mod strategy;
 
 pub use algorithms::eda::{
@@ -79,4 +83,5 @@ pub use neuroevolution::{
 pub use param_reshaper::ModuleReshaper;
 pub use probability_model::ProbabilityModel;
 pub use rlevo_core::evaluation::GenerationProbe;
+pub use scene::{GenomeCloudScene, LandscapeScene};
 pub use strategy::{EvolutionaryLoop, Strategy, StrategyMetrics, WarmStartStrategy};

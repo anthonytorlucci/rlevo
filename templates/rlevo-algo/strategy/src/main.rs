@@ -56,16 +56,18 @@ where
     Evaluator::new(config()).run_trials(
         "sphere",
         &["sphere".into()],
-        |_key, seed, _agent_seed| GenerationTrial {
-            probe: EvolutionaryLoop::new(
-                strategy.clone(),
-                params.clone(),
-                FromLandscape::new(sphere()),
-                seed,
-                Device::flex(),
-                GENERATIONS,
+        |_key, seed, _agent_seed| {
+            GenerationTrial::new(
+                EvolutionaryLoop::new(
+                    strategy.clone(),
+                    params.clone(),
+                    FromLandscape::new(sphere()),
+                    seed,
+                    Device::flex(),
+                    GENERATIONS,
+                )
+                .expect("the parameters are valid"),
             )
-            .expect("the parameters are valid"),
         },
         &mut sink,
     )

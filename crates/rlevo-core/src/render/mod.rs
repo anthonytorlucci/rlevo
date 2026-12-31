@@ -1,9 +1,9 @@
-//! Pure-data rendering abstractions for environment visualization.
+//! Pure-data rendering abstractions for environment and generation visualization.
 //!
 //! Contains [`Scene`] and [`SceneSource`] (in [`scene`]): what an environment
-//! draws as named parts of geometry (2-D points, line strips, boxes, RGB
-//! images, 3-D rigid bodies, and named scalars) for an external viewer adapter
-//! such as `rlevo-rerun`.
+//! or search loop draws as named parts of geometry (2-D points, line strips,
+//! boxes, RGB images, 3-D rigid bodies, 3-D point clouds, 3-D triangle meshes,
+//! and named scalars) for an external viewer adapter such as `rlevo-rerun`.
 //!
 //! # Module layout
 //!

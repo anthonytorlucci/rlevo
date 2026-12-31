@@ -11,6 +11,38 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- **Generation 3-D spatial views, `GenerationTrial` scene symmetry, and BYOE-2
+  step 8** (`rlevo-core`, `rlevo-harness`, `rlevo-evolution`, `rlevo-rerun`,
+  `rlevo-examples`, `xtask`; ADR 0125, completes P105):
+  - Added colour-free right-handed `+z`-up point-cloud and triangle-mesh
+    primitives to `rlevo_core::render`: `Primitive::Points3D { positions,
+    values }`, `Primitive::Mesh3D { vertices, triangles, values }`, and
+    infallible length-enforcing builders `Scene::{with_points3d,
+    with_valued_points3d, with_mesh3d, with_valued_mesh3d}`.
+  - Added `GenerationTrial::new(probe)`,
+    `GenerationTrial::with_scene(scene, stride)` (gating on
+    `RunSink::wants_frames()`, clamping `stride == 0` to `1`, sampling on
+    `(generation - 1).is_multiple_of(stride)`, and excluding scene/sink time
+    from `wall_clock`), and defaulted `RunSink::on_scene` (forwarded by
+    `MultiSink`) in `rlevo-harness`.
+  - Exposed `EvolutionaryLoop::{latest_population, latest_fitness}` (natural
+    sense, cleared on `reset()` / `with_initial_state()`) and added Burn-aware,
+    Rerun-free `rlevo_evolution::scene::{LandscapeScene, GenomeCloudScene}`
+    (`Debug + Clone`) with `.scene(&evo_loop)` and
+    `.scene_from_population(&pop, &fit)`.
+  - Updated `rlevo-rerun` to implement `RunSink::on_scene`, render `Mesh3D`
+    statically once (bitwise `f32::to_bits` deduplication, `f64` area-weighted
+    vertex normals, unconditional `triangle_indices`, 16-stop Viridis colormap)
+    and `Points3D` temporally every sampled generation (16-stop Plasma
+    colormap, UI-point radius `4.5`), enforce symmetric 4-way static/temporal
+    clearing across `TwoD`/`Body3D`/`Points3D`/`Mesh3D`, and emit
+    `<view>/VisibleTimeRanges` (`CursorRelative(-10)..=CursorRelative(0)` on
+    `"generation"`) strictly on generation `Spatial3DView`s (with live Stage 2
+    blueprint upgrades).
+  - Upgraded `rerun_sphere_landscape` with `LandscapeScene`, added BYOE-2
+    step 8 (`landscape-scene`) verifying static `Mesh3D`, temporal `Points3D`,
+    `ViewCoordinates`, and `VisibleTimeRanges` read-back, and removed the
+    stale `BYOE2_NOTE`.
 - **3-D locomotion `Scene` primitives, shared `Rapier3DWorld` drawer, and
   `Spatial3DView` camera tracking** (`rlevo-core`, `rlevo-environments`,
   `rlevo-rerun`; ADR 0124, closes #306):
@@ -523,6 +555,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Breaking changes
 
+- **`GenerationTrial<P>` marked `#[non_exhaustive]` with `GenerationTrial::new`**
+  (`rlevo-harness`; ADR 0125): struct-literal construction
+  `GenerationTrial { probe }` no longer compiles outside `rlevo-harness`
+  because `GenerationTrial` now holds private scene-sampling fields. Replace
+  `GenerationTrial { probe }` with `GenerationTrial::new(probe)` (and chain
+  `.with_scene(scene, stride)` to attach per-generation 3-D scenes).
 - **`n_step` field added to value-based RL training configs**
   (`rlevo-reinforcement-learning`): `DqnTrainingConfig`, `C51TrainingConfig`,
   and `QrDqnTrainingConfig` each gain `pub n_step: usize` (default `1`).

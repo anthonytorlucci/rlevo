@@ -185,6 +185,10 @@ pub const BYOE2: Walk = Walk {
             label: "stream-rerun",
             fatal: true,
         },
+        Step {
+            label: "landscape-scene",
+            fatal: true,
+        },
     ],
     levels: &[
         Level {
@@ -222,7 +226,7 @@ pub const BYOE2: Walk = Walk {
             step: "stream-rerun",
             built: None,
             reports: &[],
-            verifies: &["stream-rerun"],
+            verifies: &["stream-rerun", "landscape-scene"],
         },
     ],
 };

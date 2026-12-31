@@ -185,9 +185,7 @@ fn neat_runs_through_run_trials_and_repeats() {
         Evaluator::new(cfg()).run_trials(
             "neat-xor",
             &["xor".into()],
-            |_key, seed, _agent_seed| GenerationTrial {
-                probe: neat_loop(seed),
-            },
+            |_key, seed, _agent_seed| GenerationTrial::new(neat_loop(seed)),
             &mut LoggingSink::new(),
         )
     };
@@ -211,9 +209,7 @@ fn arch_nas_runs_through_run_trials_as_a_cost_and_repeats() {
         Evaluator::new(cfg()).run_trials(
             "nas-xor",
             &["xor".into()],
-            |_key, seed, _agent_seed| GenerationTrial {
-                probe: nas_loop(seed),
-            },
+            |_key, seed, _agent_seed| GenerationTrial::new(nas_loop(seed)),
             &mut LoggingSink::new(),
         )
     };

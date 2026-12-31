@@ -1,6 +1,6 @@
-//! Outside-in verification of `byoe-2` step 7 (`stream-rerun`) using probe
-//! `[dev-dependencies]` (`rerun` SDK + `serde_json`) so consumer
-//! `[dependencies]` stay pure.
+//! Outside-in verification of `byoe-2` steps 7 (`stream-rerun`) and 8
+//! (`landscape-scene`) using probe `[dev-dependencies]` (`rerun` SDK +
+//! `serde_json`) so consumer `[dependencies]` stay pure.
 
 #![allow(dead_code)]
 
@@ -28,7 +28,10 @@ const FAN_MEMBERS: [&str; 5] = [
 #[test]
 fn verify() {
     #[cfg(feature = "rerun")]
-    emit("stream-rerun", verify_rerun());
+    {
+        emit("stream-rerun", verify_rerun());
+        emit("landscape-scene", verify_landscape_scene());
+    }
 }
 
 fn emit(label: &str, outcome: Result<String, String>) {
@@ -296,5 +299,225 @@ fn verify_rerun() -> Result<String, String> {
     Ok(format!(
         "run_id={run_id}, {TRIALS} .rrd files at `{expected_app_id}`, env_id=`{UNIT_ID}`, \
          provenance verified, 0 episodes, {BUDGET} generations of ea/best_fitness and 5-member fan"
+    ))
+}
+
+/// Step 8 (`landscape-scene`): verify trial 0's `.rrd` carries static
+/// `ViewCoordinates::RIGHT_HAND_Z_UP`, a static Viridis `Mesh3D` heightfield at
+/// `/env/well-siting/cma-es/0/landscape`, and `BUDGET` temporal `Points3D` rows
+/// on `"generation"` at `/env/well-siting/cma-es/0/population`, and that the
+/// `.rbl` blueprint lays it out in a `"3D"` view with `VisibleTimeRanges` on
+/// `"generation"`.
+fn verify_landscape_scene() -> Result<String, String> {
+    use rerun::external::re_log_encoding::Decoder;
+    use rerun::external::re_log_msg::LogMsg;
+
+    let text = fs::read_to_string("rerun-out/report.json")
+        .map_err(|e| format!("could not read rerun-out/report.json: {e}"))?;
+    let doc: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid JSON in rerun-out/report.json: {e}"))?;
+    let run_id = doc["run_id"].as_str().ok_or("report JSON missing run_id")?;
+
+    let rrd_path = Path::new("rerun-out")
+        .join(run_id)
+        .join(format!("{LABEL}.0-{UNIT_ID}.0.rrd"));
+    let rec = read_rrd(&rrd_path)?;
+
+    let root = EntityPath::from(format!("/env/{UNIT_ID}/{LABEL}/0"));
+    let mesh_entity = EntityPath::from(format!("/env/{UNIT_ID}/{LABEL}/0/landscape"));
+    let pts_entity = EntityPath::from(format!("/env/{UNIT_ID}/{LABEL}/0/population"));
+
+    // 1. Static ViewCoordinates::RIGHT_HAND_Z_UP (RFU) at the trial's frame root.
+    let coords_comp = rerun::ViewCoordinates::descriptor_xyz().component;
+    let has_rfu = rec.store.iter_physical_chunks().any(|chunk| {
+        chunk.is_static()
+            && *chunk.entity_path() == root
+            && chunk
+                .iter_component::<rerun::components::ViewCoordinates>(coords_comp)
+                .any(|vals| vals.as_slice() == [rerun::components::ViewCoordinates::RFU])
+    });
+    if !has_rfu {
+        return Err(format!("missing static ViewCoordinates::RFU at {root}"));
+    }
+
+    // 2. Static Mesh3D written once on the wire with vertices, triangles, normals, and colors.
+    let vert_comp = rerun::Mesh3D::descriptor_vertex_positions().component;
+    let tri_comp = rerun::Mesh3D::descriptor_triangle_indices().component;
+    let col_comp = rerun::Mesh3D::descriptor_vertex_colors().component;
+    let mut wire_mesh_rows = 0usize;
+    let wire_file =
+        File::open(&rrd_path).map_err(|e| format!("could not open {}: {e}", rrd_path.display()))?;
+    for msg in Decoder::decode_eager(std::io::BufReader::new(wire_file))
+        .map_err(|e| format!("could not decode {}: {e}", rrd_path.display()))?
+    {
+        if let LogMsg::ArrowMsg(_, arrow_msg) =
+            msg.map_err(|e| format!("wire decode error: {e}"))?
+        {
+            let chunk = rerun::log::Chunk::from_arrow_msg(&arrow_msg)
+                .map_err(|e| format!("chunk decode error: {e}"))?;
+            if chunk.is_static() && *chunk.entity_path() == mesh_entity {
+                wire_mesh_rows += chunk
+                    .iter_component::<rerun::components::Position3D>(vert_comp)
+                    .count();
+            }
+        }
+    }
+    if wire_mesh_rows != 1 {
+        return Err(format!(
+            "expected 1 static Mesh3D wire row at {mesh_entity}, got {wire_mesh_rows}"
+        ));
+    }
+    let mesh_verts: usize = rec
+        .store
+        .iter_physical_chunks()
+        .filter(|c| c.is_static() && *c.entity_path() == mesh_entity)
+        .flat_map(|c| {
+            c.iter_component::<rerun::components::Position3D>(vert_comp)
+                .map(|v| v.len())
+                .collect::<Vec<_>>()
+        })
+        .sum();
+    let mesh_tris: usize = rec
+        .store
+        .iter_physical_chunks()
+        .filter(|c| c.is_static() && *c.entity_path() == mesh_entity)
+        .flat_map(|c| {
+            c.iter_component::<rerun::components::TriangleIndices>(tri_comp)
+                .map(|v| v.len())
+                .collect::<Vec<_>>()
+        })
+        .sum();
+    let mesh_cols: usize = rec
+        .store
+        .iter_physical_chunks()
+        .filter(|c| c.is_static() && *c.entity_path() == mesh_entity)
+        .flat_map(|c| {
+            c.iter_component::<rerun::components::Color>(col_comp)
+                .map(|v| v.len())
+                .collect::<Vec<_>>()
+        })
+        .sum();
+    if mesh_verts == 0 || mesh_tris == 0 || mesh_cols != mesh_verts {
+        return Err(format!(
+            "Mesh3D at {mesh_entity} incomplete: verts={mesh_verts}, tris={mesh_tris}, colors={mesh_cols}"
+        ));
+    }
+
+    // 3. Temporal Points3D rows on `"generation"` covering 1..=BUDGET.
+    let gen_tl = TimelineName::try_new("generation").expect("valid timeline");
+    let pos_comp = rerun::Points3D::descriptor_positions().component;
+    let mut pt_gens = Vec::new();
+    for chunk in rec.store.iter_physical_chunks() {
+        if *chunk.entity_path() != pts_entity || chunk.is_static() {
+            continue;
+        }
+        for ((time, _), vals) in chunk
+            .iter_component_indices(gen_tl, pos_comp)
+            .zip(chunk.iter_component::<rerun::components::Position3D>(pos_comp))
+        {
+            if vals.is_empty() {
+                return Err(format!(
+                    "empty Points3D row at {pts_entity} generation {}",
+                    time.as_i64()
+                ));
+            }
+            pt_gens.push(time.as_i64());
+        }
+    }
+    pt_gens.sort_unstable();
+    let expected_gens: Vec<i64> = (1..=i64::try_from(BUDGET).unwrap()).collect();
+    if pt_gens != expected_gens {
+        return Err(format!(
+            "Points3D at {pts_entity}: expected generations 1..={BUDGET}, got {} rows",
+            pt_gens.len()
+        ));
+    }
+
+    // 4. Blueprint `.rbl` carries a `"3D"` view rooted at `/env/well-siting/cma-es/0`
+    //    with `VisibleTimeRanges` on `"generation"`.
+    let rbl_path = Path::new("rerun-out")
+        .join(run_id)
+        .join(format!("{LABEL}.rbl"));
+    let rbl_cmd_file =
+        File::open(&rbl_path).map_err(|e| format!("could not open {}: {e}", rbl_path.display()))?;
+    let commands: Vec<_> = Decoder::decode_eager(std::io::BufReader::new(rbl_cmd_file))
+        .map_err(|e| format!("could not decode {}: {e}", rbl_path.display()))?
+        .filter_map(|msg| match msg {
+            Ok(LogMsg::BlueprintActivationCommand(cmd)) => Some(Ok(cmd)),
+            Ok(_) => None,
+            Err(e) => Some(Err(format!("blueprint decode error: {e}"))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let command = commands
+        .first()
+        .ok_or_else(|| format!("{} holds no BlueprintActivationCommand", rbl_path.display()))?;
+    let mut rbl_file =
+        File::open(&rbl_path).map_err(|e| format!("could not open {}: {e}", rbl_path.display()))?;
+    let bp_stores = ChunkStore::from_rrd_reader(&ChunkStoreConfig::DEFAULT, &mut rbl_file)
+        .map_err(|e| format!("could not decode {}: {e}", rbl_path.display()))?;
+    let (_, bp_store) = bp_stores
+        .into_iter()
+        .find(|(id, _)| *id == command.blueprint_id && id.kind() == StoreKind::Blueprint)
+        .ok_or_else(|| format!("{} holds no active Blueprint store", rbl_path.display()))?;
+
+    let expected_origin = root.to_string();
+    let mut found_3d_view = None;
+    for entity in bp_store.all_entities_sorted() {
+        let s = entity.to_string();
+        if !(entity.len() == 2 && s.starts_with("/view/")) {
+            continue;
+        }
+        let class: Option<String> = bp_store
+            .iter_physical_chunks()
+            .filter(|c| *c.entity_path() == entity)
+            .flat_map(|c| {
+                c.iter_slices::<String>("ViewBlueprint:class_identifier".into())
+                    .flatten()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .next();
+        let origin: Option<String> = bp_store
+            .iter_physical_chunks()
+            .filter(|c| *c.entity_path() == entity)
+            .flat_map(|c| {
+                c.iter_slices::<String>("ViewBlueprint:space_origin".into())
+                    .flatten()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .next();
+        if class.as_deref() == Some("3D") && origin.as_deref() == Some(expected_origin.as_str()) {
+            found_3d_view = Some(entity);
+            break;
+        }
+    }
+    let view_entity = found_3d_view.ok_or_else(|| {
+        format!(
+            "blueprint {} has no 3D view rooted at {expected_origin}",
+            rbl_path.display()
+        )
+    })?;
+    let vtr_entity = view_entity.join(&EntityPath::from("VisibleTimeRanges"));
+    let has_gen_trail = bp_store
+        .iter_physical_chunks()
+        .filter(|c| *c.entity_path() == vtr_entity)
+        .flat_map(|c| {
+            c.iter_component::<rerun::blueprint::components::VisibleTimeRange>(
+                "VisibleTimeRanges:ranges".into(),
+            )
+            .flat_map(|r| r.to_vec())
+            .collect::<Vec<_>>()
+        })
+        .any(|r| r.0.timeline.as_str() == "generation");
+    if !has_gen_trail {
+        return Err(format!(
+            "3D view {view_entity} missing VisibleTimeRanges on `generation`"
+        ));
+    }
+
+    Ok(format!(
+        "static Mesh3D ({mesh_verts} verts, {mesh_tris} tris, 1 wire row) + {BUDGET} Points3D \
+         generations + 3D blueprint view with `generation` VisibleTimeRanges"
     ))
 }

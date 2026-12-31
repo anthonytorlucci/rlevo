@@ -5,8 +5,9 @@
 //! [`EvolutionaryLoop`] via [`Evaluator::run_trials`]. Each trial records
 //! `ea/best_fitness`, `ea/best_fitness_ever`, and the five-member
 //! `ea/fitness/*` population fan (`whisker_lo`, `q25`, `median`, `q75`,
-//! `whisker_hi`) on the `generation` timeline, alongside cross-seed bands in
-//! the generated `.rbl` blueprint.
+//! `whisker_hi`) on the `generation` timeline, alongside cross-seed bands and
+//! trial 0's 3-D Sphere heightfield + population cloud (`LandscapeScene`) with
+//! a 10-generation `VisibleTimeRanges` trail in the generated `.rbl` blueprint.
 //!
 //! # Run with
 //!
@@ -16,6 +17,7 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use burn::tensor::Device;
 
@@ -26,6 +28,7 @@ use rlevo_evolution::algorithms::ga::{
     GaConfig, GaCrossover, GaReplacement, GaSelection, GeneticAlgorithm,
 };
 use rlevo_evolution::fitness::FromLandscape;
+use rlevo_evolution::scene::LandscapeScene;
 use rlevo_evolution::strategy::EvolutionaryLoop;
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo_harness::suite::TrialUnit;
@@ -42,6 +45,8 @@ fn runs_dir() -> PathBuf {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sphere = Sphere::new(DIM).expect("dim >= 1");
+    let bounds = Bounds::new(-5.0, 5.0);
+    let landscape_scene = Arc::new(LandscapeScene::new(&sphere, bounds, bounds)?);
     let unit = TrialUnit::with_task("sphere-d2", &sphere)?;
 
     let cfg = EvaluatorConfig {
@@ -55,13 +60,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = Evaluator::new(cfg).run_trials(
         "sphere-landscape",
         &[unit],
-        |_key, seed, _agent| GenerationTrial {
-            probe: EvolutionaryLoop::new(
+        |key, seed, _agent| {
+            let evo_loop = EvolutionaryLoop::new(
                 GeneticAlgorithm::new(),
                 GaConfig {
                     pop_size: 24,
                     genome_dim: DIM,
-                    bounds: Bounds::new(-5.0, 5.0),
+                    bounds,
                     mutation_sigma: NonNegativeRate::new(0.3),
                     selection: GaSelection::Tournament { size: 2 },
                     crossover: GaCrossover::BlxAlpha {
@@ -74,7 +79,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Device::flex(),
                 GENERATIONS,
             )
-            .expect("valid GA parameters"),
+            .expect("valid GA parameters");
+            let trial = GenerationTrial::new(evo_loop);
+            if key.trial_idx == 0 {
+                let scene = Arc::clone(&landscape_scene);
+                trial.with_scene(move |l| scene.scene(l), 1)
+            } else {
+                trial
+            }
         },
         &mut sink,
     );

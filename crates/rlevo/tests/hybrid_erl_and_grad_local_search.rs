@@ -229,8 +229,8 @@ fn erl_td3_ga_on_pendulum_through_evaluator() {
                     elite_sync_tau: None,
                     parallel: true,
                 };
-                GenerationTrial {
-                    probe: ErlLoop::new(
+                GenerationTrial::new(
+                    ErlLoop::new(
                         GeneticAlgorithm::new(),
                         ga_cfg,
                         move |s| make_td3(s, &d_learner),
@@ -241,7 +241,7 @@ fn erl_td3_ga_on_pendulum_through_evaluator() {
                         max_gens,
                     )
                     .expect("valid erl loop"),
-                }
+                )
             },
             &mut sink,
         )
@@ -441,7 +441,7 @@ fn memetic_cma_es_gradient_local_search_rosenbrock() {
                 MAX_GENS,
             )
             .expect("valid memetic loop");
-            GenerationTrial { probe: evo_loop }
+            GenerationTrial::new(evo_loop)
         },
         &mut sink,
     );

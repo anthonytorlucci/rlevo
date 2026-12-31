@@ -54,15 +54,19 @@ use rerun::external::re_log_msg::{BlueprintActivationCommand, LogMsg};
 use rerun::external::re_log_types::RecordingId;
 use rerun::external::re_sdk_types::blueprint::archetypes::{
     ContainerBlueprint, EyeControls3D, LineGrid3D, PanelBlueprint, PlotLegend, TimeAxis,
-    TimePanelBlueprint, ViewBlueprint, ViewContents, ViewportBlueprint, VisualBounds2D,
+    TimePanelBlueprint, ViewBlueprint, ViewContents, ViewportBlueprint, VisibleTimeRanges,
+    VisualBounds2D,
 };
 use rerun::external::re_sdk_types::blueprint::components::{
     ColumnShare, ContainerKind, Corner2D, IncludedContent, PanelState, QueryExpression,
-    RootContainer, TimeRange, TimelineName, ViewClass, VisualBounds2D as Bounds,
+    RootContainer, TimeRange, TimelineName, ViewClass, VisibleTimeRange as VisibleTimeRangeComp,
+    VisualBounds2D as Bounds,
 };
 use rerun::external::re_sdk_types::components::{Name, Plane3D, Visible};
 use rerun::external::re_sdk_types::encodings::{Bool, Float32, Range1D, Range2D, Uuid};
-use rerun::external::re_types_core::encodings::TimeRange as Range;
+use rerun::external::re_types_core::encodings::{
+    TimeInt, TimeRange as Range, TimeRangeBoundary, Utf8, VisibleTimeRange as VisibleTimeRangeData,
+};
 use rerun::{EntityPath, EntityPathPart, RecordingStreamBuilder};
 use rlevo_core::render::Rect;
 
@@ -76,6 +80,10 @@ use crate::trial::{
 /// Column shares for an environment's `Horizontal` split (spatial left,
 /// metrics right).
 pub(crate) const SPATIAL_SPLIT_SHARES: [f32; 2] = [0.4, 0.6];
+
+/// Trailing generation window for cursor-relative `VisibleTimeRanges` ghost
+/// trails on generation `Spatial3DView`s (`-10..=0` on `"generation"`).
+pub(crate) const GENERATION_TRAIL_LEN: i64 = 10;
 
 /// Headline episodic metrics placed in the **Overview** tab, in order.
 const OVERVIEW_EPISODIC: [(&str, Option<&str>); 4] = [
@@ -165,8 +173,13 @@ enum ViewKind {
     Series,
     /// A trial's 2-D frames, in the region its scene's bounds ask for, if any.
     Frames2D(Option<Rect>),
-    /// A trial's 3-D frames (`+z` up), with an optional full entity path to track.
-    Frames3D { tracking_entity: Option<EntityPath> },
+    /// A trial's 3-D frames (`+z` up), with an optional full entity path to
+    /// track and an optional `(timeline, trailing_ticks)` ghost-trail window
+    /// (populated for generation 3-D views only).
+    Frames3D {
+        tracking_entity: Option<EntityPath>,
+        trail_timeline: Option<(&'static str, i64)>,
+    },
     /// A trial's fan: the members' entities, listed, since the trial index
     /// ends each path and a query takes only a trailing `/**`.
     Fan(Vec<EntityPath>),
@@ -239,18 +252,20 @@ fn series_view(env: &str, metric: &str, phase: Option<&str>) -> ViewSpec {
 }
 
 /// Builds a `ViewSpec` for a single trial's 2-D or 3-D frame view in `env`.
-fn frame_view_spec(env: &str, label: &str, view: &FrameView) -> ViewSpec {
+fn frame_view_spec(kind: TrialKind, env: &str, label: &str, view: &FrameView) -> ViewSpec {
     let origin = frame_origin(env, label, view.trial_idx);
-    let kind = match &view.space {
+    let view_kind = match &view.space {
         FrameSpace::TwoD { bounds } => ViewKind::Frames2D(*bounds),
         FrameSpace::ThreeD { camera_target } => ViewKind::Frames3D {
             tracking_entity: camera_target.as_ref().map(|rel| origin.join(rel)),
+            trail_timeline: (kind == TrialKind::Generation)
+                .then_some(("generation", GENERATION_TRAIL_LEN)),
         },
     };
     ViewSpec {
         title: format!("{env}, trial {}", view.trial_idx),
         origin,
-        kind,
+        kind: view_kind,
     }
 }
 
@@ -273,7 +288,7 @@ pub(crate) fn layout(
             drawn.sort_by_key(|view| view.trial_idx);
             let frame_views: Vec<ViewSpec> = drawn
                 .into_iter()
-                .map(|view| frame_view_spec(env, label, view))
+                .map(|view| frame_view_spec(kind, env, label, view))
                 .collect();
 
             let mut own_fans: Vec<&FanView> =
@@ -477,8 +492,12 @@ fn log_view(
             )?;
         }
         // A 3-D frame view renders the z = 0 ground grid explicitly on the XY
-        // plane and optionally follows a moving root entity.
-        ViewKind::Frames3D { tracking_entity } => {
+        // plane, optionally follows a moving root entity, and—for generation
+        // runs only—sets a cursor-relative trailing window on `"generation"`.
+        ViewKind::Frames3D {
+            tracking_entity,
+            trail_timeline,
+        } => {
             blueprint.log(
                 format!("{path}/LineGrid3D"),
                 &LineGrid3D::new()
@@ -489,6 +508,18 @@ fn log_view(
                 blueprint.log(
                     format!("{path}/EyeControls3D"),
                     &EyeControls3D::new().with_tracking_entity(target.to_string()),
+                )?;
+            }
+            if let Some((trail_tl, back)) = trail_timeline {
+                blueprint.log(
+                    format!("{path}/VisibleTimeRanges"),
+                    &VisibleTimeRanges::new([VisibleTimeRangeComp(VisibleTimeRangeData {
+                        timeline: Utf8::from(*trail_tl),
+                        range: Range {
+                            start: TimeRangeBoundary::CursorRelative(TimeInt(-*back)),
+                            end: TimeRangeBoundary::CursorRelative(TimeInt(0)),
+                        },
+                    })]),
                 )?;
             }
         }
@@ -1021,12 +1052,14 @@ mod tests {
             layouts[0].frames[0].kind,
             ViewKind::Frames3D {
                 tracking_entity: Some(EntityPath::from("/env/swimmer/ppo/0/segment0")),
+                trail_timeline: None,
             }
         );
         assert_eq!(
             layouts[1].frames[0].kind,
             ViewKind::Frames3D {
                 tracking_entity: None,
+                trail_timeline: None,
             }
         );
         let (messages, activation) = build(
@@ -1039,6 +1072,41 @@ mod tests {
         .expect("3-D blueprint builds");
         assert_ne!(messages, [] as [LogMsg; 0]);
         assert!(activation.make_default && !activation.make_active);
+
+        // Generation 3-D views receive the cursor-relative `"generation"` trail,
+        // while episodic 3-D views stay `trail_timeline: None`.
+        let gen_frames = vec![FrameView {
+            env_name: "sphere".to_string(),
+            trial_idx: 0,
+            space: FrameSpace::ThreeD {
+                camera_target: None,
+            },
+        }];
+        let gen_layouts = layout(
+            TrialKind::Generation,
+            "ga",
+            &["sphere".to_string()],
+            &BTreeMap::new(),
+            &gen_frames,
+            &[],
+        );
+        assert_eq!(
+            gen_layouts[0].frames[0].kind,
+            ViewKind::Frames3D {
+                tracking_entity: None,
+                trail_timeline: Some(("generation", GENERATION_TRAIL_LEN)),
+            }
+        );
+        let (gen_messages, gen_activation) = build(
+            TrialKind::Generation,
+            "rlevo-generation:sphere",
+            "ga",
+            &gen_layouts,
+            false,
+        )
+        .expect("generation 3-D blueprint builds");
+        assert_ne!(gen_messages, [] as [LogMsg; 0]);
+        assert!(gen_activation.make_default && !gen_activation.make_active);
     }
 
     #[test]

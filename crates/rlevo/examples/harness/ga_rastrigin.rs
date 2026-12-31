@@ -233,8 +233,8 @@ fn main() {
     let summary = evaluator.run_trials(
         "rastrigin-ga",
         &["rastrigin-10d".into()],
-        |_key, env_seed, _agent_seed| GenerationTrial {
-            probe: GaEnv::new(env_seed, DIM, POP, MAX_GENS),
+        |_key, env_seed, _agent_seed| {
+            GenerationTrial::new(GaEnv::new(env_seed, DIM, POP, MAX_GENS))
         },
         &mut sink,
     );
