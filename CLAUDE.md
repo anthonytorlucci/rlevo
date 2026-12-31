@@ -127,7 +127,9 @@ depends on `rlevo-harness` but the umbrella and sink adapters (`rlevo-rerun`)
 (`only-umbrella-and-sinks-depend-on-harness`); the umbrella's default features turn
 on no viz, recording or `rerun` feature; no published crate reaches a viz
 package at its default features, in its build or its tests, but `rlevo-rerun`,
-which may reach `rerun` and a viz package only through it; no workspace
+which may reach `rerun` and a viz package only through it; `rlevo-rerun`'s
+default features do not reach `re_grpc_server`
+(`rerun-defaults-reach-no-server`, ADR 0123); no workspace
 manifest names `ratatui`, `crossterm`, `leptos`, or `wasm-bindgen`
 (`no-manifest-names-a-ui-crate`, ADR 0096, ADR 0105); and the six
 `katex-header.html` copies are byte-identical. A failed guard says what breaks

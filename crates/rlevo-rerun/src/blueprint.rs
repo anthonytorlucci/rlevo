@@ -1,8 +1,9 @@
 //! The run's blueprint: the layout the viewer opens a run's metrics,
 //! frames, fans, and run summary in.
 //!
-//! What is laid out ([`layout`]) is kept apart from writing it ([`write()`]),
-//! so layout grouping and container rules are tested without disk I/O.
+//! What is laid out ([`layout`]) is kept apart from building and writing it
+//! ([`build`], [`write_built`]), so layout grouping and container rules are
+//! tested without disk I/O.
 //!
 //! # Layout structure
 //!
@@ -96,6 +97,58 @@ const OVERVIEW_GENERATION: [&str; 9] = [
     "coea/mean_fitness_a",
     "coea/mean_fitness_b",
 ];
+
+/// Headline EA generation metrics pre-populated in Stage 1 live skeletons.
+#[cfg(feature = "live")]
+const SKELETON_EA: [&str; 4] = [
+    "ea/best_fitness",
+    "ea/best_fitness_ever",
+    "ea/mean_fitness",
+    "ea/worst_fitness",
+];
+
+/// Headline `CoEA` generation metrics pre-populated in Stage 1 live skeletons
+/// when any `coea/*` metric has been observed.
+#[cfg(feature = "live")]
+const SKELETON_COEA: [&str; 5] = [
+    "coea/binding_fitness",
+    "coea/best_fitness_a",
+    "coea/best_fitness_b",
+    "coea/mean_fitness_a",
+    "coea/mean_fitness_b",
+];
+
+/// Speculative headline metrics for Stage 1 / Stage 2 live blueprints so a
+/// viewer connecting at the start of a run immediately gets an Overview tab.
+#[cfg(feature = "live")]
+pub(crate) fn skeleton_metrics(
+    kind: TrialKind,
+    env_names: &[String],
+    prefer_coea: bool,
+) -> BTreeMap<String, BTreeSet<(String, Option<&'static str>)>> {
+    let mut out = BTreeMap::new();
+    for env in env_names {
+        let entry = out.entry(env.clone()).or_insert_with(BTreeSet::new);
+        match kind {
+            TrialKind::Episodic => {
+                for &(metric, phase) in &OVERVIEW_EPISODIC {
+                    entry.insert((metric.to_string(), phase));
+                }
+            }
+            TrialKind::Generation => {
+                let metrics: &[&str] = if prefer_coea {
+                    &SKELETON_COEA
+                } else {
+                    &SKELETON_EA
+                };
+                for &metric in metrics {
+                    entry.insert((metric.to_string(), None));
+                }
+            }
+        }
+    }
+    out
+}
 
 /// One view: its title, origin, and kind.
 #[derive(Debug, PartialEq)]
@@ -671,17 +724,15 @@ fn store(
     Ok(messages.take())
 }
 
-/// Writes the blueprint of a run of `kind` to `path` for pre-computed
-/// non-empty `env_layouts`. Sent as the application's default, not active,
-/// so a layout the viewer has kept for the application stands.
-pub(crate) fn write(
-    path: &Path,
+/// Builds the blueprint store messages and default-not-active activation
+/// command for pre-computed non-empty `env_layouts`.
+pub(crate) fn build(
     kind: TrialKind,
     application: &str,
     label: &str,
     env_layouts: &[EnvLayout],
     has_summary: bool,
-) -> Result<(), BlueprintError> {
+) -> Result<(Vec<LogMsg>, BlueprintActivationCommand), BlueprintError> {
     if env_layouts.is_empty() {
         return Err(BlueprintError::Nothing);
     }
@@ -696,18 +747,28 @@ pub(crate) fn write(
             _ => None,
         })
         .ok_or(BlueprintError::Nothing)?;
-    let stream = RecordingStreamBuilder::new(rerun_app_id(application))
-        .blueprint()
-        .save(path)
-        .map_err(BlueprintError::Stream)?;
-    stream.send_blueprint(
+    Ok((
         messages,
         BlueprintActivationCommand {
             blueprint_id,
             make_active: false,
             make_default: true,
         },
-    );
+    ))
+}
+
+/// Writes a pre-built blueprint store and activation command to `path`.
+pub(crate) fn write_built(
+    path: &Path,
+    application: &str,
+    messages: Vec<LogMsg>,
+    activation: BlueprintActivationCommand,
+) -> Result<(), BlueprintError> {
+    let stream = RecordingStreamBuilder::new(rerun_app_id(application))
+        .blueprint()
+        .save(path)
+        .map_err(BlueprintError::Stream)?;
+    stream.send_blueprint(messages, activation);
     stream.flush_blocking().map_err(BlueprintError::Flush)
 }
 
@@ -896,5 +957,59 @@ mod tests {
     fn the_timeline_follows_the_kind() {
         assert_eq!(timeline(TrialKind::Episodic), "step");
         assert_eq!(timeline(TrialKind::Generation), "generation");
+    }
+
+    #[test]
+    fn build_returns_default_not_active_activation_and_rejects_empty() {
+        assert!(matches!(
+            build(
+                TrialKind::Episodic,
+                "rlevo-episodic:cartpole",
+                "ppo",
+                &[],
+                false
+            ),
+            Err(BlueprintError::Nothing)
+        ));
+
+        let metrics = by_env(&[("cartpole", &[("episode_return", Some("eval"))])]);
+        let envs = ["cartpole".to_string()];
+        let layouts = layout(TrialKind::Episodic, "ppo", &envs, &metrics, &[], &[]);
+        let (messages, activation) = build(
+            TrialKind::Episodic,
+            "rlevo-episodic:cartpole",
+            "ppo",
+            &layouts,
+            false,
+        )
+        .expect("blueprint builds");
+        assert_ne!(messages.len(), 0, "blueprint must emit store messages");
+        assert!(activation.make_default);
+        assert!(!activation.make_active);
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn skeleton_metrics_cover_episodic_ea_and_coea() {
+        let envs = ["cartpole".to_string(), "pendulum".to_string()];
+        let ep = skeleton_metrics(TrialKind::Episodic, &envs, false);
+        assert_eq!(ep.len(), 2);
+        for env in &envs {
+            assert_eq!(ep[env].len(), OVERVIEW_EPISODIC.len());
+            assert!(ep[env].contains(&("episode_return".to_string(), Some("train"))));
+            assert!(ep[env].contains(&("episode_return".to_string(), Some("eval"))));
+            assert!(ep[env].contains(&("episode_length".to_string(), Some("train"))));
+            assert!(ep[env].contains(&("episode_length".to_string(), Some("eval"))));
+        }
+
+        let ea = skeleton_metrics(TrialKind::Generation, &["sphere".to_string()], false);
+        assert_eq!(ea["sphere"].len(), SKELETON_EA.len());
+        assert!(ea["sphere"].contains(&("ea/best_fitness".to_string(), None)));
+        assert!(!ea["sphere"].contains(&("coea/binding_fitness".to_string(), None)));
+
+        let coea = skeleton_metrics(TrialKind::Generation, &["arena".to_string()], true);
+        assert_eq!(coea["arena"].len(), SKELETON_COEA.len());
+        assert!(coea["arena"].contains(&("coea/binding_fitness".to_string(), None)));
+        assert!(!coea["arena"].contains(&("ea/best_fitness".to_string(), None)));
     }
 }

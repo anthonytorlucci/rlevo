@@ -320,13 +320,35 @@
 //!
 //! # What it touches
 //!
-//! The sink writes files, and only in the output directory it was given:
-//! the trial files, the bands, the run summary, and the blueprint. It reads an environment only through
-//! the scene the harness hands it, drawn through `&E`. It opens no network connection and
+//! By default the sink writes files, and only in the output directory it was
+//! given: the trial files, the bands, the run summary, and the blueprint. It
+//! reads an environment only through the scene the harness hands it, drawn
+//! through `&E`. In the default build it opens no network connection and
 //! starts no server and no viewer. [`RerunSink::viewer_instructions`]
 //! returns the command that opens a run as text; running it is the
 //! researcher's act, and the command tells the viewer to listen on this
 //! machine alone.
+//!
+//! ## Live streaming (`live` feature)
+//!
+//! Enabling the off-by-default `live` cargo feature adds `rerun/server` and
+#![cfg_attr(
+    feature = "live",
+    doc = " exposes [`LiveConfig`], [`RerunConfig::with_live`], and [`RerunSink::live_url`]."
+)]
+#![cfg_attr(
+    not(feature = "live"),
+    doc = " exposes `LiveConfig`, `RerunConfig::with_live`, and `RerunSink::live_url`."
+)]
+//! When configured, [`RerunSink`] hosts one loopback-only (`127.0.0.1`) Rerun
+//! gRPC server per suite while still writing every `.rrd` and `.rbl` file to
+//! disk. All trials, cross-seed bands, the Markdown run summary, and
+//! progressive blueprints (`make_default: true, make_active: false`) fan into
+//! the same server with a `200 ms` live flush cadence (overridable via
+//! `RERUN_FLUSH_TICK_SECS`) and a bounded in-memory history (`256 MiB` by
+//! default; oldest temporal chunks evict FIFO while static data and blueprints
+//! stay retained). If the configured port is already occupied, the sink warns
+//! once and falls back cleanly to file-only recording.
 //!
 //! Two things to know all the same:
 //!
@@ -356,10 +378,14 @@ mod blueprint;
 mod fan;
 mod frame;
 mod layer;
+#[cfg(feature = "live")]
+mod live;
 mod registry;
 mod sink;
 mod summary;
 mod trial;
 
 pub use layer::UpdateLayer;
+#[cfg(feature = "live")]
+pub use live::LiveConfig;
 pub use sink::{RerunConfig, RerunError, RerunSink};

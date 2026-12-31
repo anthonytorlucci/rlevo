@@ -13,6 +13,12 @@ repository.workspace = true
 keywords = ["rerun", "reinforcement-learning", "evolution", "visualization"]
 categories.workspace = true
 
+[features]
+default = []
+# Live gRPC streaming server (`rerun/server`). Off by default so offline
+# consumers do not build `re_grpc_server`.
+live = ["rerun/server"]
+
 [dependencies]
 # `UPDATE_TARGET`, the tracing target the layer reads.
 rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
@@ -46,6 +52,14 @@ tempfile = "3"
 # A real generation run for the fan's test: a strategy, and a landscape as
 # its fitness.
 rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1" }
+# Clean async runtime handles for driving `re_grpc_client::read::stream` in
+# live integration tests (neither pulls any viz crate or `re_grpc_server`).
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
+re_async = "0.43.2"
+
+[[test]]
+name = "live"
+required-features = ["live"]
 
 [package.metadata.docs.rs]
 all-features = true

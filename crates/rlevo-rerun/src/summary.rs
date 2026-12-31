@@ -1,18 +1,17 @@
 //! Static Markdown run summary written at the suite's end as a Rerun
 //! `TextDocument` at `/summary/<label>`.
 //!
-//! Formatting ([`render_markdown`]) is kept apart from writing ([`write`]), so
+//! Formatting ([`render_markdown`]) is kept apart from writing ([`write()`]), so
 //! the document's content is unit-tested without disk I/O.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rerun::RecordingStreamBuilder;
 use rlevo_harness::metrics::{EPISODE_LENGTH_MEAN, RETURN_MEAN};
 use rlevo_harness::summary::{Phase, Provenance, SuiteSummary, TrialSummary};
 
-use crate::trial::{TrialKind, batching, env_name, rerun_app_id, summary_origin};
+use crate::trial::{TrialKind, env_name, open_recording_stream, summary_origin};
 
 /// Headline generation scalar metrics surfaced in the summary when present.
 const GENERATION_HEADLINES: [&str; 5] = [
@@ -351,11 +350,15 @@ pub(crate) fn render_markdown(input: &SummaryInput<'_>) -> String {
 pub(crate) fn write(
     path: &Path,
     input: &SummaryInput<'_>,
+    #[cfg(feature = "live")] live: Option<&crate::live::SharedLiveSink>,
 ) -> Result<u64, rerun::RecordingStreamError> {
-    let stream = RecordingStreamBuilder::new(rerun_app_id(input.app_id))
-        .recording_id(input.run_id)
-        .batcher_config(batching())
-        .save(path)?;
+    let stream = open_recording_stream(
+        input.app_id,
+        input.run_id,
+        path,
+        #[cfg(feature = "live")]
+        live,
+    )?;
     // The wall clock would make two runs of one seed differ.
     stream.set_log_time_enabled(false);
     let md = render_markdown(input);
