@@ -1866,7 +1866,15 @@ mod tests {
                 "Stage 2 must upgrade frame view to 3D: {stage2_views:?}"
             );
 
-            let bp_store = stage2.blueprints.get(stage2_bp_id).expect("stage 2 store");
+            assert_stage2_3d_properties(&stage2, stage2_bp_id, "/env/swimmer/ppo/0/segment0");
+        }
+
+        fn assert_stage2_3d_properties(
+            decoded: &DecodedLive,
+            bp_id: &rerun::external::re_log_types::StoreId,
+            expected_target: &str,
+        ) {
+            let bp_store = decoded.blueprints.get(bp_id).expect("stage 2 store");
             let entities: BTreeSet<String> = bp_store
                 .all_entities_sorted()
                 .iter()
@@ -1888,8 +1896,8 @@ mod tests {
                 .collect();
             assert_eq!(
                 tracking,
-                vec!["/env/swimmer/ppo/0/segment0".to_string()],
-                "Stage 2 3-D view must track /env/swimmer/ppo/0/segment0"
+                vec![expected_target.to_string()],
+                "Stage 2 3-D view must track {expected_target}"
             );
         }
     }

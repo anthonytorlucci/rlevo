@@ -310,13 +310,13 @@ mod tests {
 
     #[test]
     fn rotation_from_plus_z_maps_unit_z_onto_every_direction() {
-        fn rotate_z(q: rerun::Quaternion) -> [f32; 3] {
-            let [x, y, z, w] = q.xyzw();
-            // q * (0, 0, 1) * q^-1 for unit quaternion q = (x, y, z, w).
+        fn rotate_z(quat: rerun::Quaternion) -> [f32; 3] {
+            let [qx, qy, qz, qw] = quat.xyzw();
+            // q * (0, 0, 1) * q^-1 for unit quaternion q = (qx, qy, qz, qw).
             [
-                2.0 * (x * z + w * y),
-                2.0 * (y * z - w * x),
-                1.0 - 2.0 * (x * x + y * y),
+                2.0 * (qx * qz + qw * qy),
+                2.0 * (qy * qz - qw * qx),
+                1.0 - 2.0 * (qx * qx + qy * qy),
             ]
         }
 

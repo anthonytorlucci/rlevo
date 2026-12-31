@@ -1037,7 +1037,7 @@ mod tests {
             false,
         )
         .expect("3-D blueprint builds");
-        assert!(!messages.is_empty());
+        assert_ne!(messages, [] as [LogMsg; 0]);
         assert!(activation.make_default && !activation.make_active);
     }
 
