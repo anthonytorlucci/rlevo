@@ -1426,7 +1426,7 @@ mod scene_tests {
         let Some(Primitive::Scalar { values, names, .. }) = part("x_position") else {
             panic!("expected Scalar for x_position");
         };
-        assert!(names.is_empty());
+        assert_eq!(names.as_slice(), &[] as &[String]);
         assert_eq!(values.len(), 1);
         assert!((values[0] - f64::from(cart_pose.position.x)).abs() < 1e-6);
     }
