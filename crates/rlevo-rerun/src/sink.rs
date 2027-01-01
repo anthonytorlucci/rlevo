@@ -24,6 +24,33 @@ use crate::trial::{
     file_safe, sequence, trial_file_name,
 };
 
+/// Maps a harness [`Boundary`] to its [`TrialKind`] and Rerun timeline points,
+/// returning `None` for boundary variants newer than this crate.
+fn boundary_kind_and_times(at: Boundary) -> Option<(TrialKind, Vec<(&'static str, i64)>)> {
+    match at {
+        Boundary::TrainingEpisode { index, step } => Some((
+            TrialKind::Episodic,
+            vec![
+                ("episode", sequence(index as u64)),
+                ("step", sequence(step)),
+            ],
+        )),
+        Boundary::EvaluationEpisode { index, step } => Some((
+            TrialKind::Episodic,
+            vec![
+                ("eval_episode", sequence(index as u64)),
+                ("step", sequence(step)),
+            ],
+        )),
+        Boundary::Generation { generation } => Some((
+            TrialKind::Generation,
+            vec![("generation", sequence(generation as u64))],
+        )),
+        // A boundary this version does not know has no timeline to log on.
+        _ => None,
+    }
+}
+
 /// Minimum interval between Stage 2 debounced live blueprint refreshes.
 #[cfg(feature = "live")]
 const LIVE_BLUEPRINT_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -1039,27 +1066,8 @@ impl RunSink for RerunSink {
     }
 
     fn on_metrics(&mut self, trial: &TrialInfo, at: Boundary, metrics: &[Metric]) {
-        let (kind, times): (TrialKind, Vec<(&'static str, i64)>) = match at {
-            Boundary::TrainingEpisode { index, step } => (
-                TrialKind::Episodic,
-                vec![
-                    ("episode", sequence(index as u64)),
-                    ("step", sequence(step)),
-                ],
-            ),
-            Boundary::EvaluationEpisode { index, step } => (
-                TrialKind::Episodic,
-                vec![
-                    ("eval_episode", sequence(index as u64)),
-                    ("step", sequence(step)),
-                ],
-            ),
-            Boundary::Generation { generation } => (
-                TrialKind::Generation,
-                vec![("generation", sequence(generation as u64))],
-            ),
-            // A boundary this version does not know has no timeline to log on.
-            _ => return,
+        let Some((kind, times)) = boundary_kind_and_times(at) else {
+            return;
         };
         self.seen_kind = Some(kind);
         let Some(entry) = self.open_trial(trial.key) else {
@@ -1120,6 +1128,25 @@ impl RunSink for RerunSink {
     /// `true` while a run is being recorded.
     fn wants_frames(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// Logs a boundary [`rlevo_core::render::Scene`] (e.g. a generation trial's 2-D heightfield or
+    /// 3-D genome cloud) below `/env/<env>/<label>/<trial index>` on the
+    /// boundary's timeline (`generation` for [`Boundary::Generation`]).
+    fn on_scene(&mut self, trial: &TrialInfo, at: Boundary, scene: &rlevo_core::render::Scene) {
+        let Some((kind, times)) = boundary_kind_and_times(at) else {
+            return;
+        };
+        self.seen_kind = Some(kind);
+        let Some(entry) = self.open_trial(trial.key) else {
+            return;
+        };
+        let Some(stream) = entry.stream(kind) else {
+            return;
+        };
+        entry.log_boundary_scene(stream, &times, scene);
+        #[cfg(feature = "live")]
+        self.maybe_push_live_blueprint();
     }
 
     fn on_trial_end(&mut self, trial: &TrialInfo, report: &TrialSummary) {
@@ -1898,6 +1925,88 @@ mod tests {
                 tracking,
                 vec![expected_target.to_string()],
                 "Stage 2 3-D view must track {expected_target}"
+            );
+        }
+
+        /// Generation `on_scene` upgrades a live Stage 2 blueprint to include a
+        /// 3-D spatial view carrying `VisibleTimeRanges` on `"generation"`.
+        #[test]
+        fn live_stage2_upgrades_on_generation_scene() {
+            use rlevo_core::render::{Point3, Scene};
+
+            if !rerun::decide_logging_enabled(true) {
+                return;
+            }
+
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (mut sink, captured) = start_with_capture(
+                dir.path(),
+                "00000000000000f4",
+                "ga",
+                vec!["sphere".to_string()],
+            );
+
+            let t0 = TrialInfo::new(
+                TrialKey {
+                    env_idx: 0,
+                    trial_idx: 0,
+                },
+                "sphere".to_string(),
+                1,
+            );
+            sink.on_trial_start(&t0);
+
+            // Stage 1 fires on generation 1 metrics before any scene arrives.
+            sink.on_metrics(
+                &t0,
+                Boundary::Generation { generation: 1 },
+                &[Metric::Scalar {
+                    name: "ea/best_fitness".to_string(),
+                    value: 4.0,
+                }],
+            );
+            let stage1 = DecodedLive::decode(&captured.lock());
+            assert_eq!(stage1.activations.len(), 1, "Stage 1 sent");
+
+            // Expire debounce, then deliver a 3-D generation scene.
+            let expired = Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .expect("subtract 2s");
+            sink.run.as_mut().unwrap().live_bp.last_sent = Some(expired);
+
+            let scene = Scene::new().with_valued_points3d(
+                "population",
+                [
+                    (Point3::new(0.0, 0.0, 0.1), 1.0),
+                    (Point3::new(1.0, 0.0, 0.5), 2.0),
+                ],
+            );
+            sink.on_scene(&t0, Boundary::Generation { generation: 1 }, &scene);
+
+            let stage2 = DecodedLive::decode(&captured.lock());
+            assert_eq!(
+                stage2.activations.len(),
+                2,
+                "Stage 2 must fire when generation scene arrives"
+            );
+            stage2.assert_all_activations_default_not_active();
+            let stage2_bp_id = &stage2.activations[1].blueprint_id;
+            let stage2_views = stage2.view_titles_and_classes(&stage2.activations[1]);
+            assert!(
+                stage2_views
+                    .iter()
+                    .any(|(title, cls)| title == "sphere, trial 0" && cls == "3D"),
+                "Stage 2 must add 3D view for generation scene: {stage2_views:?}"
+            );
+            let bp_store = stage2.blueprints.get(stage2_bp_id).expect("stage 2 store");
+            let entities: BTreeSet<String> = bp_store
+                .all_entities_sorted()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                entities.iter().any(|e| e.ends_with("/VisibleTimeRanges")),
+                "Stage 2 generation 3-D view must include VisibleTimeRanges: {entities:?}"
             );
         }
     }

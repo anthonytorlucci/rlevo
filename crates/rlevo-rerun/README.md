@@ -11,9 +11,11 @@ harness.
 and length, every metric an agent or a generation loop reports, each trial's
 identity and build, and an entry for a trial that errored. With `UpdateLayer`
 installed it also records per-update statistics, such as PPO's losses. For a
-suite that draws its environments (`Suite::with_scene`), it records the
-frames of the sampled episodes, with each step's reward. It writes a default
-layout: a view of each drawn trial's frames, and a view per metric.
+suite that draws its environments (`Suite::with_scene`) or a generation trial
+that emits a spatial snapshot (`GenerationTrial::new(probe).with_scene(..)`),
+it records the sampled frames or generation scenes alongside the metrics and
+writes a default layout: a view of each drawn trial's frames/scenes, and a
+view per metric.
 
 `rlevo-rerun` is the one crate in the workspace that depends on rerun. The
 harness (`rlevo-harness`) reports a run through its `RunSink` trait and
@@ -62,7 +64,13 @@ collapsed by default. 2-D scene parts render in deterministic draw order
 and solid-fill `Boxes3D` / `Capsules3D` / `Ellipsoids3D` statically with
 per-frame `Transform3D` poses inside a `3D` view carrying a `z = 0`
 `LineGrid3D` and optional `EyeControls3D` camera tracking; both use semantic
-part-name colours (falling back to non-colliding Tableau-10 hues).
+part-name colours (falling back to non-colliding Tableau-10 hues). Generation trials that attach `GenerationTrial::with_scene` (building
+`Mesh3D` heightfields and/or `Points3D` population clouds via
+`rlevo_core::render::Scene` — see `rerun_sphere_landscape` and
+`rerun_genome_cloud`, ADR 0125) log `Mesh3D` surfaces statically once in
+Viridis and `Points3D` clouds temporally on `"generation"` in Plasma, with a
+10-generation cursor-relative `VisibleTimeRanges` ghost trail (`-10..=0`)
+scoped to generation `3D` views only.
 One sink records run after run, each in its own directory.
 `viewer_instructions` names the viewer version that wrote the files and the
 command that opens them. With a blueprint, that command routes the files and
@@ -75,10 +83,14 @@ rerun rrd route runs/<run ID>/*.rrd runs/<run ID>/ppo.rbl | rerun --bind 127.0.0
 ```
 
 Each recording's application ID is scoped by trial kind and environment set
-(e.g. `rlevo-episodic:cartpole`), so layout edits persist per task and never
-bleed into other environments. If you switch to an algorithm that logs
-different custom metrics on the same environment, click **Reset to default
-blueprint** in the viewer to refresh the cached layout.
+(e.g. `rlevo-episodic:cartpole`, `rlevo-generation:sphere`), so layout edits
+persist per task and never bleed into other environments. If you switch to an
+algorithm that logs different custom metrics, upgrade an environment from a
+2-D to a 3-D scene, or attach a generation `3D` view to an existing
+application ID, the viewer's cached user blueprint can retain the old view
+class (for example showing a 2-D view with a pinhole warning over 3-D data) —
+click **Reset to default blueprint** (`↺` in the Blueprint panel header) to
+refresh the layout.
 
 With two or more seeds of an environment, the run also gets that
 environment's cross-seed band, `runs/<run ID>/ppo.<env index>-<env>.band.rrd`:

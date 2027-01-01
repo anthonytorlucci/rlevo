@@ -1,10 +1,10 @@
 //! A scene's parts as rerun archetypes: the one place 2-D `+y` up becomes
-//! the viewer's `+y` down, 3-D `+z`-up bodies become static shapes plus
-//! temporal `Transform3D` poses, and parts get their colours, draw order, and
-//! screen-space radii.
+//! the viewer's `+y` down, 3-D `+z`-up bodies, point clouds, and triangle
+//! meshes become static or temporal 3-D archetypes, and parts get their
+//! colours, scalar colormaps, draw order, and screen-space radii.
 
 use rerun::{EntityPath, EntityPathPart};
-use rlevo_core::render::{Point2, Pose3, Primitive, Rect, Shape3D};
+use rlevo_core::render::{Point2, Point3, Pose3, Primitive, Rect, Shape3D};
 
 /// Deterministic draw-order layering so foreground actors and markers always
 /// render above structural tiles and background images.
@@ -16,7 +16,51 @@ pub(crate) const DRAW_ORDER_POINTS: f32 = 30.0;
 /// Explicit screen-space radii (in UI points) so points and line strips stay
 /// crisp across world coordinate scales.
 pub(crate) const POINT_RADIUS_UI: f32 = 4.5;
+pub(crate) const POINT3D_RADIUS_UI: f32 = 4.5;
 pub(crate) const LINE_RADIUS_UI: f32 = 1.5;
+
+/// 16-stop Viridis LUT (perceptually uniform, dark purple -> teal -> yellow),
+/// used for valued `Mesh3D` heightfield surfaces.
+pub(crate) const VIRIDIS_LUT: [[u8; 3]; 16] = [
+    [68, 1, 84],
+    [72, 23, 105],
+    [71, 44, 122],
+    [64, 67, 135],
+    [56, 88, 140],
+    [47, 108, 142],
+    [39, 127, 142],
+    [33, 145, 140],
+    [31, 162, 135],
+    [45, 178, 125],
+    [74, 193, 109],
+    [115, 208, 86],
+    [160, 218, 57],
+    [208, 225, 28],
+    [241, 229, 29],
+    [253, 231, 37],
+];
+
+/// 16-stop Plasma LUT (perceptually uniform, deep violet -> magenta -> bright
+/// yellow), used for valued `Points3D` clouds so converged populations contrast
+/// visibly against dark Viridis heightfield valleys.
+pub(crate) const PLASMA_LUT: [[u8; 3]; 16] = [
+    [13, 8, 135],
+    [51, 5, 151],
+    [83, 2, 163],
+    [114, 1, 168],
+    [139, 10, 165],
+    [163, 30, 154],
+    [185, 50, 137],
+    [204, 71, 120],
+    [219, 92, 104],
+    [233, 113, 88],
+    [244, 136, 73],
+    [251, 159, 58],
+    [254, 184, 44],
+    [252, 209, 37],
+    [246, 232, 38],
+    [240, 249, 33],
+];
 
 /// The 2-D parts a frame's scene draws, as the archetype each is logged as.
 pub(crate) enum Drawn {
@@ -247,6 +291,158 @@ pub(crate) fn clear_shape3d(
     }
 }
 
+/// Linearly interpolates `t` in `[0.0, 1.0]` across `lut`.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "lut has 16 stops and interpolated RGB channels lie in [0, 255]"
+)]
+fn sample_lut(lut: &[[u8; 3]], t: f64) -> rerun::Color {
+    let last = lut.len() - 1;
+    let scaled = t.clamp(0.0, 1.0) * (last as f64);
+    let idx = (scaled.floor() as usize).min(last);
+    let next = (idx + 1).min(last);
+    let frac = scaled - (idx as f64);
+    let lerp = |a: u8, b: u8| -> u8 {
+        (f64::from(a) + (f64::from(b) - f64::from(a)) * frac)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    let [r0, g0, b0] = lut[idx];
+    let [r1, g1, b1] = lut[next];
+    rerun::Color::from_rgb(lerp(r0, r1), lerp(g0, g1), lerp(b0, b1))
+}
+
+/// Maps scalar `values` through `lut` using overflow-safe `f64` min/max
+/// scaling; non-finite entries map to neutral grey (`PALETTE[9]`).
+pub(crate) fn map_scalar_values(values: &[f32], lut: &[[u8; 3]]) -> Vec<rerun::Color> {
+    let neutral = rerun::Color::from_rgb(PALETTE[9][0], PALETTE[9][1], PALETTE[9][2]);
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for &v in values {
+        let vf = f64::from(v);
+        if vf.is_finite() {
+            if vf < min {
+                min = vf;
+            }
+            if vf > max {
+                max = vf;
+            }
+        }
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return vec![neutral; values.len()];
+    }
+    let span = max - min;
+    values
+        .iter()
+        .map(|&v| {
+            let vf = f64::from(v);
+            if !vf.is_finite() {
+                neutral
+            } else if span <= 0.0 {
+                sample_lut(lut, 0.5)
+            } else {
+                sample_lut(lut, (vf - min) / span)
+            }
+        })
+        .collect()
+}
+
+/// 3-D point cloud (`+z` up) with screen-space UI-point radii and Plasma
+/// scalar colormapping (or `fallback` colour when unvalued).
+pub(crate) fn draw_points3d(
+    positions: &[Point3],
+    values: &[f32],
+    fallback: rerun::Color,
+) -> rerun::Points3D {
+    let points = rerun::Points3D::new(positions.iter().map(|p| [p.x, p.y, p.z]))
+        .with_radii([rerun::Radius::new_ui_points(POINT3D_RADIUS_UI)]);
+    if !values.is_empty() && values.len() == positions.len() {
+        points.with_colors(map_scalar_values(values, &PLASMA_LUT))
+    } else {
+        points.with_colors([fallback])
+    }
+}
+
+/// 3-D triangle mesh (`+z` up) with OOB triangle filtering, unconditional
+/// `triangle_indices` emission (preventing unindexed triangle soup when empty),
+/// `f64`-accumulated area-weighted vertex normals, and Viridis vertex colours.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "unit normals in [-1, 1] narrow cleanly from f64 to f32"
+)]
+pub(crate) fn draw_mesh3d(
+    vertices: &[Point3],
+    triangles: &[[u32; 3]],
+    values: &[f32],
+    fallback: rerun::Color,
+) -> rerun::Mesh3D {
+    let n = vertices.len();
+    let valid_triangles: Vec<[u32; 3]> = triangles
+        .iter()
+        .copied()
+        .filter(|&[a, b, c]| (a as usize) < n && (b as usize) < n && (c as usize) < n)
+        .collect();
+
+    let mut accum = vec![[0.0_f64; 3]; n];
+    for &[a, b, c] in &valid_triangles {
+        let pa = vertices[a as usize];
+        let pb = vertices[b as usize];
+        let pc = vertices[c as usize];
+        let e1 = [
+            f64::from(pb.x) - f64::from(pa.x),
+            f64::from(pb.y) - f64::from(pa.y),
+            f64::from(pb.z) - f64::from(pa.z),
+        ];
+        let e2 = [
+            f64::from(pc.x) - f64::from(pa.x),
+            f64::from(pc.y) - f64::from(pa.y),
+            f64::from(pc.z) - f64::from(pa.z),
+        ];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        if cross.iter().all(|v| v.is_finite()) {
+            for idx in [a as usize, b as usize, c as usize] {
+                accum[idx][0] += cross[0];
+                accum[idx][1] += cross[1];
+                accum[idx][2] += cross[2];
+            }
+        }
+    }
+
+    let normals: Vec<[f32; 3]> = accum
+        .into_iter()
+        .map(|[nx, ny, nz]| {
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len.is_finite() && len > 0.0 {
+                let unit = [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32];
+                if unit.iter().all(|v| v.is_finite()) {
+                    return unit;
+                }
+            }
+            [0.0, 0.0, 1.0]
+        })
+        .collect();
+
+    let colors = if !values.is_empty() && values.len() == n {
+        map_scalar_values(values, &VIRIDIS_LUT)
+    } else {
+        vec![fallback; n]
+    };
+
+    // Unconditionally pass `valid_triangles` (even when empty) so Rerun does
+    // not fall back to interpreting raw vertex triplets as unindexed triangles.
+    rerun::Mesh3D::new(vertices.iter().map(|v| [v.x, v.y, v.z]))
+        .with_triangle_indices(valid_triangles)
+        .with_vertex_normals(normals)
+        .with_vertex_colors(colors)
+}
+
 /// A part's name as path parts below the trial's frame root, or `None` when
 /// the name contains no non-empty `/` segments.
 pub(crate) fn optional_part_path(name: &str) -> Option<EntityPath> {
@@ -435,5 +631,85 @@ mod tests {
             );
         }
         assert_eq!(fallback_colour(10), fallback_colour(0));
+    }
+
+    #[test]
+    fn map_scalar_values_handles_endpoints_extremes_constants_and_nans() {
+        let neutral = rerun::Color::from_rgb(PALETTE[9][0], PALETTE[9][1], PALETTE[9][2]);
+
+        // Viridis and Plasma endpoints.
+        let v_colors = map_scalar_values(&[0.0, 1.0], &VIRIDIS_LUT);
+        assert_eq!(
+            v_colors,
+            vec![
+                rerun::Color::from_rgb(VIRIDIS_LUT[0][0], VIRIDIS_LUT[0][1], VIRIDIS_LUT[0][2]),
+                rerun::Color::from_rgb(VIRIDIS_LUT[15][0], VIRIDIS_LUT[15][1], VIRIDIS_LUT[15][2]),
+            ]
+        );
+        let p_colors = map_scalar_values(&[-10.0, 10.0], &PLASMA_LUT);
+        assert_eq!(
+            p_colors,
+            vec![
+                rerun::Color::from_rgb(PLASMA_LUT[0][0], PLASMA_LUT[0][1], PLASMA_LUT[0][2]),
+                rerun::Color::from_rgb(PLASMA_LUT[15][0], PLASMA_LUT[15][1], PLASMA_LUT[15][2]),
+            ]
+        );
+
+        // Extreme finite f32 range `[f32::MIN, f32::MAX]` must not overflow to NaN.
+        let extreme = map_scalar_values(&[f32::MIN, 0.0, f32::MAX], &VIRIDIS_LUT);
+        assert_eq!(extreme[0], v_colors[0]);
+        assert_eq!(extreme[2], v_colors[1]);
+        assert_ne!(extreme[1], neutral);
+
+        // Constant finite values map to midpoint; NaN/inf map to neutral grey.
+        let constant = map_scalar_values(&[5.0, 5.0, f32::NAN], &PLASMA_LUT);
+        assert_eq!(constant[0], constant[1]);
+        assert_ne!(constant[0], neutral);
+        assert_eq!(constant[2], neutral);
+
+        // All non-finite -> all neutral grey.
+        let all_nan =
+            map_scalar_values(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY], &VIRIDIS_LUT);
+        assert_eq!(all_nan, vec![neutral; 3]);
+    }
+
+    #[test]
+    fn draw_mesh3d_computes_f64_normals_filters_oob_and_handles_empty() {
+        let fallback = colour(0);
+        // Horizontal CCW quad at extreme `1e20` and tiny `1e-20` scales: normals stay `+Z`.
+        for scale in [1.0_f32, 1.0e20_f32, 1.0e-20_f32] {
+            let verts = [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(scale, 0.0, 0.0),
+                Point3::new(scale, scale, 0.0),
+                Point3::new(0.0, scale, 0.0),
+            ];
+            let tris = [[0, 1, 2], [0, 2, 3], [0, 1, 99]];
+            let mesh = draw_mesh3d(&verts, &tris, &[0.0, 0.3, 0.7, 1.0], fallback);
+            assert!(mesh.triangle_indices.is_some());
+            assert!(mesh.vertex_normals.is_some());
+            assert!(mesh.vertex_colors.is_some());
+        }
+
+        // Empty and all-OOB triangle lists still emit `triangle_indices` explicitly.
+        let verts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let oob_only = draw_mesh3d(&verts, &[[0, 1, 99]], &[], fallback);
+        assert!(oob_only.triangle_indices.is_some());
+        let empty = draw_mesh3d(&[], &[], &[], fallback);
+        assert!(empty.triangle_indices.is_some());
+
+        // Points3D handles empty and valued slices cleanly.
+        let pts_empty = draw_points3d(&[], &[], fallback);
+        assert!(pts_empty.positions.is_some());
+        let pts_valued = draw_points3d(
+            &[Point3::new(0.0, 0.0, 1.0), Point3::new(1.0, 2.0, 3.0)],
+            &[1.0, 2.0],
+            fallback,
+        );
+        assert!(pts_valued.colors.is_some());
     }
 }

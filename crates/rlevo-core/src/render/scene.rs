@@ -1,12 +1,13 @@
 //! What an environment draws: a [`Scene`] of named parts, and the
 //! [`SceneSource`] trait an environment implements to supply one.
 //!
-//! A scene is a frame of an environment as geometry: 2-D points, line strips,
-//! boxes, an RGB image, 3-D rigid bodies ([`Shape3D`] + [`Pose3`]), and named
-//! scalars, each a *part* with a name. It carries no colours, sizes or styles.
-//! A viewer adapter (the rerun adapter, `rlevo-rerun`) decides how each part
-//! looks, so an environment author describes *what* is there and never *how* it
-//! is drawn, and depends on no viewer.
+//! A scene is a frame of an environment or generation trial as geometry: 2-D
+//! points, line strips, boxes, an RGB image, 3-D rigid bodies ([`Shape3D`] +
+//! [`Pose3`]), 3-D point clouds, 3-D triangle meshes, and named scalars, each
+//! a *part* with a name. It carries no colours, sizes or styles. A viewer
+//! adapter (the rerun adapter, `rlevo-rerun`) decides how each part looks, so
+//! an environment or search author describes *what* is there and never *how*
+//! it is drawn, and depends on no viewer.
 //!
 //! # Coordinates
 //!
@@ -16,9 +17,10 @@
 //! into `y = height - 1 - r`. An [`Image`] is not geometry: its row 0 is its
 //! top row, as in the environment's own pixel observation.
 //!
-//! 3-D rigid bodies ([`Primitive::Body3D`]) use right-handed **`+z` up**
-//! coordinates in the environment's own units (matching `Rapier3D` locomotion
-//! worlds): `x` right, `y` forward, `z` up, with unit quaternions stored
+//! 3-D primitives ([`Primitive::Body3D`], [`Primitive::Points3D`], and
+//! [`Primitive::Mesh3D`]) use right-handed **`+z` up** coordinates in the
+//! scene's own units (matching `Rapier3D` locomotion worlds and 3-D landscape
+//! heightfields): `x` right, `y` forward, `z` up, with unit quaternions stored
 //! scalar-first as `(w, x, y, z)` in [`Quaternion`].
 //!
 //! # Parts and their names
@@ -362,6 +364,27 @@ pub enum Primitive {
         /// World-frame pose (`+z` up).
         pose: Pose3,
     },
+    /// 3-D points in right-handed `+z` up coordinates, optionally with one
+    /// scalar value per point for adapter colormapping.
+    #[non_exhaustive]
+    Points3D {
+        /// Point positions (`+z` up).
+        positions: Vec<Point3>,
+        /// One scalar value per point (e.g. fitness) for adapter colormapping,
+        /// or empty when unvalued.
+        values: Vec<f32>,
+    },
+    /// A 3-D triangle mesh in right-handed `+z` up coordinates, optionally
+    /// with one scalar value per vertex for adapter colormapping.
+    #[non_exhaustive]
+    Mesh3D {
+        /// Vertex positions (`+z` up).
+        vertices: Vec<Point3>,
+        /// Triangle vertex indices (`[i0, i1, i2]`, CCW outward normal under `+z` up).
+        triangles: Vec<[u32; 3]>,
+        /// One scalar value per vertex for adapter colormapping, or empty when unvalued.
+        values: Vec<f32>,
+    },
     /// A value per step, or several values each with a name.
     ///
     /// A viewer shows a scalar part as series over time, not in the frame:
@@ -516,6 +539,76 @@ impl Scene {
     #[must_use]
     pub fn with_sphere3d(self, name: impl Into<String>, radius: f32, pose: Pose3) -> Self {
         self.with_body3d(name, Shape3D::sphere(radius), pose)
+    }
+
+    /// Adds unvalued 3-D points (`+z` up) as the part `name`.
+    #[must_use]
+    pub fn with_points3d(
+        self,
+        name: impl Into<String>,
+        positions: impl IntoIterator<Item = Point3>,
+    ) -> Self {
+        let positions = positions.into_iter().collect();
+        self.with(
+            name,
+            Primitive::Points3D {
+                positions,
+                values: Vec::new(),
+            },
+        )
+    }
+
+    /// Adds 3-D points (`+z` up) as the part `name`, each paired with a scalar
+    /// value for adapter colormapping.
+    #[must_use]
+    pub fn with_valued_points3d(
+        self,
+        name: impl Into<String>,
+        points: impl IntoIterator<Item = (Point3, f32)>,
+    ) -> Self {
+        let (positions, values) = points.into_iter().unzip();
+        self.with(name, Primitive::Points3D { positions, values })
+    }
+
+    /// Adds an unvalued 3-D triangle mesh (`+z` up) as the part `name`.
+    #[must_use]
+    pub fn with_mesh3d(
+        self,
+        name: impl Into<String>,
+        vertices: impl IntoIterator<Item = Point3>,
+        triangles: impl IntoIterator<Item = [u32; 3]>,
+    ) -> Self {
+        let vertices = vertices.into_iter().collect();
+        let triangles = triangles.into_iter().collect();
+        self.with(
+            name,
+            Primitive::Mesh3D {
+                vertices,
+                triangles,
+                values: Vec::new(),
+            },
+        )
+    }
+
+    /// Adds a 3-D triangle mesh (`+z` up) as the part `name`, each vertex
+    /// paired with a scalar value for adapter colormapping.
+    #[must_use]
+    pub fn with_valued_mesh3d(
+        self,
+        name: impl Into<String>,
+        vertices: impl IntoIterator<Item = (Point3, f32)>,
+        triangles: impl IntoIterator<Item = [u32; 3]>,
+    ) -> Self {
+        let (vertices, values) = vertices.into_iter().unzip();
+        let triangles = triangles.into_iter().collect();
+        self.with(
+            name,
+            Primitive::Mesh3D {
+                vertices,
+                triangles,
+                values,
+            },
+        )
     }
 
     /// Adds one value as the scalar part `name`.
@@ -894,6 +987,62 @@ mod tests {
         assert_eq!(
             scene.with_camera_target("pole").camera_target(),
             Some("pole")
+        );
+    }
+
+    #[test]
+    fn points3d_and_mesh3d_builders_keep_order_replace_and_enforce_value_lengths() {
+        let p0 = Point3::new(0.0, 0.0, 0.0);
+        let p1 = Point3::new(1.0, 0.0, 0.5);
+        let p2 = Point3::new(0.0, 1.0, 1.0);
+
+        let scene = Scene::new()
+            .with_mesh3d("landscape", [p0, p1, p2], [[0, 1, 2]])
+            .with_points3d("population", [p0, p1])
+            .with_valued_mesh3d("landscape", [(p0, 0.0), (p1, 0.5), (p2, 1.0)], [[0, 1, 2]])
+            .with_valued_points3d("population", [(p1, 2.5), (p2, -1.0)])
+            .with_points3d("unvalued_pts", [p2])
+            .with_mesh3d("unvalued_mesh", [p0, p1, p2], [[0, 1, 2]]);
+
+        let parts: Vec<_> = scene.parts().collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].0, "landscape", "replacement keeps original slot");
+        assert_eq!(
+            parts[0].1,
+            &Primitive::Mesh3D {
+                vertices: vec![p0, p1, p2],
+                triangles: vec![[0, 1, 2]],
+                values: vec![0.0, 0.5, 1.0],
+            }
+        );
+        assert_eq!(parts[1].0, "population");
+        assert_eq!(
+            parts[1].1,
+            &Primitive::Points3D {
+                positions: vec![p1, p2],
+                values: vec![2.5, -1.0],
+            }
+        );
+        assert_eq!(
+            parts[2],
+            (
+                "unvalued_pts",
+                &Primitive::Points3D {
+                    positions: vec![p2],
+                    values: vec![],
+                }
+            )
+        );
+        assert_eq!(
+            parts[3],
+            (
+                "unvalued_mesh",
+                &Primitive::Mesh3D {
+                    vertices: vec![p0, p1, p2],
+                    triangles: vec![[0, 1, 2]],
+                    values: vec![],
+                }
+            )
         );
     }
 }

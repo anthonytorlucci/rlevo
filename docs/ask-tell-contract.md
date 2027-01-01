@@ -407,16 +407,18 @@ let summary = Evaluator::new(config).run_trials(
     &["sphere-d8".into()],
     // Called once per trial with the seeds the harness derived for that trial.
     // The first is the one a loop takes: build a new loop from it each time.
-    |_key, seed, _agent_seed| GenerationTrial {
-        probe: EvolutionaryLoop::new(
-            GeneticAlgorithm::new(),
-            GaConfig::default_for(/* pop = */ 64, /* dim = */ 8),
-            FromLandscape::new(Sphere::new(8).expect("dim >= 1")),
-            seed,
-            Device::flex(),
-            GENERATIONS,
+    |_key, seed, _agent_seed| {
+        GenerationTrial::new(
+            EvolutionaryLoop::new(
+                GeneticAlgorithm::new(),
+                GaConfig::default_for(/* pop = */ 64, /* dim = */ 8),
+                FromLandscape::new(Sphere::new(8).expect("dim >= 1")),
+                seed,
+                Device::flex(),
+                GENERATIONS,
+            )
+            .expect("valid config"),
         )
-        .expect("valid config"),
     },
     &mut sink,
 );

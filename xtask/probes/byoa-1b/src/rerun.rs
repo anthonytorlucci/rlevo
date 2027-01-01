@@ -37,16 +37,18 @@ where
     let _summary = Evaluator::new(config).run_trials(
         "byoa-1b",
         &[UNIT_ID.into()],
-        |_key, seed, _agent_seed| GenerationTrial {
-            probe: EvolutionaryLoop::new(
-                strategy,
-                params(),
-                FromLandscape::new(sphere()),
-                seed,
-                Device::flex(),
-                BUDGET,
+        |_key, seed, _agent_seed| {
+            GenerationTrial::new(
+                EvolutionaryLoop::new(
+                    strategy,
+                    params(),
+                    FromLandscape::new(sphere()),
+                    seed,
+                    Device::flex(),
+                    BUDGET,
+                )
+                .expect("valid parameters"),
             )
-            .expect("valid parameters"),
         },
         &mut sink,
     );

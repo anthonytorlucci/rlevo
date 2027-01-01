@@ -43,6 +43,11 @@ name = "rerun_sphere_landscape"
 path = "examples/evolution/rerun_sphere_landscape.rs"
 required-features = ["rerun"]
 
+[[example]]
+name = "rerun_genome_cloud"
+path = "examples/evolution/rerun_genome_cloud.rs"
+required-features = ["rerun"]
+
 # Examples — grids
 [[example]]
 name = "rerun_grids"

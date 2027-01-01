@@ -863,6 +863,18 @@ impl<'a, 'r> TrialPort<'a, 'r> {
         self.spent += started.elapsed();
     }
 
+    /// A scene `draw` builds at `at`, skipped completely when no sink wants
+    /// frames. Drawing and sink delivery time are left out of the wall clock.
+    fn scene(&mut self, at: Boundary, draw: impl FnOnce() -> Scene) {
+        if !self.wants_frames {
+            return;
+        }
+        let started = Instant::now();
+        let scene = draw();
+        lock_sink(self.sink).on_scene(self.info, at, &scene);
+        self.spent += started.elapsed();
+    }
+
     /// A recorder for the trial's frames, when it has a scene and a sink
     /// wants frames.
     fn frames<E>(
@@ -1056,6 +1068,8 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+type GenerationSceneFn<P> = Box<dyn FnMut(&P) -> Scene + Send>;
+
 /// A [`Trial`] that drives a [`GenerationProbe`] to its budget.
 ///
 /// The counterpart to [`EpisodicTrial`] for work that has no episode axis. It
@@ -1106,14 +1120,56 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// multiply cost for no signal, the trap the retired `BenchEnv` path had —
 /// this trial reports no episodes at all and `on_episode` never fires.
 /// Consumers read the `ea/*` or `coea/*` scalars instead.
+/// A trial given a scene ([`with_scene`](Self::with_scene)) also delivers
+/// [`Scene`]s to [`RunSink::on_scene`] at [`Boundary::Generation`] on
+/// generation 1 and every `stride`-th generation thereafter, when a sink
+/// [wants frames](RunSink::wants_frames). When no sink wants frames, the
+/// closure is never called (zero device-to-host transfer), and drawing and
+/// delivery time are excluded from the reported wall clock.
+///
+/// `#[non_exhaustive]`: built with [`GenerationTrial::new`], matching
+/// [`EpisodicTrial`], so a later field is not a breaking change (ADR 0125).
+#[non_exhaustive]
 pub struct GenerationTrial<P> {
     /// The probe under test, already seeded by the suite factory.
     pub probe: P,
+    scene: Option<(GenerationSceneFn<P>, usize)>,
+}
+
+impl<P> GenerationTrial<P> {
+    /// A generation trial driving `probe` to its budget, delivering no scenes.
+    #[must_use]
+    pub fn new(probe: P) -> Self {
+        Self { probe, scene: None }
+    }
+
+    /// Draws the probe as a [`Scene`] on generation 1 and every `stride`-th
+    /// generation thereafter (`(generation - 1).is_multiple_of(stride)`),
+    /// delivering each scene to [`RunSink::on_scene`] when a sink
+    /// [wants frames](RunSink::wants_frames). A `stride` of `0` is clamped
+    /// to `1`.
+    ///
+    /// Drawing is skipped completely (incurring zero device-to-host transfer)
+    /// when no sink wants frames or on unsampled generations. Time spent
+    /// building and delivering scenes is excluded from the trial's reported
+    /// wall clock.
+    #[must_use]
+    pub fn with_scene(
+        mut self,
+        scene: impl FnMut(&P) -> Scene + Send + 'static,
+        stride: usize,
+    ) -> Self {
+        let stride = if stride == 0 { 1 } else { stride };
+        self.scene = Some((Box::new(scene), stride));
+        self
+    }
 }
 
 impl<P> std::fmt::Debug for GenerationTrial<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GenerationTrial").finish_non_exhaustive()
+        f.debug_struct("GenerationTrial")
+            .field("scene_stride", &self.scene.as_ref().map(|(_, s)| *s))
+            .finish_non_exhaustive()
     }
 }
 
@@ -1130,6 +1186,7 @@ where
         let mut summary = TrialSummary::new(info.key, info.env_id.clone(), info.trial_seed);
         let start = Instant::now();
         let mut port = TrialPort::new(sink, info);
+        let mut scene = self.scene;
 
         self.probe.begin();
 
@@ -1139,9 +1196,13 @@ where
         // broken exhaustion check cannot hang the suite.
         while units < cfg.max_generations && self.probe.advance().is_some() {
             units += 1;
-            port.metrics(Boundary::Generation { generation: units }, || {
-                self.probe.emit_metrics()
-            });
+            let at = Boundary::Generation { generation: units };
+            port.metrics(at, || self.probe.emit_metrics());
+            if let Some((draw, stride)) = scene.as_mut()
+                && (units - 1).is_multiple_of(*stride)
+            {
+                port.scene(at, || draw(&self.probe));
+            }
         }
 
         let wall = port.wall_clock(start);
@@ -2411,10 +2472,7 @@ mod tests {
         // count assertion instead of hanging.
         let cfg = generation_cfg(50);
 
-        let report = GenerationTrial {
-            probe: ColludingProbe { remaining: 0 },
-        }
-        .run(&cfg, &info, &lock);
+        let report = GenerationTrial::new(ColludingProbe { remaining: 0 }).run(&cfg, &info, &lock);
 
         assert!(
             (report.scalars[GENERATIONS] - UNITS_F).abs() < f64::EPSILON,
@@ -2503,10 +2561,7 @@ mod tests {
         // assertions instead of hanging.
         let cfg = generation_cfg(50);
 
-        let report = GenerationTrial {
-            probe: SilentProbe { remaining: 0 },
-        }
-        .run(&cfg, &info, &lock);
+        let report = GenerationTrial::new(SilentProbe { remaining: 0 }).run(&cfg, &info, &lock);
 
         let emitted: Vec<&String> = report
             .scalars
@@ -2809,10 +2864,7 @@ mod tests {
             let (mut sink, log) = SpySink::new();
             let dyn_sink: &mut dyn RunSink = &mut sink;
             let lock = Mutex::new(dyn_sink);
-            GenerationTrial {
-                probe: Probe { budget, done: 0 },
-            }
-            .run(&generation_cfg(cap), &info, &lock);
+            GenerationTrial::new(Probe { budget, done: 0 }).run(&generation_cfg(cap), &info, &lock);
 
             let expected: Vec<Event> = (1..=reads)
                 .map(|generation| Event::Metrics(Boundary::Generation { generation }, 1))
@@ -2884,13 +2936,11 @@ mod tests {
         let lock = Mutex::new(dyn_sink);
         let cfg = generation_cfg(max_generations);
         let advances = Rc::new(Cell::new(0));
-        let trial = GenerationTrial {
-            probe: CountingProbe {
-                budget,
-                done: 0,
-                advances: Rc::clone(&advances),
-            },
-        };
+        let trial = GenerationTrial::new(CountingProbe {
+            budget,
+            done: 0,
+            advances: Rc::clone(&advances),
+        });
 
         let (report, events) = capturing(|| trial.run(&cfg, &info, &lock));
         (report, events, advances.get())
@@ -3980,6 +4030,197 @@ mod tests {
                 vec![("ctrl", 0.5), ("shaping", 0.0)],
                 vec![("ctrl", 0.5), ("shaping", -1.0)],
             ]
+        );
+    }
+
+    /// Minimal counting probe used by the `GenerationTrial::with_scene` tests.
+    struct SceneStepProbe {
+        budget: usize,
+        done: usize,
+    }
+
+    impl rlevo_core::evaluation::GenerationProbe for SceneStepProbe {
+        type Metrics = ();
+
+        fn begin(&mut self) {
+            self.done = 0;
+        }
+
+        fn advance(&mut self) -> Option<Self::Metrics> {
+            if self.done == self.budget {
+                return None;
+            }
+            self.done += 1;
+            Some(())
+        }
+    }
+
+    struct SceneSpySink {
+        wants: bool,
+        sleep: std::time::Duration,
+        received: Arc<Mutex<Vec<(Boundary, usize)>>>,
+    }
+
+    impl RunSink for SceneSpySink {
+        fn on_suite_start(&mut self, _: &SuiteInfo) {}
+        fn on_trial_start(&mut self, _: &TrialInfo) {}
+        fn on_episode(&mut self, _: &TrialInfo, _: &EpisodeSummary) {}
+        fn wants_frames(&self) -> bool {
+            self.wants
+        }
+        fn on_scene(&mut self, _: &TrialInfo, at: Boundary, scene: &rlevo_core::render::Scene) {
+            if !self.sleep.is_zero() {
+                std::thread::sleep(self.sleep);
+            }
+            self.received
+                .lock()
+                .unwrap()
+                .push((at, scene.parts().len()));
+        }
+        fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialSummary) {}
+        fn on_suite_end(&mut self, _: &SuiteSummary) {}
+    }
+
+    /// `wants_frames() == false` never invokes the closure; `stride = 3` and
+    /// `stride = 0` (clamped to `1`) sample `(gen - 1).is_multiple_of(stride)`
+    /// with stateful `FnMut` closures.
+    #[test]
+    fn generation_trial_with_scene_gates_and_strides() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use rlevo_core::render::Scene;
+
+        use super::GenerationTrial;
+
+        let info = TrialInfo::new(
+            TrialKey {
+                env_idx: 0,
+                trial_idx: 0,
+            },
+            "gen-scene".into(),
+            0,
+        );
+
+        // 1. `wants_frames() == false`: closure is never invoked.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut quiet = SceneSpySink {
+            wants: false,
+            sleep: Duration::ZERO,
+            received: Arc::clone(&received),
+        };
+        let dyn_sink: &mut dyn RunSink = &mut quiet;
+        let lock = Mutex::new(dyn_sink);
+        let _ = GenerationTrial::new(SceneStepProbe { budget: 5, done: 0 })
+            .with_scene(
+                move |_p| {
+                    calls_ref.fetch_add(1, Ordering::Relaxed);
+                    Scene::new().with_scalar("g", 1.0)
+                },
+                1,
+            )
+            .run(&generation_cfg(10), &info, &lock);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(received.lock().unwrap().is_empty());
+
+        // 2. `stride = 3` over 7 generations fires on gens 1, 4, 7; stateful FnMut works.
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut spy = SceneSpySink {
+            wants: true,
+            sleep: Duration::ZERO,
+            received: Arc::clone(&received),
+        };
+        let dyn_sink: &mut dyn RunSink = &mut spy;
+        let lock = Mutex::new(dyn_sink);
+        let mut stateful_counter = 0usize;
+        let _ = GenerationTrial::new(SceneStepProbe { budget: 7, done: 0 })
+            .with_scene(
+                move |p| {
+                    stateful_counter += 1;
+                    let mut scene = Scene::new();
+                    let val = f64::from(u32::try_from(p.done).expect("small generation count"));
+                    for idx in 0..stateful_counter {
+                        scene = scene.with_scalar(format!("s{idx}"), val);
+                    }
+                    scene
+                },
+                3,
+            )
+            .run(&generation_cfg(10), &info, &lock);
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                (Boundary::Generation { generation: 1 }, 1),
+                (Boundary::Generation { generation: 4 }, 2),
+                (Boundary::Generation { generation: 7 }, 3),
+            ]
+        );
+
+        // 3. `stride = 0` clamps to `1`, firing on every generation 1..=3.
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut spy = SceneSpySink {
+            wants: true,
+            sleep: Duration::ZERO,
+            received: Arc::clone(&received),
+        };
+        let dyn_sink: &mut dyn RunSink = &mut spy;
+        let lock = Mutex::new(dyn_sink);
+        let _ = GenerationTrial::new(SceneStepProbe { budget: 3, done: 0 })
+            .with_scene(|_| Scene::new(), 0)
+            .run(&generation_cfg(10), &info, &lock);
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                (Boundary::Generation { generation: 1 }, 0),
+                (Boundary::Generation { generation: 2 }, 0),
+                (Boundary::Generation { generation: 3 }, 0),
+            ]
+        );
+    }
+
+    /// Scene building and sink delivery time are excluded from `wall_clock_seconds`.
+    #[test]
+    fn generation_trial_with_scene_excludes_wall_clock() {
+        use std::time::Duration;
+
+        use rlevo_core::render::Scene;
+
+        use super::GenerationTrial;
+        use crate::metrics::WALL_CLOCK_SECONDS;
+
+        let info = TrialInfo::new(
+            TrialKey {
+                env_idx: 0,
+                trial_idx: 0,
+            },
+            "gen-scene".into(),
+            0,
+        );
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut slow_spy = SceneSpySink {
+            wants: true,
+            sleep: Duration::from_millis(25),
+            received: Arc::clone(&received),
+        };
+        let dyn_sink: &mut dyn RunSink = &mut slow_spy;
+        let lock = Mutex::new(dyn_sink);
+        let report = GenerationTrial::new(SceneStepProbe { budget: 2, done: 0 })
+            .with_scene(
+                |_| {
+                    std::thread::sleep(Duration::from_millis(25));
+                    Scene::new()
+                },
+                1,
+            )
+            .run(&generation_cfg(10), &info, &lock);
+        // 2 gens × (25ms draw + 25ms sink) = 100ms spent in scene/sink, so
+        // reported wall clock must stay far below 0.08 s.
+        assert!(
+            report.scalars[WALL_CLOCK_SECONDS] < 0.08,
+            "scene/sink time must be excluded from wall_clock_seconds, got {}",
+            report.scalars[WALL_CLOCK_SECONDS]
         );
     }
 }

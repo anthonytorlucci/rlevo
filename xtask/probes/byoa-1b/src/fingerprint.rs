@@ -44,16 +44,18 @@ pub fn run_one(out_dir: &str, base_seed: u64) -> Result<(), String> {
     let _summary = Evaluator::new(config).run_trials(
         "byoa-1b-task",
         &[unit],
-        |_key, seed, _agent_seed| GenerationTrial {
-            probe: EvolutionaryLoop::new(
-                HillClimber,
-                params(),
-                FromLandscape::new(sphere()),
-                seed,
-                Device::flex(),
-                2,
+        |_key, seed, _agent_seed| {
+            GenerationTrial::new(
+                EvolutionaryLoop::new(
+                    HillClimber,
+                    params(),
+                    FromLandscape::new(sphere()),
+                    seed,
+                    Device::flex(),
+                    2,
+                )
+                .expect("valid parameters"),
             )
-            .expect("valid parameters"),
         },
         &mut sink,
     );

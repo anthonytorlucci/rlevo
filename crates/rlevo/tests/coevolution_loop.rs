@@ -130,9 +130,7 @@ fn coevolutionary_loop_runs_through_evaluator() {
     let summary = evaluator.run_trials(
         "predator-prey-coea",
         &["predator-prey-2d".into()],
-        |_key, env_seed, _agent_seed| GenerationTrial {
-            probe: coea_factory(env_seed),
-        },
+        |_key, env_seed, _agent_seed| GenerationTrial::new(coea_factory(env_seed)),
         &mut sink,
     );
 

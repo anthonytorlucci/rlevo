@@ -190,13 +190,28 @@ pub trait RunSink: Send {
         let _ = (trial, frame);
     }
 
-    /// Whether this sink uses [`on_frame`](Self::on_frame). The harness asks
-    /// once as each trial starts; when it is `false`, the trial draws no
-    /// scene and calls no `on_frame`. Defaults to `false`, since drawing an
-    /// environment costs more than reading a metric, so a sink that wants
-    /// frames says so.
+    /// Whether this sink uses [`on_frame`](Self::on_frame) or
+    /// [`on_scene`](Self::on_scene). The harness asks once as each trial
+    /// starts; when it is `false`, episodic trials draw no scene and call no
+    /// `on_frame`, and generation trials draw no scene and call no `on_scene`
+    /// (incurring zero device-to-host transfer). Defaults to `false`, since
+    /// drawing a scene costs more than reading a scalar metric, so a sink
+    /// that wants spatial frames or scenes says so.
     fn wants_frames(&self) -> bool {
         false
+    }
+
+    /// Called with a trial's drawn [`Scene`] at a lifecycle boundary `at`
+    /// (for example [`Boundary::Generation`] in a
+    /// [`GenerationTrial`](crate::evaluator::GenerationTrial) given a
+    /// scene via
+    /// [`GenerationTrial::with_scene`](crate::evaluator::GenerationTrial::with_scene)).
+    ///
+    /// Never called when [`wants_frames`](Self::wants_frames) is `false`.
+    /// Episodic trials deliver per-step frames through
+    /// [`on_frame`](Self::on_frame) instead. The default does nothing.
+    fn on_scene(&mut self, trial: &TrialInfo, at: Boundary, scene: &Scene) {
+        let _ = (trial, at, scene);
     }
 
     /// Called when a trial finishes, with its full accumulated summary.
@@ -269,6 +284,14 @@ impl RunSink for MultiSink {
     /// `true` when any sink wants them.
     fn wants_frames(&self) -> bool {
         self.sinks.iter().any(|r| r.wants_frames())
+    }
+    /// Forwards to the sinks that [want frames](RunSink::wants_frames).
+    fn on_scene(&mut self, trial: &TrialInfo, at: Boundary, scene: &Scene) {
+        for r in &mut self.sinks {
+            if r.wants_frames() {
+                r.on_scene(trial, at, scene);
+            }
+        }
     }
     fn on_trial_end(&mut self, trial: &TrialInfo, summary: &TrialSummary) {
         for r in &mut self.sinks {
@@ -396,6 +419,60 @@ mod tests {
         assert_eq!(*yes_calls.lock().unwrap(), 1);
         assert_eq!(*no_calls.lock().unwrap(), 0);
         assert_eq!(*no_calls_2.lock().unwrap(), 0);
+    }
+
+    /// `MultiSink::on_scene` forwards strictly to sinks where `wants_frames()` is `true`.
+    #[test]
+    fn multi_sink_forwards_scenes_only_to_sinks_that_want_frames() {
+        use super::Boundary;
+        use rlevo_core::render::Scene;
+
+        struct SceneCounter {
+            wants: bool,
+            calls: Arc<Mutex<usize>>,
+        }
+        impl RunSink for SceneCounter {
+            fn on_suite_start(&mut self, _: &SuiteInfo) {}
+            fn on_trial_start(&mut self, _: &TrialInfo) {}
+            fn on_episode(&mut self, _: &TrialInfo, _: &EpisodeSummary) {}
+            fn wants_frames(&self) -> bool {
+                self.wants
+            }
+            fn on_scene(&mut self, _: &TrialInfo, _: Boundary, _: &Scene) {
+                *self.calls.lock().unwrap() += 1;
+            }
+            fn on_trial_end(&mut self, _: &TrialInfo, _: &TrialSummary) {}
+            fn on_suite_end(&mut self, _: &SuiteSummary) {}
+        }
+
+        let make = |wants| {
+            let n = Arc::new(Mutex::new(0));
+            (
+                Box::new(SceneCounter {
+                    wants,
+                    calls: Arc::clone(&n),
+                }) as Box<dyn RunSink>,
+                n,
+            )
+        };
+        let trial = TrialInfo::new(
+            TrialKey {
+                env_idx: 0,
+                trial_idx: 0,
+            },
+            "E".into(),
+            0,
+        );
+        let scene = Scene::new();
+
+        let (yes, yes_calls) = make(true);
+        let (no, no_calls) = make(false);
+        let mut mixed = MultiSink::new(vec![yes, no]);
+        assert!(mixed.wants_frames());
+        mixed.on_scene(&trial, Boundary::Generation { generation: 1 }, &scene);
+
+        assert_eq!(*yes_calls.lock().unwrap(), 1);
+        assert_eq!(*no_calls.lock().unwrap(), 0);
     }
 
     #[test]

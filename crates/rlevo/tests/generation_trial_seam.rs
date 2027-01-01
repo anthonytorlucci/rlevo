@@ -88,9 +88,7 @@ fn generation_trial_runs_through_the_shared_machinery() {
     let summary = Evaluator::new(cfg.clone()).run_trials(
         "sphere-ga",
         &["sphere-d4".into()],
-        |_key, env_seed, _agent_seed| GenerationTrial {
-            probe: evo_loop(env_seed),
-        },
+        |_key, env_seed, _agent_seed| GenerationTrial::new(evo_loop(env_seed)),
         &mut sink,
     );
 
@@ -138,9 +136,7 @@ fn distinct_trial_seeds_give_distinct_runs() {
     let summary = Evaluator::new(cfg).run_trials(
         "sphere-ga",
         &["sphere-d4".into()],
-        |_key, env_seed, _agent_seed| GenerationTrial {
-            probe: evo_loop(env_seed),
-        },
+        |_key, env_seed, _agent_seed| GenerationTrial::new(evo_loop(env_seed)),
         &mut sink,
     );
 
@@ -180,9 +176,7 @@ fn parallel_trials_match_serial_trials() {
         let summary = Evaluator::new(cfg).run_trials(
             "sphere-ga",
             &["sphere-d4".into()],
-            |_key, env_seed, _agent_seed| GenerationTrial {
-                probe: evo_loop(env_seed),
-            },
+            |_key, env_seed, _agent_seed| GenerationTrial::new(evo_loop(env_seed)),
             &mut sink,
         );
         let mut rows: Vec<(usize, Vec<(String, u64)>)> = summary

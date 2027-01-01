@@ -11,7 +11,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rerun::log::ChunkBatcherConfig;
 use rerun::{AsComponents, EntityPath, EntityPathPart, RecordingStream, RecordingStreamBuilder};
-use rlevo_core::render::{Primitive, Rect, Scene, Shape3D};
+use rlevo_core::render::{Point3, Pose3, Primitive, Rect, Scene, Shape3D};
 use rlevo_harness::sink::Frame;
 use rlevo_harness::summary::{EpisodeSummary, Phase};
 
@@ -247,19 +247,111 @@ impl DrawnDim {
     }
 }
 
+/// Persistent static 3-D geometry stored at an entity path.
+///
+/// Compared with bitwise `f32::to_bits` equality so `NaN` values or vertices
+/// still deduplicate cleanly instead of re-logging every generation.
+#[derive(Debug, Clone)]
+enum Static3D {
+    Body(Shape3D),
+    Mesh {
+        vertices: Vec<Point3>,
+        triangles: Vec<[u32; 3]>,
+        values: Vec<f32>,
+    },
+}
+
+fn point3_bits_eq(a: Point3, b: Point3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+}
+
+fn shape3d_bits_eq(a: &Shape3D, b: &Shape3D) -> bool {
+    match (a, b) {
+        (
+            Shape3D::Box {
+                half_extents: ha, ..
+            },
+            Shape3D::Box {
+                half_extents: hb, ..
+            },
+        ) => {
+            ha[0].to_bits() == hb[0].to_bits()
+                && ha[1].to_bits() == hb[1].to_bits()
+                && ha[2].to_bits() == hb[2].to_bits()
+        }
+        (
+            Shape3D::Capsule {
+                a: a0,
+                b: b0,
+                radius: r0,
+                ..
+            },
+            Shape3D::Capsule {
+                a: a1,
+                b: b1,
+                radius: r1,
+                ..
+            },
+        ) => point3_bits_eq(*a0, *a1) && point3_bits_eq(*b0, *b1) && r0.to_bits() == r1.to_bits(),
+        (Shape3D::Sphere { radius: r0, .. }, Shape3D::Sphere { radius: r1, .. }) => {
+            r0.to_bits() == r1.to_bits()
+        }
+        _ => a == b,
+    }
+}
+
+impl Static3D {
+    fn matches_body(&self, shape: &Shape3D) -> bool {
+        matches!(self, Self::Body(prev) if shape3d_bits_eq(prev, shape))
+    }
+
+    fn matches_mesh(&self, vertices: &[Point3], triangles: &[[u32; 3]], values: &[f32]) -> bool {
+        let Self::Mesh {
+            vertices: prev_v,
+            triangles: prev_t,
+            values: prev_val,
+        } = self
+        else {
+            return false;
+        };
+        prev_v.len() == vertices.len()
+            && prev_t == triangles
+            && prev_val.len() == values.len()
+            && prev_v
+                .iter()
+                .zip(vertices)
+                .all(|(&a, &b)| point3_bits_eq(a, b))
+            && prev_val
+                .iter()
+                .zip(values)
+                .all(|(&a, &b)| a.to_bits() == b.to_bits())
+    }
+}
+
+/// What was last logged temporally at an entity path, keeping `Points3D`
+/// zero-allocation because `Points3D` is never deduplicated across frames.
+#[derive(Debug)]
+enum LastPart {
+    TwoD(Primitive),
+    Body3D(Pose3),
+    Points3D,
+}
+
 /// What a trial's frames have drawn so far.
 #[derive(Debug, Default)]
 struct FrameState {
     /// The frames logged: the next one's index on the `frame` timeline.
     count: u64,
-    /// Each part's path and what was last logged there, for the parts the
-    /// last drawn frame had.
-    last: HashMap<EntityPath, Primitive>,
-    /// Persistent record of the static 3-D shape currently stored at each
-    /// entity path. Never cleared on temporal `gone` / `Clear::flat()`, so
-    /// reappearance or cross-variant replacement always knows whether a prior
-    /// static archetype needs `clear_fields()`.
-    static_shapes: HashMap<EntityPath, Shape3D>,
+    /// Each temporal part's path and last logged marker, for the parts the
+    /// last drawn frame had. Static-only `Mesh3D` lives in `static_3d` alone.
+    last: HashMap<EntityPath, LastPart>,
+    /// Persistent record of the static 3-D geometry (`Body3D` shape or `Mesh3D`)
+    /// currently stored at each entity path. Never cleared on temporal `gone` /
+    /// `Clear::flat()`, so reappearance or cross-variant replacement always
+    /// knows whether a prior static archetype needs `clear_fields()`.
+    static_3d: HashMap<EntityPath, Static3D>,
     /// Part names in the order the trial first drew them: a part's place is
     /// its colour.
     order: Vec<String>,
@@ -903,10 +995,85 @@ impl TrialStream {
         }
     }
 
+    /// Logs a boundary [`Scene`] (e.g. from a `GenerationTrial` at
+    /// `Boundary::Generation`) on `times` below the trial's frame root.
+    pub(crate) fn log_boundary_scene(
+        &self,
+        stream: &RecordingStream,
+        times: &[(&'static str, i64)],
+        scene: &Scene,
+    ) {
+        let mut state = self.frames.lock();
+        self.log_scene(stream, &mut state, scene, times);
+    }
+
+    /// Records that a 3-D primitive was drawn, emitting static
+    /// `ViewCoordinates::RIGHT_HAND_Z_UP()` once and warning once on mixed 2-D/3-D.
+    fn record_3d_dim(&self, stream: &RecordingStream, state: &mut FrameState, name: &str) {
+        let (first_3d, is_mixed) = state.dim.record_3d();
+        if first_3d {
+            self.check(stream.log_static(
+                self.frame_root(),
+                &rerun::ViewCoordinates::RIGHT_HAND_Z_UP(),
+            ));
+        }
+        if is_mixed && !state.warned_mixed {
+            state.warned_mixed = true;
+            tracing::warn!(
+                target: "rlevo_rerun",
+                part = name,
+                "trial mixes 2-D and 3-D scene parts; classifying spatial view as 3-D"
+            );
+        }
+    }
+
+    /// Statically clears a replaced [`Static3D`] archetype at `path`.
+    fn clear_static3d(&self, stream: &RecordingStream, path: EntityPath, prev: &Static3D) {
+        match prev {
+            Static3D::Body(shape) => self.check(frame::clear_shape3d(stream, path, shape)),
+            Static3D::Mesh { .. } => {
+                self.check(stream.log_static(path, &rerun::Mesh3D::clear_fields()));
+            }
+        }
+    }
+
+    /// Temporally clears the outgoing archetype fields of a replaced [`LastPart`]
+    /// at `path` so disjoint Rerun components never co-render across kind changes.
+    fn clear_last_part(
+        &self,
+        stream: &RecordingStream,
+        path: EntityPath,
+        prev: &LastPart,
+        times: &[(&'static str, i64)],
+    ) {
+        match prev {
+            LastPart::TwoD(Primitive::Points { .. }) => {
+                self.log_at(stream, path, times, &rerun::Points2D::clear_fields());
+            }
+            LastPart::TwoD(Primitive::LineStrips { .. }) => {
+                self.log_at(stream, path, times, &rerun::LineStrips2D::clear_fields());
+            }
+            LastPart::TwoD(Primitive::Boxes { .. }) => {
+                self.log_at(stream, path, times, &rerun::Boxes2D::clear_fields());
+            }
+            LastPart::TwoD(Primitive::Image { .. }) => {
+                self.log_at(stream, path, times, &rerun::Image::clear_fields());
+            }
+            LastPart::TwoD(_) => {}
+            LastPart::Body3D(_) => {
+                self.log_at(stream, path, times, &rerun::Transform3D::clear_fields());
+            }
+            LastPart::Points3D => {
+                self.log_at(stream, path, times, &rerun::Points3D::clear_fields());
+            }
+        }
+    }
+
     /// Logs a single [`Primitive::Body3D`] part: static geometry on first sight
-    /// or shape change (clearing any prior static archetype on variant change)
-    /// and temporal `Transform3D` whenever the pose changes or the part
-    /// reappears. Returns `true` if drawn and `present` should keep `path`.
+    /// or shape change (clearing any prior static `Mesh3D` or differing
+    /// `Shape3D` variant, plus any prior non-`Body3D` temporal archetype) and
+    /// temporal `Transform3D` whenever the pose changes or the part reappears.
+    /// Returns `true` if drawn and `present` should keep `path`.
     fn log_body3d_part(
         &self,
         stream: &RecordingStream,
@@ -919,7 +1086,10 @@ impl TrialStream {
         let Primitive::Body3D { shape, pose, .. } = part else {
             return false;
         };
-        let shape_unchanged = state.static_shapes.get(path) == Some(shape);
+        let shape_unchanged = state
+            .static_3d
+            .get(path)
+            .is_some_and(|prev| prev.matches_body(shape));
         let drawn_3d = if shape_unchanged {
             None
         } else {
@@ -937,26 +1107,23 @@ impl TrialStream {
             };
             Some(drawn)
         };
-        let (first_3d, is_mixed) = state.dim.record_3d();
-        if first_3d {
-            self.check(stream.log_static(
-                self.frame_root(),
-                &rerun::ViewCoordinates::RIGHT_HAND_Z_UP(),
-            ));
-        }
-        if is_mixed && !state.warned_mixed {
-            state.warned_mixed = true;
-            tracing::warn!(
-                target: "rlevo_rerun",
-                part = name,
-                "trial mixes 2-D and 3-D scene parts; classifying spatial view as 3-D"
-            );
+        self.record_3d_dim(stream, state, name);
+        if let Some(prev_last) = state.last.get(path)
+            && !matches!(prev_last, LastPart::Body3D(_))
+        {
+            self.clear_last_part(stream, path.clone(), prev_last, times);
         }
         if let Some(drawn) = drawn_3d {
-            if let Some(prev_shape) = state.static_shapes.get(path)
-                && std::mem::discriminant(prev_shape) != std::mem::discriminant(shape)
-            {
-                self.check(frame::clear_shape3d(stream, path.clone(), prev_shape));
+            if let Some(prev_static) = state.static_3d.get(path) {
+                let needs_clear = match prev_static {
+                    Static3D::Mesh { .. } => true,
+                    Static3D::Body(prev_shape) => {
+                        std::mem::discriminant(prev_shape) != std::mem::discriminant(shape)
+                    }
+                };
+                if needs_clear {
+                    self.clear_static3d(stream, path.clone(), prev_static);
+                }
             }
             let res = match &drawn {
                 Drawn3D::Boxes(boxes) => stream.log_static(path.clone(), boxes),
@@ -964,29 +1131,118 @@ impl TrialStream {
                 Drawn3D::Ellipsoids(ellipsoids) => stream.log_static(path.clone(), ellipsoids),
             };
             self.check(res);
-            state.static_shapes.insert(path.clone(), shape.clone());
+            state
+                .static_3d
+                .insert(path.clone(), Static3D::Body(shape.clone()));
         }
         let pose_unchanged = matches!(
             state.last.get(path),
-            Some(Primitive::Body3D { pose: prev_pose, .. }) if prev_pose == pose
+            Some(LastPart::Body3D(prev_pose)) if prev_pose == pose
         );
         if !pose_unchanged {
             self.log_at(stream, path.clone(), times, &frame::draw_pose3(*pose));
         }
-        state.last.insert(path.clone(), part.clone());
+        state.last.insert(path.clone(), LastPart::Body3D(*pose));
         true
+    }
+
+    /// Logs a static [`Primitive::Mesh3D`] part once when unchanged (bitwise
+    /// equality so `NaN` values deduplicate cleanly), clearing any prior
+    /// temporal [`LastPart`] or differing [`Static3D::Body`] at `path`. Leaves
+    /// `path` out of `present` because `Mesh3D` has no temporal rows.
+    fn log_mesh3d_part(
+        &self,
+        stream: &RecordingStream,
+        state: &mut FrameState,
+        name: &str,
+        path: &EntityPath,
+        part: &Primitive,
+        times: &[(&'static str, i64)],
+    ) {
+        let Primitive::Mesh3D {
+            vertices,
+            triangles,
+            values,
+            ..
+        } = part
+        else {
+            return;
+        };
+        self.record_3d_dim(stream, state, name);
+        if let Some(prev_last) = state.last.remove(path) {
+            self.clear_last_part(stream, path.clone(), &prev_last, times);
+        }
+        let unchanged = state
+            .static_3d
+            .get(path)
+            .is_some_and(|prev| prev.matches_mesh(vertices, triangles, values));
+        if unchanged {
+            return;
+        }
+        if let Some(prev_static) = state.static_3d.get(path)
+            && matches!(prev_static, Static3D::Body(_))
+        {
+            self.clear_static3d(stream, path.clone(), prev_static);
+        }
+        let fallback = state.colour(name);
+        let mesh = frame::draw_mesh3d(vertices, triangles, values, fallback);
+        self.check(stream.log_static(path.clone(), &mesh));
+        state.static_3d.insert(
+            path.clone(),
+            Static3D::Mesh {
+                vertices: vertices.clone(),
+                triangles: triangles.clone(),
+                values: values.clone(),
+            },
+        );
+    }
+
+    /// Logs a temporal [`Primitive::Points3D`] part on every sampled scene
+    /// (never deduplicated so cursor-relative `VisibleTimeRanges` windows never
+    /// blank converged/stationary populations), clearing any prior `Static3D`
+    /// or non-`Points3D` `LastPart` at `path`.
+    fn log_points3d_part(
+        &self,
+        stream: &RecordingStream,
+        state: &mut FrameState,
+        name: &str,
+        path: &EntityPath,
+        part: &Primitive,
+        times: &[(&'static str, i64)],
+    ) {
+        let Primitive::Points3D {
+            positions, values, ..
+        } = part
+        else {
+            return;
+        };
+        self.record_3d_dim(stream, state, name);
+        if let Some(prev_static) = state.static_3d.remove(path) {
+            self.clear_static3d(stream, path.clone(), &prev_static);
+        }
+        if let Some(prev_last) = state.last.get(path)
+            && !matches!(prev_last, LastPart::Points3D)
+        {
+            self.clear_last_part(stream, path.clone(), prev_last, times);
+        }
+        let fallback = state.colour(name);
+        let points = frame::draw_points3d(positions, values, fallback);
+        self.log_at(stream, path.clone(), times, &points);
+        state.last.insert(path.clone(), LastPart::Points3D);
     }
 
     /// Logs a scene's parts.
     ///
     /// A 2-D part is logged temporally only when it differs from what was last
     /// logged at its path; a 3-D body logs its [`Shape3D`] statically on first
-    /// appearance or shape change (clearing the prior static archetype when
-    /// the variant changes) and its [`Pose3`](rlevo_core::render::Pose3)
-    /// temporally via `Transform3D` when the pose changes. A part absent from
-    /// this frame is cleared temporally via `Clear::flat()` (which clears
-    /// temporal poses while leaving static 3-D shapes in the static store). A
-    /// scalar part is logged as a time series every frame.
+    /// appearance or shape change and its [`Pose3`] temporally via
+    /// `Transform3D` when the pose changes; a 3-D mesh logs statically once
+    /// when unchanged (bitwise equality); a 3-D point cloud logs temporally on
+    /// every sampled scene so cursor-relative `VisibleTimeRanges` trails never
+    /// vanish when stationary. Cross-primitive overwrites clear outgoing static
+    /// and temporal archetypes symmetrically. A temporal part absent from this
+    /// frame is cleared via `Clear::flat()`. A scalar part is logged as a time
+    /// series every frame.
     fn log_scene(
         &self,
         stream: &RecordingStream,
@@ -1022,48 +1278,18 @@ impl TrialStream {
                 }
                 continue;
             }
-            if state.last.get(&path) == Some(part) {
+            if matches!(part, Primitive::Mesh3D { .. }) {
+                self.log_mesh3d_part(stream, state, name, &path, part, times);
+                continue;
+            }
+            if matches!(part, Primitive::Points3D { .. }) {
+                self.log_points3d_part(stream, state, name, &path, part, times);
                 present.insert(path);
                 continue;
             }
-            let Some(drawn) = frame::draw(part, state.colour(name)) else {
-                if !state.warned {
-                    state.warned = true;
-                    tracing::warn!(
-                        target: "rlevo_rerun",
-                        part = name,
-                        "a scene part of a kind this version does not draw is skipped"
-                    );
-                }
-                continue;
-            };
-            if let Some(prev_shape) = state.static_shapes.remove(&path) {
-                self.check(frame::clear_shape3d(stream, path.clone(), &prev_shape));
+            if self.log_twod_part(stream, state, name, &path, part, times) {
+                present.insert(path);
             }
-            if matches!(state.last.get(&path), Some(Primitive::Body3D { .. })) {
-                self.log_at(
-                    stream,
-                    path.clone(),
-                    times,
-                    &rerun::Transform3D::clear_fields(),
-                );
-            }
-            if state.dim.record_2d() && !state.warned_mixed {
-                state.warned_mixed = true;
-                tracing::warn!(
-                    target: "rlevo_rerun",
-                    part = name,
-                    "trial mixes 2-D and 3-D scene parts; classifying spatial view as 3-D"
-                );
-            }
-            match &drawn {
-                Drawn::Points(points) => self.log_at(stream, path.clone(), times, points),
-                Drawn::LineStrips(strips) => self.log_at(stream, path.clone(), times, strips),
-                Drawn::Boxes(boxes) => self.log_at(stream, path.clone(), times, boxes),
-                Drawn::Image(image) => self.log_at(stream, path.clone(), times, image),
-            }
-            state.last.insert(path.clone(), part.clone());
-            present.insert(path);
         }
         let gone: Vec<EntityPath> = state
             .last
@@ -1087,6 +1313,64 @@ impl TrialStream {
                 self.layout_dirty.store(true, Ordering::Release);
             }
         }
+    }
+
+    /// Logs a 2-D `Scene` part, returning `true` if the path stays live in
+    /// `state.last`.
+    fn log_twod_part(
+        &self,
+        stream: &RecordingStream,
+        state: &mut FrameState,
+        name: &str,
+        path: &EntityPath,
+        part: &Primitive,
+        times: &[(&'static str, i64)],
+    ) -> bool {
+        if matches!(state.last.get(path), Some(LastPart::TwoD(prev)) if prev == part) {
+            return true;
+        }
+        let Some(drawn) = frame::draw(part, state.colour(name)) else {
+            if !state.warned {
+                state.warned = true;
+                tracing::warn!(
+                    target: "rlevo_rerun",
+                    part = name,
+                    "a scene part of a kind this version does not draw is skipped"
+                );
+            }
+            return false;
+        };
+        if let Some(prev_static) = state.static_3d.remove(path) {
+            self.clear_static3d(stream, path.clone(), &prev_static);
+        }
+        if let Some(prev_last) = state.last.get(path) {
+            let same_2d_kind = matches!(
+                prev_last,
+                LastPart::TwoD(prev)
+                    if std::mem::discriminant(prev) == std::mem::discriminant(part)
+            );
+            if !same_2d_kind {
+                self.clear_last_part(stream, path.clone(), prev_last, times);
+            }
+        }
+        if state.dim.record_2d() && !state.warned_mixed {
+            state.warned_mixed = true;
+            tracing::warn!(
+                target: "rlevo_rerun",
+                part = name,
+                "trial mixes 2-D and 3-D scene parts; classifying spatial view as 3-D"
+            );
+        }
+        match &drawn {
+            Drawn::Points(points) => self.log_at(stream, path.clone(), times, points),
+            Drawn::LineStrips(strips) => self.log_at(stream, path.clone(), times, strips),
+            Drawn::Boxes(boxes) => self.log_at(stream, path.clone(), times, boxes),
+            Drawn::Image(image) => self.log_at(stream, path.clone(), times, image),
+        }
+        state
+            .last
+            .insert(path.clone(), LastPart::TwoD(part.clone()));
+        true
     }
 
     /// The trial's frame root, `/env/<env name>/<label>/<trial idx>`.

@@ -77,17 +77,34 @@
 //!   statically at `/env/<environment>/<run label>/<trial>`, solid-fill
 //!   `Boxes3D`/`Capsules3D`/`Ellipsoids3D` geometry statically once per shape
 //!   (clearing the prior static archetype on cross-variant replacement), and
-//!   per-frame world poses temporally via `Transform3D`. Semantic part names
+//!   per-frame world poses temporally via `Transform3D`. 3-D triangle meshes
+//!   ([`Primitive::Mesh3D`](rlevo_core::render::Primitive::Mesh3D), ADR 0125)
+//!   log statically once when unchanged (bitwise equality) with area-weighted
+//!   vertex normals and Viridis scalar vertex colormapping; 3-D point clouds
+//!   ([`Primitive::Points3D`](rlevo_core::render::Primitive::Points3D),
+//!   ADR 0125) log temporally on every sampled scene (with screen-space UI
+//!   radii and Plasma scalar colormapping) so cursor-relative
+//!   `VisibleTimeRanges` generation trails never vanish when a population
+//!   converges. Semantic part names
 //!   (matched on the final non-empty segment) get fixed cues — hazards red,
 //!   goals green, floors/tracks/ice light grey, walls dark slate, actors
 //!   (`agent`, `cart`, `torso`, `segment0`, ...) blue — and all other parts
 //!   fall back to the remaining Tableau-10 hues first, so a scene names kinds
 //!   as parts (`tiles/wall`, `tiles/lava`, `cart`, `pole`) and sets no colour;
 //! - a 2-D part only when it differs from what was last logged at its path,
-//!   and a 3-D pose only when it changes, so static layouts cost one row. A
-//!   part the last scene had and this one has not is cleared temporally via
-//!   `Clear::flat()` at that frame (note that temporal clears do not remove
-//!   static 3-D geometry chunks from the static store);
+//!   a 3-D pose only when it changes, and a 3-D mesh only when it changes, so
+//!   static layouts cost one row. A temporal part the last scene had and this
+//!   one has not is cleared temporally via `Clear::flat()` at that frame (note
+//!   that temporal clears do not remove static 3-D geometry chunks from the
+//!   static store, so a `GenerationTrial::with_scene` `FnMut` closure targeting
+//!   `RerunSink` may emit an unchanged `Mesh3D` only on generation 1 to avoid
+//!   per-generation buffer copies — whereas a stateless snapshot sink expects
+//!   every scene to be self-contained);
+//! - for generation trials given a scene
+//!   ([`GenerationTrial::with_scene`](rlevo_harness::evaluator::GenerationTrial::with_scene)),
+//!   [`RunSink::on_scene`](rlevo_harness::sink::RunSink::on_scene) logs the
+//!   scene below `/env/<environment>/<run label>/<trial>/<part>` on the
+//!   `generation` timeline;
 //! - the step's reward as the metric `env/reward`, each reward component as
 //!   `env/reward_component/<key>`, and each of the scene's scalar parts as
 //!   `env/<name>`, a series per named value. They are series like any other
@@ -118,12 +135,14 @@
 //! for another environment's metric. Each non-empty environment lays out its
 //! views in a structured container:
 //!
-//! - When an environment drew frames, a `Horizontal` split (`40% / 60%`)
-//!   places its spatial view(s) (`2D` with optional `VisualBounds2D`, or `3D`
-//!   with a visible `z = 0` `LineGrid3D` on `Plane3D::XY` and optional
-//!   `EyeControls3D::with_tracking_entity` when the scene names a
-//!   `camera_target`) on the left and its metrics on the right (or a `Grid`
-//!   named for the environment if no metric or summary pane is present).
+//! - When an environment drew frames or generation scenes, a `Horizontal`
+//!   split (`40% / 60%`) places its spatial view(s) (`2D` with optional
+//!   `VisualBounds2D`, or `3D` with a visible `z = 0` `LineGrid3D` on
+//!   `Plane3D::XY`, optional `EyeControls3D::with_tracking_entity` when the
+//!   scene names a `camera_target`, and—for generation runs—a 10-generation
+//!   cursor-relative `VisibleTimeRanges` ghost trail on `generation`) on the
+//!   left and its metrics on the right (or a `Grid` named for the environment
+//!   if no metric or summary pane is present).
 //! - Metrics are grouped into non-empty `Tabs` (unwrapped to a `Grid` when
 //!   only one tab is non-empty): **Overview** (episode return and length for
 //!   episodic runs; `ea/{best_fitness,best_fitness_ever,mean_fitness,worst_fitness}`

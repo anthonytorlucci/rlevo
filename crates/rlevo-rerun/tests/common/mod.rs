@@ -176,6 +176,10 @@ pub struct View {
     /// The tracked entity path on `<view>/EyeControls3D`
     /// (`EyeControls3D:tracking_entity`), if set.
     pub tracking_entity: Option<String>,
+    /// The cursor-relative or absolute visible time ranges on
+    /// `<view>/VisibleTimeRanges` (`VisibleTimeRanges:ranges`), as
+    /// `(timeline_name, range)`.
+    pub visible_time_ranges: Vec<(String, rerun::external::re_types_core::encodings::TimeRange)>,
 }
 
 /// A container of a blueprint: its entity (`/container/<id>`), kind
@@ -340,6 +344,27 @@ fn tracking_entity(store: &ChunkStore, view: &EntityPath) -> Option<String> {
         .next()
 }
 
+/// Reads `<view>/VisibleTimeRanges:ranges`, if logged.
+fn visible_time_ranges(
+    store: &ChunkStore,
+    view: &EntityPath,
+) -> Vec<(String, rerun::external::re_types_core::encodings::TimeRange)> {
+    let entity = view.join(&EntityPath::from("VisibleTimeRanges"));
+    store
+        .iter_physical_chunks()
+        .filter(|chunk| *chunk.entity_path() == entity)
+        .flat_map(|chunk| {
+            chunk
+                .iter_component::<rerun::blueprint::components::VisibleTimeRange>(
+                    "VisibleTimeRanges:ranges".into(),
+                )
+                .flat_map(|ranges| ranges.to_vec())
+                .collect::<Vec<_>>()
+        })
+        .map(|range| (range.0.timeline.to_string(), range.0.range))
+        .collect()
+}
+
 /// Reads a single `PanelState` component on a panel entity.
 fn panel_state(
     store: &ChunkStore,
@@ -462,6 +487,7 @@ pub fn read_blueprint(path: &Path) -> Layout {
                 line_grid_visible,
                 line_grid_plane,
                 tracking_entity: tracking_entity(&store, e),
+                visible_time_ranges: visible_time_ranges(&store, e),
             }
         })
         .collect();
@@ -1005,5 +1031,141 @@ pub fn transform_quaternions(rec: &Recorded, entity: &EntityPath) -> Vec<(i64, [
         }
     }
     rows.sort_by_key(|row| row.0);
+    rows
+}
+
+/// One temporal `Points3D` row read back from `timeline`.
+#[derive(Debug, Clone)]
+pub struct Points3DRow {
+    pub time: i64,
+    pub positions: Vec<[f32; 3]>,
+    pub colors: Vec<[u8; 4]>,
+    pub radii: Vec<rerun::components::Radius>,
+}
+
+/// Reads all temporal `Points3D` rows for `entity` on `timeline`, sorted by time.
+pub fn points3d_rows(rec: &Recorded, entity: &EntityPath, timeline: &str) -> Vec<Points3DRow> {
+    let tl = TimelineName::try_new(timeline).expect("a timeline name");
+    let pos_comp = rerun::Points3D::descriptor_positions().component;
+    let col_comp = rerun::Points3D::descriptor_colors().component;
+    let rad_comp = rerun::Points3D::descriptor_radii().component;
+
+    let mut by_time: std::collections::BTreeMap<i64, Points3DRow> =
+        std::collections::BTreeMap::new();
+    for chunk in rec.store.iter_physical_chunks() {
+        if chunk.entity_path() != entity || chunk.is_static() {
+            continue;
+        }
+        for ((time, _), vals) in chunk
+            .iter_component_indices(tl, pos_comp)
+            .zip(chunk.iter_component::<rerun::components::Position3D>(pos_comp))
+        {
+            let entry = by_time.entry(time.as_i64()).or_insert_with(|| Points3DRow {
+                time: time.as_i64(),
+                positions: Vec::new(),
+                colors: Vec::new(),
+                radii: Vec::new(),
+            });
+            entry.positions = vals.iter().map(|p| [p.x(), p.y(), p.z()]).collect();
+        }
+        for ((time, _), vals) in chunk
+            .iter_component_indices(tl, col_comp)
+            .zip(chunk.iter_component::<rerun::components::Color>(col_comp))
+        {
+            let entry = by_time.entry(time.as_i64()).or_insert_with(|| Points3DRow {
+                time: time.as_i64(),
+                positions: Vec::new(),
+                colors: Vec::new(),
+                radii: Vec::new(),
+            });
+            entry.colors = vals.iter().map(|c| c.to_array()).collect();
+        }
+        for ((time, _), vals) in chunk
+            .iter_component_indices(tl, rad_comp)
+            .zip(chunk.iter_component::<rerun::components::Radius>(rad_comp))
+        {
+            let entry = by_time.entry(time.as_i64()).or_insert_with(|| Points3DRow {
+                time: time.as_i64(),
+                positions: Vec::new(),
+                colors: Vec::new(),
+                radii: Vec::new(),
+            });
+            entry.radii = vals.to_vec();
+        }
+    }
+    by_time.into_values().collect()
+}
+
+/// Decoded static `Mesh3D` components at an entity (latest static row in `ChunkStore`).
+#[derive(Debug, Clone)]
+pub struct StaticMesh3DData {
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub colors: Vec<[u8; 4]>,
+    pub temporal_chunks: usize,
+}
+
+/// Reads the static `Mesh3D` components for `entity` from `ChunkStore`.
+pub fn static_mesh3d(rec: &Recorded, entity: &EntityPath) -> Option<StaticMesh3DData> {
+    let (verts, temporal_chunks) = static_components::<rerun::components::Position3D>(
+        rec,
+        entity,
+        rerun::Mesh3D::descriptor_vertex_positions().component,
+    );
+    let last_verts = verts.last()?;
+    let (tris, _) = static_components::<rerun::components::TriangleIndices>(
+        rec,
+        entity,
+        rerun::Mesh3D::descriptor_triangle_indices().component,
+    );
+    let (norms, _) = static_components::<rerun::components::Vector3D>(
+        rec,
+        entity,
+        rerun::Mesh3D::descriptor_vertex_normals().component,
+    );
+    let (cols, _) = static_components::<rerun::components::Color>(
+        rec,
+        entity,
+        rerun::Mesh3D::descriptor_vertex_colors().component,
+    );
+    Some(StaticMesh3DData {
+        vertices: last_verts.iter().map(|v| [v.x(), v.y(), v.z()]).collect(),
+        triangles: tris
+            .last()
+            .map(|t| t.iter().map(|idx| idx.0.0).collect())
+            .unwrap_or_default(),
+        normals: norms
+            .last()
+            .map(|ns| ns.iter().map(|n| [n.x(), n.y(), n.z()]).collect())
+            .unwrap_or_default(),
+        colors: cols
+            .last()
+            .map(|cs| cs.iter().map(|c| c.to_array()).collect())
+            .unwrap_or_default(),
+        temporal_chunks,
+    })
+}
+
+/// Counts raw static `Mesh3D:vertex_positions` **rows** written on the `.rrd`
+/// wire stream for `entity`, bypassing both `ChunkStore::insert_chunk`'s
+/// static-chunk overwrite and `ChunkBatcher`'s multi-row static batching.
+pub fn static_mesh3d_wire_rows(path: &Path, entity: &EntityPath) -> usize {
+    use rerun::external::re_log_encoding::Decoder;
+    use rerun::external::re_log_msg::LogMsg;
+
+    let file = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let comp = rerun::Mesh3D::descriptor_vertex_positions().component;
+    let mut rows = 0usize;
+    for msg in Decoder::decode_eager(std::io::BufReader::new(file)).expect("readable .rrd stream") {
+        if let LogMsg::ArrowMsg(_, arrow_msg) = msg.expect("readable log msg") {
+            let chunk = rerun::log::Chunk::from_arrow_msg(&arrow_msg).expect("valid chunk");
+            if chunk.is_static() && chunk.entity_path() == entity {
+                rows += chunk
+                    .iter_component::<rerun::components::Position3D>(comp)
+                    .count();
+            }
+        }
+    }
     rows
 }

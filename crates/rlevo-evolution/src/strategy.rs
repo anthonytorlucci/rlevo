@@ -869,6 +869,8 @@ where
     generation: usize,
     max_generations: usize,
     latest_metrics: Option<StrategyMetrics>,
+    latest_population: Option<S::Genome>,
+    latest_fitness: Option<Tensor<1>>,
 }
 
 impl<S, F> Debug for EvolutionaryLoop<S, F>
@@ -937,6 +939,8 @@ where
             generation: 0,
             max_generations,
             latest_metrics: None,
+            latest_population: None,
+            latest_fitness: None,
         })
     }
 
@@ -977,6 +981,8 @@ where
         self.state = None;
         self.generation = 0;
         self.latest_metrics = None;
+        self.latest_population = None;
+        self.latest_fitness = None;
         self
     }
 
@@ -984,6 +990,29 @@ where
     #[must_use]
     pub fn latest_metrics(&self) -> Option<&StrategyMetrics> {
         self.latest_metrics.as_ref()
+    }
+
+    /// The population evaluated in the most recent generation, if any.
+    ///
+    /// Returns `None` before the first [`step`](Self::step) or immediately
+    /// after [`reset`](Self::reset) / [`with_initial_state`](Self::with_initial_state).
+    /// For Burn tensor-genome strategies this is a device-resident handle
+    /// retained with an `$O(1)$` clone (zero device-to-host transfer unless a
+    /// scene builder reads it on a sampled generation).
+    #[must_use]
+    pub fn latest_population(&self) -> Option<&S::Genome> {
+        self.latest_population.as_ref()
+    }
+
+    /// The per-member fitness vector evaluated in the most recent generation,
+    /// in the objective's **natural declared sense** (matching
+    /// [`latest_metrics`](Self::latest_metrics)), if any.
+    ///
+    /// Returns `None` before the first [`step`](Self::step) or immediately
+    /// after [`reset`](Self::reset) / [`with_initial_state`](Self::with_initial_state).
+    #[must_use]
+    pub fn latest_fitness(&self) -> Option<&Tensor<1>> {
+        self.latest_fitness.as_ref()
     }
 
     /// Generation counter — number of completed `tell` calls.
@@ -1073,6 +1102,8 @@ where
         self.rng = StdRng::seed_from_u64(self.seed);
         self.generation = 0;
         self.latest_metrics = None;
+        self.latest_population = None;
+        self.latest_fitness = None;
         self.state = Some(match &self.initial_state {
             Some(initial) => initial.clone(),
             None => self
@@ -1112,6 +1143,12 @@ where
         // fitness fn, so the ctor and the adapter can never disagree).
         let sense = self.fitness_fn.sense();
         let fitness_natural = self.fitness_fn.evaluate_batch(&population, &self.device);
+        // Retain handles to the evaluated population and natural-sense fitness
+        // for external inspection (diagnostics, observers, or opt-in scene
+        // closures; ADR 0125). For Burn tensors this is an `$O(1)$`
+        // reference-counted clone with zero device-to-host transfer.
+        let latest_pop = population.clone();
+        let latest_fit = fitness_natural.clone();
         // Canonicalise into the engine's maximise-native space: a `Minimize`
         // objective is negated (one device op), a `Maximize` one passes through.
         let fitness_canon = match sense {
@@ -1153,6 +1190,8 @@ where
             "evolution generation",
         );
         self.latest_metrics = Some(metrics);
+        self.latest_population = Some(latest_pop);
+        self.latest_fitness = Some(latest_fit);
     }
 }
 
@@ -2114,5 +2153,76 @@ mod tests {
         assert_eq!(shift_mean_zoh(&[], 0), None);
         assert_eq!(shift_mean_zoh(&[1.0, f32::NAN, 3.0], 1), None);
         assert_eq!(shift_mean_zoh(&[1.0, f32::INFINITY, 3.0], 0), None);
+    }
+
+    #[test]
+    fn latest_population_and_fitness_track_natural_sense_and_clear_on_reset() {
+        struct MinCost;
+        impl BatchFitnessFn<Tensor<2>> for MinCost {
+            fn evaluate_batch(&mut self, population: &Tensor<2>, device: &Device) -> Tensor<1> {
+                let n = population.dims()[0];
+                let values: Vec<f32> = (0..n)
+                    .map(|i| f32::from(u16::try_from(i).expect("small pop")) + 1.5)
+                    .collect();
+                Tensor::<1>::from_data(TensorData::new(values, [n]), device)
+            }
+
+            fn sense(&self) -> ObjectiveSense {
+                ObjectiveSense::Minimize
+            }
+        }
+
+        let device = Device::flex();
+        let params = Params {
+            pop_size: 4,
+            dim: 3,
+        };
+
+        // Maximize objective.
+        let mut max_loop =
+            EvolutionaryLoop::new(Constant, params.clone(), FortyTwo, 0, device.clone(), 3)
+                .expect("valid params");
+        assert!(max_loop.latest_population().is_none());
+        assert!(max_loop.latest_fitness().is_none());
+        max_loop.reset();
+        assert!(max_loop.latest_population().is_none());
+        assert!(max_loop.latest_fitness().is_none());
+        max_loop.step();
+        assert_eq!(
+            max_loop.latest_population().expect("population").dims(),
+            [4, 3]
+        );
+        let max_fit = max_loop
+            .latest_fitness()
+            .expect("fitness")
+            .clone()
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("f32 fitness");
+        assert_eq!(max_fit, vec![42.0; 4]);
+        max_loop.reset();
+        assert!(max_loop.latest_population().is_none());
+        assert!(max_loop.latest_fitness().is_none());
+
+        // Minimize objective retains natural positive costs (not negated canonical values).
+        let mut min_loop =
+            EvolutionaryLoop::new(Constant, params, MinCost, 0, device, 3).expect("valid params");
+        min_loop.reset();
+        min_loop.step();
+        let min_fit = min_loop
+            .latest_fitness()
+            .expect("fitness")
+            .clone()
+            .into_data()
+            .try_into_vec::<f32>()
+            .expect("f32 fitness");
+        assert_eq!(min_fit, vec![1.5, 2.5, 3.5, 4.5]);
+
+        let min_loop = min_loop.with_initial_state(State {
+            generation: 0,
+            best: f32::NEG_INFINITY,
+        });
+        assert!(min_loop.latest_population().is_none());
+        assert!(min_loop.latest_fitness().is_none());
     }
 }

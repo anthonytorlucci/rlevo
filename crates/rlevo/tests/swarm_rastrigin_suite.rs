@@ -85,9 +85,7 @@ where
     let summary = evaluator.run_trials(
         suite_name,
         &[env_name.into()],
-        |_key, env_seed, _agent_seed| GenerationTrial {
-            probe: factory(env_seed),
-        },
+        |_key, env_seed, _agent_seed| GenerationTrial::new(factory(env_seed)),
         &mut sink,
     );
     let bests: Vec<f64> = summary

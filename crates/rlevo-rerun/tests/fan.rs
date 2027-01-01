@@ -259,26 +259,28 @@ fn a_real_generation_run_draws_its_fans() {
     let report = Evaluator::new(cfg).run_trials(
         "fan",
         &["sphere".into()],
-        |_key, seed, _agent| GenerationTrial {
-            probe: EvolutionaryLoop::new(
-                GeneticAlgorithm::new(),
-                GaConfig {
-                    pop_size: 16,
-                    genome_dim: 4,
-                    bounds: Bounds::new(-5.0, 5.0),
-                    mutation_sigma: NonNegativeRate::new(0.3),
-                    selection: GaSelection::Tournament { size: 2 },
-                    crossover: GaCrossover::BlxAlpha {
-                        alpha: NonNegativeRate::new(0.5),
+        |_key, seed, _agent| {
+            GenerationTrial::new(
+                EvolutionaryLoop::new(
+                    GeneticAlgorithm::new(),
+                    GaConfig {
+                        pop_size: 16,
+                        genome_dim: 4,
+                        bounds: Bounds::new(-5.0, 5.0),
+                        mutation_sigma: NonNegativeRate::new(0.3),
+                        selection: GaSelection::Tournament { size: 2 },
+                        crossover: GaCrossover::BlxAlpha {
+                            alpha: NonNegativeRate::new(0.5),
+                        },
+                        replacement: GaReplacement::Elitist { elitism_k: 1 },
                     },
-                    replacement: GaReplacement::Elitist { elitism_k: 1 },
-                },
-                FromLandscape::new(sphere()),
-                seed,
-                Device::flex(),
-                6,
+                    FromLandscape::new(sphere()),
+                    seed,
+                    Device::flex(),
+                    6,
+                )
+                .expect("valid parameters"),
             )
-            .expect("valid parameters"),
         },
         &mut sink,
     );
@@ -672,10 +674,10 @@ fn a_real_coevolution_run_records_coea_metrics() {
                 params_a: ga(),
                 params_b: ga(),
             };
-            GenerationTrial {
-                probe: CoEvolutionaryLoop::new(algo, params, seed, Device::flex(), 4)
+            GenerationTrial::new(
+                CoEvolutionaryLoop::new(algo, params, seed, Device::flex(), 4)
                     .expect("valid params"),
-            }
+            )
         },
         &mut sink,
     );

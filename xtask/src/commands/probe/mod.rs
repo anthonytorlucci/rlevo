@@ -177,10 +177,6 @@ struct ContractFile {
     file: &'static str,
 }
 
-/// What a green BYOE-2 walk does not yet show.
-const BYOE2_NOTE: &str = "BYOE-2 step 7 streams the generation run and population fan to Rerun; \
-                          drawing the 2-D landscape as a 3-D heightfield Scene is not walked yet";
-
 /// What a green template walk does not yet show.
 const TEMPLATE_NOTE: &str = "the seam is rendered by xtask, not by cargo-generate itself, and its \
                              table is printed, not checked: the release checklist runs cargo \
@@ -225,7 +221,7 @@ const PROBES: &[Probe] = &[
             walk: &walk::BYOE2,
             contract: Some("src/well_siting.rs"),
         },
-        note: Some(BYOE2_NOTE),
+        note: None,
     },
     // An algorithm author: a learner of their own, trained and measured
     // through the harness on a shipped environment, against a random agent.
