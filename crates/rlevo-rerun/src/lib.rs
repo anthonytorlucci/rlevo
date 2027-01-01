@@ -96,7 +96,10 @@
 //!   static layouts cost one row. A temporal part the last scene had and this
 //!   one has not is cleared temporally via `Clear::flat()` at that frame (note
 //!   that temporal clears do not remove static 3-D geometry chunks from the
-//!   static store);
+//!   static store, so a `GenerationTrial::with_scene` `FnMut` closure targeting
+//!   `RerunSink` may emit an unchanged `Mesh3D` only on generation 1 to avoid
+//!   per-generation buffer copies — whereas a stateless snapshot sink expects
+//!   every scene to be self-contained);
 //! - for generation trials given a scene
 //!   ([`GenerationTrial::with_scene`](rlevo_harness::evaluator::GenerationTrial::with_scene)),
 //!   [`RunSink::on_scene`](rlevo_harness::sink::RunSink::on_scene) logs the

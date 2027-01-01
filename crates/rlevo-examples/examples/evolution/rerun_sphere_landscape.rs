@@ -123,6 +123,16 @@ impl SphereHeightfield {
         }
     }
 
+    /// Builds a generation [`Scene`], including the static `"landscape"`
+    /// `Mesh3D` only when `include_mesh` is `true`.
+    ///
+    /// `RerunSink` stores `Mesh3D` in Rerun's static store and does not clear
+    /// it when omitted on later scenes, so emitting the mesh once avoids
+    /// copying the `$O(\text{res}^2)$` vertex/triangle buffers every
+    /// generation. Note that this relies on stateful static-part retention:
+    /// a stateless snapshot sink that renders each [`Scene`] in isolation
+    /// would only see `"landscape"` on generation 1 and would need
+    /// `include_mesh = true` on every boundary.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "normalized z height narrows to f32 for Point3"
@@ -130,12 +140,17 @@ impl SphereHeightfield {
     fn build_scene(
         &self,
         evo_loop: &EvolutionaryLoop<GeneticAlgorithm, FromLandscape<Sphere>>,
+        include_mesh: bool,
     ) -> Scene {
-        let scene = Scene::new().with_valued_mesh3d(
-            "landscape",
-            self.vertices.iter().copied(),
-            self.triangles.iter().copied(),
-        );
+        let scene = if include_mesh {
+            Scene::new().with_valued_mesh3d(
+                "landscape",
+                self.vertices.iter().copied(),
+                self.triangles.iter().copied(),
+            )
+        } else {
+            Scene::new()
+        };
         let (Some(pop), Some(fit)) = (evo_loop.latest_population(), evo_loop.latest_fitness())
         else {
             return scene;
@@ -212,7 +227,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let trial = GenerationTrial::new(evo_loop);
             if key.trial_idx == 0 {
                 let surface = Arc::clone(&heightfield);
-                trial.with_scene(move |l| surface.build_scene(l), 1)
+                let mut sent_mesh = false;
+                trial.with_scene(
+                    move |l| {
+                        let include_mesh = !std::mem::replace(&mut sent_mesh, true);
+                        surface.build_scene(l, include_mesh)
+                    },
+                    1,
+                )
             } else {
                 trial
             }
