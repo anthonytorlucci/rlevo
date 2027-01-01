@@ -35,7 +35,7 @@ green.
 | 5 | `build-loop` | `src/strategy.rs` builds (feature `strategy`): the shipped `(4+12)` evolution strategy in an `EvolutionaryLoop` over the wrapped landscape, with the device named through `rlevo::burn`. `EvolutionaryLoop::new` accepts its parameters | yes |
 | 6 | `run-trials` | `src/harness.rs` builds (feature `harness`). `Evaluator::run_trials`, with a `GenerationTrial` per trial, runs twice from one `base_seed`, with budgets of 1 and 30 generations. Each run returns 2 trials, none errored, with no episodes and `generations` equal to the budget. Per trial, `ea/best_fitness_ever` is finite, strictly lower after 30 generations than after one, and not below the surface's minimum | yes |
 | 7 | `stream-rerun` | `src/rerun.rs` builds (feature `rerun`). `MultiSink` (`JsonSink` + `RerunSink`) writes JSON and `.rrd` files under `rlevo-generation:well-siting` with verified provenance, `ea/best_fitness`, and the 5-member `ea/fitness/*` population fan across all 30 generations | yes |
-| 8 | `landscape-scene` | Trial 0 attaches `LandscapeScene::new(&WellSiting, Bounds::new(-5.12, 5.12), Bounds::new(-5.12, 5.12))` via `GenerationTrial::with_scene`; `tests/verify.rs` reads back static `ViewCoordinates::RIGHT_HAND_Z_UP`, a single wire-level static Viridis `Mesh3D` heightfield, 30 temporal `Points3D` population rows on `generation`, and the `.rbl` `3D` view with `VisibleTimeRanges` | yes |
+| 8 | `landscape-scene` | Trial 0 attaches a 3-D `Mesh3D` heightfield + `Points3D` population `Scene` over `Bounds::new(-5.12, 5.12)` built directly via `rlevo::core::render::Scene` and `GenerationTrial::with_scene`; `tests/verify.rs` reads back static `ViewCoordinates::RIGHT_HAND_Z_UP`, a single wire-level static Viridis `Mesh3D` heightfield, 30 temporal `Points3D` population rows on `generation`, and the `.rbl` `3D` view with `VisibleTimeRanges` | yes |
 
 `xtask` checks steps 1, 2 and 3, which a `cargo` invocation can observe.
 The probe binary runs steps 4, 5 and 6 (and writes the Rerun artifacts for
@@ -82,7 +82,7 @@ alone, and leaves the direction to the trait's default.
 | `src/engine.rs` | the adapter and its check, step 4, behind the `engine` feature |
 | `src/strategy.rs` | the loop, step 5, behind the `strategy` feature |
 | `src/harness.rs` | the two suite runs and their checks, step 6, behind the `harness` feature |
-| `src/rerun.rs` | the `MultiSink` (`JsonSink` + `RerunSink`) + `LandscapeScene` run, steps 7–8, behind the `rerun` feature |
+| `src/rerun.rs` | the `MultiSink` (`JsonSink` + `RerunSink`) + 3-D heightfield `Scene` run, steps 7–8, behind the `rerun` feature |
 | `tests/verify.rs` | on-disk read-back checks for JSON, `.rrd` series/fan/mesh/points, and `.rbl` 3-D view + `VisibleTimeRanges` (steps 7–8) |
 | `src/main.rs` | the binary: the `PROBE-STEP` lines |
 

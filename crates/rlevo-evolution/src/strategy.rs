@@ -1144,9 +1144,9 @@ where
         let sense = self.fitness_fn.sense();
         let fitness_natural = self.fitness_fn.evaluate_batch(&population, &self.device);
         // Retain handles to the evaluated population and natural-sense fitness
-        // for opt-in scene builders (`LandscapeScene`, `GenomeCloudScene`,
-        // ADR 0125). For Burn tensors this is an `$O(1)$` reference-counted
-        // clone with zero device-to-host transfer.
+        // for external inspection (diagnostics, observers, or opt-in scene
+        // closures; ADR 0125). For Burn tensors this is an `$O(1)$`
+        // reference-counted clone with zero device-to-host transfer.
         let latest_pop = population.clone();
         let latest_fit = fitness_natural.clone();
         // Canonicalise into the engine's maximise-native space: a `Minimize`

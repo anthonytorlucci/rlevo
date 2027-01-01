@@ -64,12 +64,13 @@ collapsed by default. 2-D scene parts render in deterministic draw order
 and solid-fill `Boxes3D` / `Capsules3D` / `Ellipsoids3D` statically with
 per-frame `Transform3D` poses inside a `3D` view carrying a `z = 0`
 `LineGrid3D` and optional `EyeControls3D` camera tracking; both use semantic
-part-name colours (falling back to non-colliding Tableau-10 hues). Generation
-trials that attach `GenerationTrial::with_scene` (e.g., `LandscapeScene` or
-`GenomeCloudScene`, ADR 0125) log `Mesh3D` heightfields statically once in
-Viridis and `Points3D` population clouds temporally on `"generation"` in
-Plasma, with a 10-generation cursor-relative `VisibleTimeRanges` ghost trail
-(`-10..=0`) scoped to generation `3D` views only.
+part-name colours (falling back to non-colliding Tableau-10 hues). Generation trials that attach `GenerationTrial::with_scene` (building
+`Mesh3D` heightfields and/or `Points3D` population clouds via
+`rlevo_core::render::Scene` — see `rerun_sphere_landscape` and
+`rerun_genome_cloud`, ADR 0125) log `Mesh3D` surfaces statically once in
+Viridis and `Points3D` clouds temporally on `"generation"` in Plasma, with a
+10-generation cursor-relative `VisibleTimeRanges` ghost trail (`-10..=0`)
+scoped to generation `3D` views only.
 One sink records run after run, each in its own directory.
 `viewer_instructions` names the viewer version that wrote the files and the
 command that opens them. With a blueprint, that command routes the files and

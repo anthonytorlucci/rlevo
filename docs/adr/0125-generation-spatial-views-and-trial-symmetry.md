@@ -83,10 +83,12 @@ Authorize `#[non_exhaustive]` on `GenerationTrial<P>` (under `docs/rules.md`
 - `RunSink` gains a defaulted method `on_scene(&mut self, trial: &TrialInfo, at: Boundary, scene: &Scene)`, gated by `wants_frames()` and forwarded by
   `MultiSink` strictly to sinks where `wants_frames() == true`.
 
-### 3. `EvolutionaryLoop` Readout & Rerun-Free Scene Builders in `rlevo-evolution`
+### 3. `EvolutionaryLoop` Readout Only (No Scene Builders in `rlevo-evolution`)
 
-Keep `rlevo-rerun` free of any `rlevo-evolution` dependency (`S117`, `S125`) by
-placing Burn-aware scene builders in `rlevo_evolution::scene`:
+Keep `rlevo-evolution` strictly bounded to evolutionary data structures and
+algorithms — with **zero** `rlevo_core::render` imports or visual/scene-builder
+types — and keep `rlevo-rerun` free of any `rlevo-evolution` dependency
+(`S117`, ADR 0105):
 
 - **`EvolutionaryLoop<S, F>` accessors:** Retain `latest_population: Option<S::Genome>`
   and `latest_fitness: Option<Tensor<1>>` (natural-sense fitness matching
@@ -100,26 +102,16 @@ placing Burn-aware scene builders in `rlevo_evolution::scene`:
     retaining `latest_population` performs one host-side clone per generation
     (small host graphs, accepted to avoid conditional recording flags on
     `EvolutionaryLoop`).
-- **`LandscapeScene` ($D = 2$):** `#[derive(Debug, Clone)]` builder with
-  `DEFAULT_RESOLUTION = 48` and `MAX_RESOLUTION = 1024` (preventing `u32`
-  triangle-index overflow). Takes explicit finite, non-degenerate `x_bounds`
-  and `y_bounds` (`Bounds`, preserving ADR 0045's bounds-free `Landscape`),
-  precomputes a CCW `+z`-up aspect-normalized heightfield `Mesh3D`
-  (`"landscape"`) with `z_height` capped to `0.5 * f32::MAX` and overflow-safe
-  half-scaled `f64` spans storing normalized $t \in [0, 1]$ (`f32`, or
-  `f32::NAN` for non-finite cells) in `Mesh3D::values`, and overlays
-  `"population"` (`Points3D`) lifted by `point_z_offset` (filtering non-finite
-  `(x, y)`, placing non-finite `fitness[i]` at finite fallback height
-  `point_z_offset` with scalar `f32::NAN`).
-- **`GenomeCloudScene` ($D \ge 1$):** `#[derive(Debug, Clone)]` builder
-  emitting `"population"` (`Points3D`): raw coordinates zero-padded to 3-D for
-  $D \le 3$, or a fixed seeded Gaussian random projection
-  ($P \in \mathbb{R}^{D \times 3}$, entries $\mathcal{N}(0, 1)/\sqrt{D}$,
-  accumulated in `f64` with finiteness verified on the projected `f32`
-  coordinates) for $D > 3$ so axes never move as the user scrubs generations.
-- Both builders offer `.scene(&evo_loop)` (returning heightfield-only / empty
-  `Scene` before the first generation) and `.scene_from_population(&pop, &fit)`,
-  asserting tensor column/row shape agreement (registered in `docs/rules.md` §4).
+- **Direct `Scene` construction in examples & deferred scene-builder home:**
+  Rather than shipping visual heightfield/projection builders inside
+  `rlevo-evolution` before `v0.7.0`, runnable examples
+  (`rerun_sphere_landscape` for 2-D `Mesh3D` + `Points3D`, `rerun_genome_cloud`
+  for 10-D projected `Points3D`) and `byoe-2` step 8 construct
+  `rlevo_core::render::Scene` directly from `Landscape::evaluate` and
+  `EvolutionaryLoop::{latest_population, latest_fitness}`. Re-evaluating the
+  broader workspace `Scene`/`render` boundary (`rlevo-core::render`,
+  `rlevo-environments` `SceneSource` impls, and where reusable landscape/cloud
+  scene builders belong) is tracked for post-`v0.7.0` in GitHub issue #1234.
 
 ### 4. `rlevo-rerun` Rendering, Colormaps, Deduplication, and `VisibleTimeRanges`
 
@@ -154,22 +146,33 @@ placing Burn-aware scene builders in `rlevo_evolution::scene`:
 
 ## Consequences
 
-- Researchers can inspect 2-D evolutionary landscapes (`LandscapeScene`) and
-  high-dimensional tensor genome clouds (`GenomeCloudScene`) with 10-generation
-  trails in Rerun without writing custom visualization code or adding
-  `rlevo-evolution` to `rlevo-rerun`.
+- Researchers can inspect 2-D evolutionary landscapes (`Mesh3D` + `Points3D`)
+  and high-dimensional tensor genome clouds (`Points3D`) with 10-generation
+  trails in Rerun via `GenerationTrial::with_scene`, while `rlevo-evolution`
+  stays free of visual/rendering code and `rlevo-rerun` stays free of
+  `rlevo-evolution` and `burn`.
 - `EpisodicTrial` and `GenerationTrial` share one symmetric `#[non_exhaustive]`
   + `::new(...)` + `.with_scene(...)` shape before `v0.7.0`.
 - `byoe-2` completes step 8 (`landscape-scene`), removing the last
-  unimplemented step note on the landscape walk.
+  unimplemented step note on the landscape walk, and `rlevo-examples` ships
+  both `rerun_sphere_landscape` (`Mesh3D` + `Points3D`) and
+  `rerun_genome_cloud` (10-D projected `Points3D`).
 - Wire-level static `Mesh3D` deduplication is verified via raw `Decoder` +
   `Chunk::from_arrow_msg` row counting (`static_mesh3d_wire_rows`), immune to
   both `ChunkBatcher` multi-row merging and `ChunkStore` static overwrites.
+- No reusable scene-builder API is locked into `v0.7.0` ahead of the
+  post-`v0.7.0` `Scene`/`render` crate-boundary redesign tracked in #1234.
 
 ---
 
 ## Alternatives considered
 
+- **Placing `LandscapeScene` and `GenomeCloudScene` inside `rlevo-evolution`:**
+  Rejected before merging PR #1233: mesh tessellation, aspect scaling, and 3-D
+  random projection are presentation geometry rather than evolutionary
+  algorithms or data structures, and shipping them in `rlevo-evolution` for
+  `v0.7.0` would create a breaking relocation in `v0.8.0` once #1234 resolves
+  the workspace's rendering boundary.
 - **2-D pixel-space `Image` heatmap for landscapes (`SV9`):** Rejected because
   Rerun's `Spatial2DView` places `Image` in pixel coordinates `[0..W, 0..H]`
   rather than world coordinates `[x_lo..x_hi, y_lo..y_hi]`, breaking hover
@@ -200,3 +203,4 @@ placing Burn-aware scene builders in `rlevo_evolution::scene`:
 - [ADR 0105: Telemetry sinks are out-of-band adapter crates](0105-telemetry-sinks-are-adapter-crates.md)
 - [ADR 0123: Opt-in loopback live streaming mode for `rlevo-rerun`](0123-rerun-live-streaming-mode.md)
 - [ADR 0124: 3-D locomotion scene primitives, shared `Rapier3D` drawer, and camera tracking](0124-locomotion-3d-scene-and-camera-tracking.md)
+- [GitHub issue #1234](https://github.com/anthonytorlucci/rlevo/issues/1234): Post-`v0.7.0` `Scene`/`render` crate-boundary redesign

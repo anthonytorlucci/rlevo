@@ -26,10 +26,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     from `wall_clock`), and defaulted `RunSink::on_scene` (forwarded by
     `MultiSink`) in `rlevo-harness`.
   - Exposed `EvolutionaryLoop::{latest_population, latest_fitness}` (natural
-    sense, cleared on `reset()` / `with_initial_state()`) and added Burn-aware,
-    Rerun-free `rlevo_evolution::scene::{LandscapeScene, GenomeCloudScene}`
-    (`Debug + Clone`) with `.scene(&evo_loop)` and
-    `.scene_from_population(&pop, &fit)`.
+    sense, cleared on `reset()` / `with_initial_state()`), keeping
+    `rlevo-evolution` free of rendering code (broader `Scene`/`render`
+    crate-boundary evaluation deferred post-`0.7.0` in #1234).
   - Updated `rlevo-rerun` to implement `RunSink::on_scene`, render `Mesh3D`
     statically once (bitwise `f32::to_bits` deduplication, `f64` area-weighted
     vertex normals, unconditional `triangle_indices`, 16-stop Viridis colormap)
@@ -39,10 +38,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     `<view>/VisibleTimeRanges` (`CursorRelative(-10)..=CursorRelative(0)` on
     `"generation"`) strictly on generation `Spatial3DView`s (with live Stage 2
     blueprint upgrades).
-  - Upgraded `rerun_sphere_landscape` with `LandscapeScene`, added BYOE-2
-    step 8 (`landscape-scene`) verifying static `Mesh3D`, temporal `Points3D`,
-    `ViewCoordinates`, and `VisibleTimeRanges` read-back, and removed the
-    stale `BYOE2_NOTE`.
+  - Upgraded `rerun_sphere_landscape` to construct `Mesh3D` + `Points3D`
+    directly via `Scene`, added `rerun_genome_cloud` (`10-D` CMA-ES on
+    Rastrigin projecting populations to `Points3D`, with `just rerun-genome-cloud`),
+    added BYOE-2 step 8 (`landscape-scene`) verifying static `Mesh3D`,
+    temporal `Points3D`, `ViewCoordinates`, and `VisibleTimeRanges` read-back,
+    and removed the stale `BYOE2_NOTE`.
 - **3-D locomotion `Scene` primitives, shared `Rapier3DWorld` drawer, and
   `Spatial3DView` camera tracking** (`rlevo-core`, `rlevo-environments`,
   `rlevo-rerun`; ADR 0124, closes #306):

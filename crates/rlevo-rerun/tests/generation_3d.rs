@@ -12,6 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use burn::tensor::Device;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use rerun::RecordingStreamBuilder;
 use rerun::external::re_log_msg::{BlueprintActivationCommand, LogMsg};
 use rerun::external::re_log_types::RecordingId;
@@ -30,6 +32,7 @@ use rerun::external::re_types_core::encodings::{
 };
 
 use rlevo_core::bounds::Bounds;
+use rlevo_core::fitness::Landscape;
 use rlevo_core::rate::NonNegativeRate;
 use rlevo_core::render::{Point2, Point3, Pose3, Rect, Scene, Shape3D};
 use rlevo_environments::landscapes::sphere::Sphere;
@@ -37,7 +40,6 @@ use rlevo_evolution::algorithms::ga::{
     GaConfig, GaCrossover, GaReplacement, GaSelection, GeneticAlgorithm,
 };
 use rlevo_evolution::fitness::FromLandscape;
-use rlevo_evolution::scene::{GenomeCloudScene, LandscapeScene};
 use rlevo_evolution::strategy::EvolutionaryLoop;
 use rlevo_harness::evaluator::{Evaluator, EvaluatorConfig, GenerationTrial};
 use rlevo_harness::sink::{Boundary, Frame, RunSink};
@@ -141,10 +143,169 @@ fn assert_points_colormap_and_radii(rec: &Recorded, pts_entity: &str, expected_g
     }
 }
 
-/// End-to-end 2-D `Sphere` `LandscapeScene` through `GenerationTrial::with_scene`
-/// and `RerunSink`: verifies single wire-level static `Mesh3D`, Viridis vertex
-/// colours, `+z` normals, temporal `Points3D` with Plasma colours on `"generation"`,
-/// `ViewCoordinates::RIGHT_HAND_Z_UP`, and `.rbl` `Spatial3DView` + `VisibleTimeRanges`.
+struct TestHeightfield {
+    vertices: Vec<(Point3, f32)>,
+    triangles: Vec<[u32; 3]>,
+    z_min: f64,
+    z_span: f64,
+    z_height: f64,
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "heightfield coordinates and normalized scalar values narrow to f32 for Scene"
+)]
+fn build_heightfield_mesh(
+    landscape: &impl Landscape,
+    bounds: Bounds,
+    res: usize,
+) -> TestHeightfield {
+    let lo = f64::from(bounds.lo());
+    let hi = f64::from(bounds.hi());
+    let xy_span = hi - lo;
+    let z_height = 0.5 * xy_span;
+    let res_u32 = u32::try_from(res).expect("small res");
+    let denom = f64::from(res_u32 - 1);
+    let coords: Vec<f64> = (0..res_u32)
+        .map(|k| lo + (f64::from(k) / denom) * xy_span)
+        .collect();
+    let mut raw_z = Vec::with_capacity(res * res);
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for &y in &coords {
+        for &x in &coords {
+            let z = landscape.evaluate(&[x, y]);
+            raw_z.push(z);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+    }
+    let z_span = (z_max - z_min).max(f64::EPSILON);
+    let mut vertices = Vec::with_capacity(res * res);
+    for (j, &y) in coords.iter().enumerate() {
+        for (i, &x) in coords.iter().enumerate() {
+            let t = ((raw_z[j * res + i] - z_min) / z_span).clamp(0.0, 1.0);
+            vertices.push((
+                Point3::new(x as f32, y as f32, (t * z_height) as f32),
+                t as f32,
+            ));
+        }
+    }
+    let mut triangles = Vec::with_capacity(2 * (res - 1) * (res - 1));
+    for j in 0..(res_u32 - 1) {
+        for i in 0..(res_u32 - 1) {
+            let v00 = j * res_u32 + i;
+            let v10 = v00 + 1;
+            let v01 = (j + 1) * res_u32 + i;
+            let v11 = v01 + 1;
+            triangles.push([v00, v10, v11]);
+            triangles.push([v00, v11, v01]);
+        }
+    }
+    TestHeightfield {
+        vertices,
+        triangles,
+        z_min,
+        z_span,
+        z_height,
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "normalized z height narrows to f32 for Point3"
+)]
+fn heightfield_scene(
+    mesh: &TestHeightfield,
+    evo_loop: &EvolutionaryLoop<GeneticAlgorithm, FromLandscape<Sphere>>,
+) -> Scene {
+    let scene = Scene::new().with_valued_mesh3d(
+        "landscape",
+        mesh.vertices.iter().copied(),
+        mesh.triangles.iter().copied(),
+    );
+    let (Some(pop), Some(fit)) = (evo_loop.latest_population(), evo_loop.latest_fitness()) else {
+        return scene;
+    };
+    let pop_vals = pop
+        .clone()
+        .into_data()
+        .try_into_vec::<f32>()
+        .expect("f32 pop");
+    let fit_vals = fit
+        .clone()
+        .into_data()
+        .try_into_vec::<f32>()
+        .expect("f32 fit");
+    let offset = 0.015 * mesh.z_height;
+    let pts = pop_vals
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(&fit_vals)
+        .map(|(&[x, y], &f)| {
+            let t = (f64::from(f) - mesh.z_min) / mesh.z_span;
+            let z = (t * mesh.z_height).clamp(-0.25 * mesh.z_height, 1.5 * mesh.z_height) + offset;
+            (Point3::new(x, y, z as f32), f)
+        });
+    scene.with_valued_points3d("population", pts)
+}
+
+fn build_projection_basis(dim: usize, seed: u64) -> Vec<[f64; 3]> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let dim_u32 = u32::try_from(dim).expect("small dim");
+    let scale = 1.0 / f64::from(dim_u32).sqrt();
+    (0..dim)
+        .map(|_| {
+            [
+                rng.random_range(-1.0..1.0) * scale,
+                rng.random_range(-1.0..1.0) * scale,
+                rng.random_range(-1.0..1.0) * scale,
+            ]
+        })
+        .collect()
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "projected 3-D coordinates narrow to f32 for Point3"
+)]
+fn projected_cloud_scene(
+    basis: &[[f64; 3]],
+    evo_loop: &EvolutionaryLoop<GeneticAlgorithm, FromLandscape<Sphere>>,
+) -> Scene {
+    let (Some(pop), Some(fit)) = (evo_loop.latest_population(), evo_loop.latest_fitness()) else {
+        return Scene::new();
+    };
+    let pop_vals = pop
+        .clone()
+        .into_data()
+        .try_into_vec::<f32>()
+        .expect("f32 pop");
+    let fit_vals = fit
+        .clone()
+        .into_data()
+        .try_into_vec::<f32>()
+        .expect("f32 fit");
+    let dim = basis.len();
+    let pts = pop_vals.chunks_exact(dim).zip(&fit_vals).map(|(row, &f)| {
+        let mut acc = [0.0_f64; 3];
+        for (&v, w) in row.iter().zip(basis) {
+            let vf = f64::from(v);
+            acc[0] += vf * w[0];
+            acc[1] += vf * w[1];
+            acc[2] += vf * w[2];
+        }
+        (Point3::new(acc[0] as f32, acc[1] as f32, acc[2] as f32), f)
+    });
+    Scene::new().with_valued_points3d("population", pts)
+}
+
+/// End-to-end 2-D `Sphere` heightfield (`Mesh3D` + `Points3D`) through
+/// `GenerationTrial::with_scene` and `RerunSink`: verifies single wire-level
+/// static `Mesh3D`, Viridis vertex colours, `+z` normals, temporal `Points3D`
+/// with Plasma colours on `"generation"`, `ViewCoordinates::RIGHT_HAND_Z_UP`,
+/// and `.rbl` `Spatial3DView` + `VisibleTimeRanges`.
 #[test]
 fn landscape_2d_heightfield_and_population_round_trip() {
     if !rerun::decide_logging_enabled(true) {
@@ -153,8 +314,7 @@ fn landscape_2d_heightfield_and_population_round_trip() {
     let dir = tempfile::tempdir().expect("temp dir");
     let sphere = Sphere::new(2).expect("dim >= 1");
     let bounds = Bounds::new(-5.0, 5.0);
-    let landscape_scene =
-        Arc::new(LandscapeScene::with_resolution(&sphere, bounds, bounds, 8).expect("valid"));
+    let mesh = Arc::new(build_heightfield_mesh(&sphere, bounds, 8));
 
     let mut sink = RerunSink::new(RerunConfig::new(dir.path(), "ga")).expect("sink");
     let cfg = EvaluatorConfig {
@@ -189,8 +349,8 @@ fn landscape_2d_heightfield_and_population_round_trip() {
             .expect("valid GA params");
             let trial = GenerationTrial::new(evo_loop);
             if key.trial_idx == 0 {
-                let scene = Arc::clone(&landscape_scene);
-                trial.with_scene(move |l| scene.scene(l), 1)
+                let m = Arc::clone(&mesh);
+                trial.with_scene(move |l| heightfield_scene(&m, l), 1)
             } else {
                 trial
             }
@@ -220,16 +380,17 @@ fn landscape_2d_heightfield_and_population_round_trip() {
     assert_eq!(bp.root().kind, "Horizontal");
 }
 
-/// End-to-end 10-D `GenomeCloudScene` with `stride = 2`: verifies `Points3D`-only
-/// 3-D registration (`ViewCoordinates::RIGHT_HAND_Z_UP`), odd-generation sampling
-/// (`1, 3, 5`), deterministic seeded projection across two runs, and `.rbl` trail.
+/// End-to-end 10-D projected genome cloud (`Points3D`) with `stride = 2`:
+/// verifies `Points3D`-only 3-D registration (`ViewCoordinates::RIGHT_HAND_Z_UP`),
+/// odd-generation sampling (`1, 3, 5`), deterministic seeded projection across
+/// two runs, and `.rbl` trail.
 #[test]
 fn genome_cloud_10d_stride_and_deterministic_projection() {
     if !rerun::decide_logging_enabled(true) {
         return;
     }
     let run_once = |dir: &Path| {
-        let cloud = Arc::new(GenomeCloudScene::new(10, 777).expect("valid"));
+        let basis = Arc::new(build_projection_basis(10, 777));
         let mut sink = RerunSink::new(RerunConfig::new(dir, "ga")).expect("sink");
         let cfg = EvaluatorConfig {
             num_trials_per_env: 1,
@@ -251,8 +412,8 @@ fn genome_cloud_10d_stride_and_deterministic_projection() {
                     6,
                 )
                 .expect("valid GA params");
-                let c = Arc::clone(&cloud);
-                GenerationTrial::new(evo_loop).with_scene(move |l| c.scene(l), 2)
+                let b = Arc::clone(&basis);
+                GenerationTrial::new(evo_loop).with_scene(move |l| projected_cloud_scene(&b, l), 2)
             },
             &mut sink,
         );

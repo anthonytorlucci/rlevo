@@ -55,9 +55,13 @@ santa-fe-ant-stochastic:
 rerun-ppo-cartpole:
     cargo run -p rlevo-examples --features rerun --example rerun_ppo_cartpole --release
 
-# Evolutionary optimization on 2-D Sphere streamed to Rerun (.rrd + .rbl blueprint).
+# Evolutionary optimization on 2-D Sphere (Mesh3D heightfield + Points3D cloud) streamed to Rerun (.rrd + .rbl blueprint).
 rerun-sphere:
     cargo run -p rlevo-examples --features rerun --example rerun_sphere_landscape --release
+
+# High-dimensional CMA-ES on 10-D Rastrigin (projected Points3D genome cloud) streamed to Rerun (.rrd + .rbl blueprint).
+rerun-genome-cloud:
+    cargo run -p rlevo-examples --features rerun --example rerun_genome_cloud --release
 
 rerun-grids:
     cargo run -p rlevo-examples --features rerun --example rerun_grids --release
