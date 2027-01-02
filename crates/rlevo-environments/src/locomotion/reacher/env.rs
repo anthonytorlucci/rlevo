@@ -412,8 +412,10 @@ impl Environment for Reacher {
         // A diverged step (a non-finite observation or reward term) earns
         // nothing and ends the episode, though Reacher has no health
         // condition (ADR 0106).
-        let diverged =
-            !(obs.is_finite() && reward_distance.is_finite() && reward_control.is_finite());
+        let diverged = !(self.world.motion_is_finite()
+            && obs.is_finite()
+            && reward_distance.is_finite()
+            && reward_control.is_finite());
         let (reward_distance, reward_control) = if diverged {
             (0.0, 0.0)
         } else {
@@ -449,7 +451,6 @@ mod tests {
 
     use super::*;
     use crate::episode::assert_rejects_post_terminal_step;
-    use crate::locomotion::common::Gear;
     use rlevo_core::base::Action;
     use rlevo_core::base::Observation;
     use rlevo_core::environment::EpisodeStatus;
@@ -1025,11 +1026,6 @@ mod tests {
 
     // ── a diverged step ends the episode (ADR 0106) ──────────────────────────
 
-    /// A gear no step survives: the force overflows `f32` inside the solver
-    /// and every read of the world comes back non-finite. The ratio itself is
-    /// finite, so the config validates.
-    const DIVERGING_GEAR: f32 = 1e30;
-
     /// The step after a diverged one is refused as a step after a
     /// `Terminated` episode, so the guard recorded the divergence.
     fn assert_refused_as_terminated<O: std::fmt::Debug>(
@@ -1043,24 +1039,26 @@ mod tests {
         }
     }
 
-    /// Reacher has no health condition, and a step that diverges ends the
-    /// episode all the same: `Terminated`, with a finite reward of `0.0`, both
-    /// components `0.0`, and the observation returned as it was read.
+    /// Reacher has no health condition, and a step that diverges (quarantined
+    /// by Rapier 0.36) ends the episode all the same: `Terminated`, with a
+    /// finite reward of `0.0` and both components `0.0`.
     #[test]
     fn test_diverged_step_terminates_with_zero_reward() {
         let mut env = Reacher::with_config(ReacherConfig {
-            gear: Gear::new([DIVERGING_GEAR; 2]),
             reset_noise_scale: 0.0,
             ..Default::default()
         })
         .unwrap();
         env.reset().unwrap();
+        let link1 = env.state.link1;
+        env.world
+            .body_mut(link1)
+            .set_angvel(Vector::new(0.0, 0.0, f32::NAN), true);
 
         let snap = env.step(ReacherAction([1.0, -1.0])).unwrap();
         assert!(
-            !snap.observation.is_finite(),
-            "the gear must diverge the step, got {:?}",
-            snap.observation
+            !env.world.motion_is_finite(),
+            "a quarantined body must mark the world diverged"
         );
         assert_eq!(snap.status, EpisodeStatus::Terminated);
         assert_eq!(snap.reward.0, 0.0);

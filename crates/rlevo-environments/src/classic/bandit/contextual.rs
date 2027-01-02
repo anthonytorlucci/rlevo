@@ -605,12 +605,10 @@ mod tests {
         // An out-of-range context arriving from an untrusted payload must be
         // an `Err`, not a panic in the one-hot encoder (rules.md §4). `C` is
         // the boundary case: the first index that is one past the end.
-        let cfg = bincode::config::standard();
         for context in [C, 99] {
-            let bytes = bincode::serde::encode_to_vec(RawObservation { context }, cfg)
+            let bytes = postcard::to_allocvec(&RawObservation { context })
                 .expect("encoding the raw wire form succeeds");
-            let decoded: Result<(ContextualBanditObservation<C>, usize), _> =
-                bincode::serde::decode_from_slice(&bytes, cfg);
+            let decoded: Result<ContextualBanditObservation<C>, _> = postcard::from_bytes(&bytes);
             assert!(
                 decoded.is_err(),
                 "deserializing context={context} into C={C} must fail validation"
@@ -620,17 +618,14 @@ mod tests {
 
     #[test]
     fn observation_serde_round_trips_valid_context() {
-        let cfg = bincode::config::standard();
         let obs = ContextualBanditObservation::<C>::new(2).expect("2 < C");
-        let bytes = bincode::serde::encode_to_vec(obs, cfg).expect("encode");
-        let (back, _): (ContextualBanditObservation<C>, usize) =
-            bincode::serde::decode_from_slice(&bytes, cfg).expect("decode");
+        let bytes = postcard::to_allocvec(&obs).expect("encode");
+        let back: ContextualBanditObservation<C> = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(back, obs, "serde round-trip must preserve the observation");
 
         // The validating `Deserialize` must not change the wire format: the
         // bytes are exactly those of a bare `{ context }` payload.
-        let raw =
-            bincode::serde::encode_to_vec(RawObservation { context: 2 }, cfg).expect("encode");
+        let raw = postcard::to_allocvec(&RawObservation { context: 2 }).expect("encode");
         assert_eq!(bytes, raw, "wire format must stay a single `context` field");
     }
 

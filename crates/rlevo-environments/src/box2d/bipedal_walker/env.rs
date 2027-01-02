@@ -587,7 +587,10 @@ impl BipedalWalker {
         ];
         for ((jhandle, speed), base) in joints.into_iter().zip(slot::JOINT_ANGLES) {
             let joint = self.world.joint(jhandle);
-            let (p, c) = (self.world.body(joint.body1), self.world.body(joint.body2));
+            let (p, c) = (
+                self.world.body(joint.body1()),
+                self.world.body(joint.body2()),
+            );
             // Each body's angle is in (-pi, pi], so their difference jumps
             // by a turn when either body crosses the back of the circle.
             // The joint's angle is that difference taken back into range.
@@ -1708,35 +1711,38 @@ mod diverged_step_tests {
         }
     }
 
-    /// Motors no step survives.
-    fn diverging() -> BipedalWalker {
-        BipedalWalker::with_config(BipedalWalkerConfig {
-            motors_torque: 1e30,
-            speed_hip: 1e30,
-            speed_knee: 1e30,
-            ..BipedalWalkerConfig::default()
-        })
-        .unwrap()
+    /// Corrupts the hull's linear velocity with `NaN` so Rapier 0.36's
+    /// non-finite quarantine trips on the next step (ADR 0107). Extreme
+    /// finite motor speeds are clamped by Rapier 0.36's per-step angular
+    /// speed cap, so a test of the diverged-step contract injects non-finite
+    /// state directly, as `CarRacing` and `warm_start` do.
+    fn corrupt_hull(env: &mut BipedalWalker) {
+        let hull = env.state.hull_handle;
+        env.world
+            .bodies_mut()
+            .get_mut(hull)
+            .expect("the hull")
+            .set_linvel(rapier2d::math::Vector::new(f32::NAN, 0.0), true);
     }
 
     const FULL: BipedalWalkerAction = BipedalWalkerAction([1.0, -1.0, 1.0, -1.0]);
 
-    /// The first full-torque step diverges: `Terminated` with reward `0.0`,
-    /// and not the `-100` of a fall, with the observation as read.
+    /// A diverged step (quarantined by Rapier 0.36) ends the episode:
+    /// `Terminated` with reward `0.0`, and not the `-100` of a fall.
     #[test]
     fn test_diverged_step_terminates_with_zero_reward() {
-        let mut env = diverging();
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).unwrap();
         let reset = env.reset().unwrap();
         assert!(
             reset.observation.is_finite(),
             "the reset is an ordinary one"
         );
 
+        corrupt_hull(&mut env);
         let snap = env.step(FULL).unwrap();
         assert!(
-            !snap.observation.is_finite(),
-            "the motors must diverge the step, got {:?}",
-            snap.observation
+            !env.world.motion_is_finite(),
+            "a quarantined body must mark the world diverged"
         );
         assert_eq!(
             snap.status,
@@ -1763,16 +1769,16 @@ mod diverged_step_tests {
         assert_refused_as_terminated(env.step(FULL));
     }
 
-    /// Stepping a non-finite world on makes the broad phase index out of
-    /// bounds within twenty steps. Ending the episode on the first diverged
-    /// step is what keeps the walker from reaching that, episode after
-    /// episode.
+    /// Ending the episode on the first diverged step and rebuilding on `reset`
+    /// keeps the walker clean episode after episode.
     #[test]
     fn test_diverged_episodes_never_reach_the_broad_phase_panic() {
-        let mut env = diverging();
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig::default()).unwrap();
         for episode in 0..30 {
             let reset = env.reset().unwrap();
             assert!(reset.observation.is_finite(), "episode {episode}");
+            assert!(env.world.motion_is_finite(), "episode {episode}");
+            corrupt_hull(&mut env);
             let mut steps = 0;
             loop {
                 steps += 1;
@@ -2108,7 +2114,7 @@ mod motor_and_reward_tests {
     use crate::box2d::bipedal_walker::{BipedalWalkerAction, BipedalWalkerConfig};
 
     const IDLE: BipedalWalkerAction = BipedalWalkerAction([0.0; 4]);
-    const DRIVE: BipedalWalkerAction = BipedalWalkerAction([1.0, -1.0, -1.0, 1.0]);
+    const DRIVE: BipedalWalkerAction = BipedalWalkerAction([-1.0, -1.0, -1.0, -1.0]);
     /// A bound on every loop below, so that a walker that never falls fails a
     /// test and does not hang it.
     const STEP_CAP: usize = 400;
@@ -2116,6 +2122,20 @@ mod motor_and_reward_tests {
     fn walker(motors_torque: f32) -> BipedalWalker {
         let mut env = BipedalWalker::with_config(BipedalWalkerConfig {
             motors_torque,
+            ..BipedalWalkerConfig::default()
+        })
+        .unwrap();
+        env.reset().unwrap();
+        env
+    }
+
+    /// A walker suspended in zero gravity so the leg swings genuinely free of
+    /// ground contact (under Rapier 0.36's 0.02 m speculative contact margin,
+    /// a falling walker's feet engage the ground on step 3).
+    fn unloaded_walker(motors_torque: f32) -> BipedalWalker {
+        let mut env = BipedalWalker::with_config(BipedalWalkerConfig {
+            motors_torque,
+            gravity: 0.0,
             ..BipedalWalkerConfig::default()
         })
         .unwrap();
@@ -2139,10 +2159,10 @@ mod motor_and_reward_tests {
     /// 8000 swung the leg half as fast again on the first step.
     #[test]
     fn test_bipedal_walker_motors_torque_does_not_change_an_unloaded_motor() {
-        let default_cap = hip_speeds(&mut walker(80.0));
+        let default_cap = hip_speeds(&mut unloaded_walker(80.0));
         for cap in [800.0, 8000.0, 8e6] {
             assert_eq!(
-                hip_speeds(&mut walker(cap)),
+                hip_speeds(&mut unloaded_walker(cap)),
                 default_cap,
                 "a cap of {cap} moves a free leg as a cap of 80 does"
             );
@@ -2158,8 +2178,7 @@ mod motor_and_reward_tests {
     }
 
     /// The first hip's speed over four steps of no command at all. The leg
-    /// still moves: the walker is landing, and its knees settle against
-    /// their stops.
+    /// still moves: its knees settle against their stops.
     fn idle_hip_speeds(env: &mut BipedalWalker) -> [f32; 4] {
         let speed_hip = env.config.speed_hip;
         std::array::from_fn(|_| env.step(IDLE).unwrap().observation.joint_speeds()[0] * speed_hip)
@@ -2169,8 +2188,10 @@ mod motor_and_reward_tests {
     /// no differently from no command, where the default motor drives it.
     #[test]
     fn test_bipedal_walker_motors_torque_limits_the_motor() {
-        let starved = hip_speeds(&mut walker(0.01))[3] - idle_hip_speeds(&mut walker(0.01))[3];
-        let driven = hip_speeds(&mut walker(80.0))[3] - idle_hip_speeds(&mut walker(80.0))[3];
+        let starved = hip_speeds(&mut unloaded_walker(0.01))[3]
+            - idle_hip_speeds(&mut unloaded_walker(0.01))[3];
+        let driven = hip_speeds(&mut unloaded_walker(80.0))[3]
+            - idle_hip_speeds(&mut unloaded_walker(80.0))[3];
         assert!(driven > 3.0, "the default motor drives the hip: {driven}");
         assert!(
             starved.abs() < 0.05 * driven,

@@ -4,7 +4,7 @@
 //! public surface: `step`, body/collider/joint insertion, and ray-casting for
 //! lidar. All rapier2d sets are private (design decision D4).
 //!
-//! **Note**: rapier2d 0.32 uses glam (`Vec2`) for math types, not nalgebra.
+//! **Note**: rapier2d 0.36 uses glam (`Vec2`) for math types, not nalgebra.
 //! Use [`rapier2d::math::Vector`] (= `glam::Vec2`) for vectors.
 
 use rapier2d::parry::query::DefaultQueryDispatcher;
@@ -19,6 +19,7 @@ pub struct RapierWorld {
     colliders: ColliderSet,
     impulse_joints: ImpulseJointSet,
     multibody_joints: MultibodyJointSet,
+    soft_bodies: SoftBodySet,
     islands: IslandManager,
     broad_phase: BroadPhaseBvh,
     narrow_phase: NarrowPhase,
@@ -26,6 +27,7 @@ pub struct RapierWorld {
     ccd_solver: CCDSolver,
     gravity: Vector,
     params: IntegrationParameters,
+    quarantined: bool,
 }
 
 impl std::fmt::Debug for RapierWorld {
@@ -74,6 +76,7 @@ impl RapierWorld {
             colliders: ColliderSet::new(),
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
+            soft_bodies: SoftBodySet::new(),
             islands: IslandManager::new(),
             broad_phase: BroadPhaseBvh::new(),
             narrow_phase: NarrowPhase::new(),
@@ -81,6 +84,7 @@ impl RapierWorld {
             ccd_solver: CCDSolver::new(),
             gravity,
             params,
+            quarantined: false,
         }
     }
 
@@ -88,7 +92,7 @@ impl RapierWorld {
     ///
     /// External forces/torques applied via [`bodies_mut`](Self::bodies_mut)
     /// (`add_force` / `add_torque`) affect exactly the next `step()` and are
-    /// then cleared — re-apply control every step. rapier2d 0.32 accumulates
+    /// then cleared — re-apply control every step. rapier2d 0.36 accumulates
     /// `add_force` into `user_force` and never clears it on its own, so this
     /// wrapper resets external forces after integrating (ADR 0037). Impulses
     /// (`apply_impulse` / `apply_torque_impulse`) are instantaneous and are not
@@ -104,10 +108,12 @@ impl RapierWorld {
             &mut self.colliders,
             &mut self.impulse_joints,
             &mut self.multibody_joints,
+            &mut self.soft_bodies,
             &mut self.ccd_solver,
             &(),
             &(),
         );
+        self.quarantined |= !self.pipeline.quarantine().is_empty();
         self.reset_external_forces();
     }
 
@@ -127,8 +133,15 @@ impl RapierWorld {
     // ─── Insertion helpers ────────────────────────────────────────────────────
 
     /// Insert a rigid body and return its handle.
+    ///
+    /// Disables Rapier's auto-sleep (`can_sleep(false)`) on every inserted
+    /// body. Rapier 0.36 shortened the default sleep timer from `2.0 s` to
+    /// `0.5 s` and switched to a pose-drift metric (`0.05 m/s`), which can
+    /// freeze slow or hovering RL agents mid-episode; `Box2D` RL environments
+    /// detect rest/landing explicitly on velocity and contact predicates rather
+    /// than relying on solver sleep.
     pub fn add_body(&mut self, desc: RigidBodyBuilder) -> RigidBodyHandle {
-        self.bodies.insert(desc)
+        self.bodies.insert(desc.can_sleep(false))
     }
 
     /// Insert a collider attached to `parent` and return its handle.
@@ -165,26 +178,28 @@ impl RapierWorld {
         &self.bodies
     }
 
-    /// Whether every body that can move has a finite pose and velocity:
-    /// translation, rotation, linear velocity and angular velocity.
+    /// Whether every body that can move has a finite pose and velocity
+    /// (translation, rotation, linear velocity and angular velocity) and no
+    /// body or collider was quarantined by Rapier 0.36's non-finite
+    /// containment (`PhysicsPipeline::quarantine`).
     ///
-    /// A step that diverges leaves a `NaN` or an infinity in one of them. The
-    /// three environments ask after every step and end the episode on `false`
-    /// (ADR 0107). Stepping a non-finite world again is not safe: `BipedalWalker`
-    /// was measured to panic, with an index out of bounds in the broad phase,
-    /// ten to nineteen steps later.
+    /// A step that diverges either leaves a `NaN`/infinity on a body or is
+    /// intercepted by Rapier's quarantine (which rolls the pose back, zeroes
+    /// velocities, and disables the body). The three environments ask after
+    /// every step and end the episode on `false` (ADR 0107).
     ///
     /// A fixed body is not read. The solver never moves one, and
     /// `BipedalWalker` builds one for every segment of its terrain.
     #[must_use]
     pub(crate) fn motion_is_finite(&self) -> bool {
-        self.bodies.iter().all(|(_, body)| {
-            body.is_fixed()
-                || (body.translation().is_finite()
-                    && body.rotation().angle().is_finite()
-                    && body.linvel().is_finite()
-                    && body.angvel().is_finite())
-        })
+        !self.quarantined
+            && self.bodies.iter().all(|(_, body)| {
+                body.is_fixed()
+                    || (body.translation().is_finite()
+                        && body.rotation().angle().is_finite()
+                        && body.linvel().is_finite()
+                        && body.angvel().is_finite())
+            })
     }
 
     /// Read-only access to all colliders.
@@ -745,8 +760,8 @@ mod handle_lookup_tests {
         let a = world.add_body(RigidBodyBuilder::dynamic());
         let b = world.add_body(RigidBodyBuilder::dynamic());
         let joint = world.add_joint(RevoluteJointBuilder::new(), a, b, true);
-        assert_eq!(world.joint(joint).body1, a, "the joint's first body");
-        assert_eq!(world.joint_mut(joint).body2, b, "the joint's second body");
+        assert_eq!(world.joint(joint).body1(), a, "the joint's first body");
+        assert_eq!(world.joint_mut(joint).body2(), b, "the joint's second body");
     }
 
     /// A box resting on the ground is in contact and one far above it is

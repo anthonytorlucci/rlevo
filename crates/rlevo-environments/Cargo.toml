@@ -21,7 +21,7 @@ rapier3d = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }
-bincode = { version = "2", features = ["serde"] }
+postcard = { version = "1", features = ["alloc"] }
 # Round-trips the environment configs through JSON, the form a task
 # fingerprint is computed from.
 serde_json = "1"

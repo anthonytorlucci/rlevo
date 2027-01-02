@@ -1385,25 +1385,30 @@ mod diverged_step_tests {
 
     /// An engine no step survives: the thrust overflows `f32` and every body
     /// comes back non-finite.
-    fn diverging() -> LunarLanderConfig {
-        LunarLanderConfig {
-            main_engine_power: 1e30,
-            ..LunarLanderConfig::default()
-        }
+    /// Corrupts the lander's linear velocity with `NaN` so Rapier 0.36's
+    /// non-finite quarantine trips on the next step (ADR 0107). Rapier 0.36's
+    /// speed caps prevent extreme finite engine powers from reaching `NaN`.
+    fn corrupt_lander(core: &mut super::LunarLanderCore) {
+        let lander = core.state.lander_handle;
+        core.world
+            .bodies_mut()
+            .get_mut(lander)
+            .expect("the lander")
+            .set_linvel(rapier2d::math::Vector::new(f32::NAN, 0.0), true);
     }
 
-    /// The first full-thrust step diverges: `Terminated`, reward `0.0`, the
-    /// observation as read, and a finite shaping potential in the metadata.
+    /// A diverged step (quarantined by Rapier 0.36) ends the episode:
+    /// `Terminated`, reward `0.0`, and a finite shaping potential in metadata.
     #[test]
     fn test_diverged_step_terminates_with_zero_reward() {
-        let mut env = LunarLanderContinuous::with_config(diverging()).unwrap();
+        let mut env = LunarLanderContinuous::with_config(LunarLanderConfig::default()).unwrap();
         env.reset().unwrap();
+        corrupt_lander(&mut env.core);
 
         let snap = env.step(LunarLanderContinuousAction([1.0, 1.0])).unwrap();
         assert!(
-            !snap.observation.is_finite(),
-            "the engine must diverge the step, got {:?}",
-            snap.observation
+            !env.core.world.motion_is_finite(),
+            "a quarantined lander must mark the world diverged"
         );
         assert_eq!(
             snap.status,
@@ -1419,14 +1424,14 @@ mod diverged_step_tests {
     /// The discrete lander shares the step, and the rule with it.
     #[test]
     fn test_diverged_step_terminates_the_discrete_lander() {
-        let mut env = LunarLanderDiscrete::with_config(diverging()).unwrap();
+        let mut env = LunarLanderDiscrete::with_config(LunarLanderConfig::default()).unwrap();
         env.reset().unwrap();
+        corrupt_lander(&mut env.core);
 
         let snap = env.step(LunarLanderDiscreteAction::MainEngine).unwrap();
         assert!(
-            !snap.observation.is_finite(),
-            "the engine must diverge the step, got {:?}",
-            snap.observation
+            !env.core.world.motion_is_finite(),
+            "a quarantined lander must mark the world diverged"
         );
         assert_eq!(
             snap.status,
@@ -1437,22 +1442,30 @@ mod diverged_step_tests {
         assert_refused_as_terminated(env.step(LunarLanderDiscreteAction::DoNothing));
     }
 
-    /// A step can diverge with every observed value finite: under a gravity
-    /// of `-1e38` the lander's speed is finite and its square is not, so the
-    /// shaping potential overflows. The reward is what gives it away.
+    /// A step can diverge with every body and observed value finite: shifting
+    /// the whole lander assembly to a finite `x = 2e20` keeps the joints
+    /// unstretched and every body and observation finite, while `obs.x^2`
+    /// overflows `f32` in the shaping potential. The reward is what gives it
+    /// away.
     #[test]
     fn test_a_finite_observation_with_a_non_finite_reward_is_a_diverged_step() {
-        let mut env = LunarLanderContinuous::with_config(LunarLanderConfig {
-            gravity: -1e38,
-            ..LunarLanderConfig::default()
-        })
-        .unwrap();
+        let mut env = LunarLanderContinuous::with_config(LunarLanderConfig::default()).unwrap();
         env.reset().unwrap();
+        let handles = [
+            env.core.state.lander_handle,
+            env.core.state.leg1_handle,
+            env.core.state.leg2_handle,
+        ];
+        for handle in handles {
+            let body = env.core.world.bodies_mut().get_mut(handle).expect("a body");
+            let pos = body.translation();
+            body.set_translation(rapier2d::math::Vector::new(pos.x + 2e20, pos.y), true);
+        }
 
         let snap = env.step(LunarLanderContinuousAction([0.0, 0.0])).unwrap();
         assert!(
-            snap.observation.is_finite(),
-            "this case needs a finite observation, got {:?}",
+            env.core.world.motion_is_finite() && snap.observation.is_finite(),
+            "this case needs a finite world and observation, got {:?}",
             snap.observation
         );
         assert_eq!(
@@ -1467,8 +1480,9 @@ mod diverged_step_tests {
     /// starts finite and running.
     #[test]
     fn test_reset_after_a_diverged_step_starts_a_finite_episode() {
-        let mut env = LunarLanderContinuous::with_config(diverging()).unwrap();
+        let mut env = LunarLanderContinuous::with_config(LunarLanderConfig::default()).unwrap();
         env.reset().unwrap();
+        corrupt_lander(&mut env.core);
         let diverged = env.step(LunarLanderContinuousAction([1.0, 1.0])).unwrap();
         assert_eq!(
             diverged.status,

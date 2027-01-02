@@ -201,10 +201,8 @@ mod tests {
         }
         let obs = CarRacingObservation::new(px);
 
-        let cfg = bincode::config::standard();
-        let bytes = bincode::serde::encode_to_vec(&obs, cfg).unwrap();
-        let (back, _len): (CarRacingObservation, usize) =
-            bincode::serde::decode_from_slice(&bytes, cfg).unwrap();
+        let bytes = postcard::to_allocvec(&obs).unwrap();
+        let back: CarRacingObservation = postcard::from_bytes(&bytes).unwrap();
 
         // End-to-end: custom Serialize → Deserialize visitor (Box scratch → Arc).
         assert_eq!(&*obs.pixels, &*back.pixels);

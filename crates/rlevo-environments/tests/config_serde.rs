@@ -3,7 +3,7 @@
 //! (`rlevo_harness::task::task_fingerprint`), which walks it with serde, so
 //! one that does not implement `Serialize` cannot be registered with
 //! `Suite::with_task`; reading one back is for configs stored with a run.
-//! JSON is checked for serializing; the round trip goes through bincode,
+//! JSON is checked for serializing; the round trip goes through postcard,
 //! since JSON has no infinity and `InvertedDoublePendulumConfig`'s default
 //! height range is open above (`serde_json` writes `f32::INFINITY` as `null`
 //! and cannot read it back).
@@ -25,15 +25,13 @@ use rlevo_environments::toy_text::cliff_walking::CliffWalkingConfig;
 use rlevo_environments::toy_text::frozen_lake::{FrozenLakeConfig, FrozenMapSpec};
 use rlevo_environments::toy_text::taxi::TaxiConfig;
 
-/// Serializes `config` to JSON, then round-trips it through bincode: the
+/// Serializes `config` to JSON, then round-trips it through postcard: the
 /// bytes written before and after must be equal.
 fn round_trips<C: Serialize + DeserializeOwned>(name: &str, config: &C) {
     serde_json::to_string(config).unwrap_or_else(|e| panic!("{name} to JSON: {e}"));
-    let cfg = bincode::config::standard();
-    let first = bincode::serde::encode_to_vec(config, cfg).unwrap();
-    let (back, _): (C, usize) = bincode::serde::decode_from_slice(&first, cfg)
-        .unwrap_or_else(|e| panic!("{name} back: {e}"));
-    let second = bincode::serde::encode_to_vec(&back, cfg).unwrap();
+    let first = postcard::to_allocvec(config).unwrap();
+    let back: C = postcard::from_bytes(&first).unwrap_or_else(|e| panic!("{name} back: {e}"));
+    let second = postcard::to_allocvec(&back).unwrap();
     assert_eq!(first, second, "{name} changed on the way back");
 }
 

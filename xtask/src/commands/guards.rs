@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn rerun_defaults_server_guard_detects_server_crates() {
         let clean = names(&["rlevo-rerun", "rerun", "re_sdk", "re_relay_client"]);
-        assert!(default_graph_server_crates(&clean).is_empty());
+        assert_eq!(default_graph_server_crates(&clean), Vec::<&str>::new());
 
         for forbidden in ["re_relay_server", "re_grpc_server"] {
             let dirty = names(&["rlevo-rerun", "rerun", "re_sdk", forbidden]);
