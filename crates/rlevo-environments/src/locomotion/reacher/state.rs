@@ -5,13 +5,18 @@
 //! steps for observation extraction. The `Rapier3DWorld` itself lives on the
 //! [`super::Reacher`] struct because it is not `Clone`.
 
-use rapier3d::prelude::{ImpulseJointHandle, RigidBodyHandle};
+use rapier3d::prelude::{MultibodyJointHandle, RigidBodyHandle};
 
 use super::observation::ReacherObservation;
 
 /// Physics state for [`super::Reacher`] — body + joint handles plus the cached
 /// target position and last observation. The non-`Clone` world lives on the
 /// env struct directly.
+///
+/// Both revolute-z joints live in Rapier's `MultibodyJointSet` (reduced
+/// coordinates, matching `Swimmer` and `MuJoCo`'s generalised coordinates)
+/// rather than `ImpulseJointSet`, keeping the 2-link arm algebraically in the
+/// xy-plane without over-constraining body rotational DOFs.
 #[derive(Debug, Clone)]
 pub struct ReacherState {
     /// Handle to the link 1 (upper-arm) rigid body. Its orientation encodes the shoulder angle
@@ -25,12 +30,12 @@ pub struct ReacherState {
     /// Handle to the fixed target body. Its world-frame translation is
     /// `[target_xy[0], target_xy[1], 0.0]`.
     pub target: RigidBodyHandle,
-    /// Impulse-joint handle for the shoulder revolute joint (root → link1,
+    /// Multibody-joint handle for the shoulder revolute joint (root → link1,
     /// axis = world-z). Torque `$\tau[0]$` is applied here.
-    pub shoulder: ImpulseJointHandle,
-    /// Impulse-joint handle for the elbow revolute joint (link1 → link2,
+    pub shoulder: MultibodyJointHandle,
+    /// Multibody-joint handle for the elbow revolute joint (link1 → link2,
     /// axis = world-z). Torque `$\tau[1]$` is applied here.
-    pub elbow: ImpulseJointHandle,
+    pub elbow: MultibodyJointHandle,
     /// Cached target position `[x, y]` in metres, sampled at reset. Kept
     /// here to avoid querying the physics world on every observation
     /// extraction — the target body is fixed and never moves within an

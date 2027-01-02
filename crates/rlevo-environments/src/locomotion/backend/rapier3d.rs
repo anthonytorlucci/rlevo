@@ -731,7 +731,7 @@ impl Rapier3DBackend {
                 let flipped = pair.collider2 == collider_handle;
                 for manifold in pair.manifolds() {
                     // Force ON the queried body. parry's manifold normal points from collider1
-                    // toward collider2 (parry3d-0.26.1
+                    // toward collider2 (parry3d-0.31.1
                     // query/contact_manifolds/contact_manifold.rs:449 — "points from the first
                     // shape toward the second shape"). rapier's solver drives the non-negative
                     // `contact.data.impulse` (contact_pair.rs:34; written back at
@@ -1245,7 +1245,7 @@ mod tests {
 
     /// Same-body invariant: two overlapping colliders on ONE body, zero gravity,
     /// no other body — rapier clears same-parent contact pairs, so the wrench is
-    /// exactly zero (pins rapier 0.32 `narrow_phase.rs:841`).
+    /// exactly zero (pins rapier 0.36 `narrow_phase/pair_update.rs:184`).
     #[test]
     fn contact_force_same_body_colliders_zero_wrench() {
         let mut world = Rapier3DWorld::new(Vector::ZERO, 1.0 / 60.0, 1);
@@ -1669,5 +1669,76 @@ mod tests {
         let body = world.add_body(RigidBodyBuilder::fixed());
         world.add_collider(ColliderBuilder::cylinder(0.2, 0.1), body);
         let _ = world.draw_bodies(&[("drum", body)]);
+    }
+
+    /// Regression test: `PhysicsPipeline::step` clears `pipeline.quarantine()`
+    /// at the start of every substep, so `Rapier3DWorld::step_once` must latch
+    /// `quarantined` via `|=`. With `frame_skip = 4`, a body quarantined on
+    /// substep 1 is disabled and rolled back to a finite pose on substeps 2..4;
+    /// `motion_is_finite()` must still report `false` after `step_actuated`.
+    #[test]
+    fn motion_is_finite_latches_quarantine_across_frame_skip() {
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, -9.81), 0.01, 4);
+        let body =
+            world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 0.0, 1.0)));
+        world.add_collider(ColliderBuilder::ball(0.1).density(1.0), body);
+
+        assert!(world.motion_is_finite());
+        let mut substep = 0usize;
+        world.step_actuated(|w| {
+            if substep == 0 {
+                w.body_mut(body)
+                    .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
+            }
+            substep += 1;
+        });
+
+        assert!(
+            world.pipeline.quarantine().is_empty(),
+            "subsequent substeps clear pipeline.quarantine() once the body is disabled"
+        );
+        assert!(
+            !world.motion_is_finite(),
+            "world must latch quarantine across frame_skip > 1"
+        );
+    }
+
+    /// `Rapier3DSnapshot` must capture and restore `quarantined` so rewinding
+    /// past a diverged rollout clears the latch and restoring a diverged
+    /// snapshot preserves it.
+    #[test]
+    fn snapshot_restore_round_trips_quarantined_state() {
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, -9.81), 0.01, 1);
+        let body =
+            world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 0.0, 1.0)));
+        world.add_collider(ColliderBuilder::ball(0.1).density(1.0), body);
+
+        world.step_once();
+        let healthy_snap = world.snapshot();
+        assert!(world.motion_is_finite());
+
+        world
+            .body_mut(body)
+            .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
+        world.step_once();
+        assert!(!world.motion_is_finite());
+        let diverged_snap = world.snapshot();
+
+        world.restore(&healthy_snap);
+        assert!(
+            world.motion_is_finite(),
+            "restoring a pre-divergence snapshot must clear the quarantine latch"
+        );
+        world.step_once();
+        assert!(
+            world.motion_is_finite(),
+            "stepping after restoring a healthy snapshot must stay finite"
+        );
+
+        world.restore(&diverged_snap);
+        assert!(
+            !world.motion_is_finite(),
+            "restoring a diverged snapshot must preserve quarantined = true"
+        );
     }
 }

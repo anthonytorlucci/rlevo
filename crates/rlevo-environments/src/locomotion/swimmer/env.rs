@@ -283,7 +283,7 @@ impl Swimmer {
     /// Run the `frame_skip` physics substeps, re-applying the constant actuator
     /// torque **and** recomputing viscous drag before every substep.
     ///
-    /// Force lifetime (ADR 0037): rapier3d 0.32 does **not** auto-clear external
+    /// Force lifetime (ADR 0037): rapier3d 0.36 does **not** auto-clear external
     /// forces — the accumulator would otherwise grow monotonically across
     /// substeps and env steps. `Rapier3DWorld::step_once` now clears it after
     /// integrating, so control that must persist has to be re-applied every
@@ -449,9 +449,9 @@ impl Environment for Swimmer {
         // so an out-of-range input cannot inflate it.
         let ctrl = -ctrl_cost(self.config.ctrl_cost_weight, &clipped);
 
-        // A diverged step (a non-finite observation or reward term) earns
-        // nothing and ends the episode, though Swimmer has no health
-        // condition (ADR 0106).
+        // A diverged step (non-finite world motion / Rapier quarantine,
+        // observation, or reward term) earns nothing and ends the episode,
+        // though Swimmer has no health condition (ADRs 0106, 0107).
         let diverged = !(self.world.motion_is_finite()
             && obs.is_finite()
             && forward.is_finite()

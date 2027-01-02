@@ -217,10 +217,10 @@ tag names the release the rest of this README does.
 - **tracing 0.1** — structured logging
 - **tracing-subscriber 0.3** — subscriber implementations
 - **thiserror 2.0** — typed error enums
-- **rapier2d / rapier3d 0.32** — physics simulation with enhanced determinism
-- **parking_lot 0.12** — high-performance Mutex/RwLock
+- **rapier2d / rapier3d 0.36** — physics simulation with enhanced determinism
+- **parking_lot 0.13** — high-performance Mutex/RwLock
 - **criterion 0.8** — statistical microbenchmarking
-- **approx 0.5** — floating-point approximate equality for tests
+- **approx 0.7** — floating-point approximate equality for tests
 
 ## Prior Work and Acknowledgements
 

@@ -176,9 +176,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     `reward(&self, state, action, next_state) -> ScalarReward`.
   - Added opaque `rlevo_environments::locomotion::inverted_pendulum::PhysicsSnapshot`
     with `InvertedPendulum::checkpoint(&self) -> PhysicsSnapshot` and
-    `InvertedPendulum::rewind(&mut self, &PhysicsSnapshot)`, cloning all nine
-    stateful `Rapier3DWorld` sets/parameters (resetting `PhysicsPipeline`
-    scratch buffers on restore) plus `InvertedPendulumState`,
+    `InvertedPendulum::rewind(&mut self, &PhysicsSnapshot)`, cloning every
+    stateful `Rapier3DWorld` arena/parameter and quarantine flag (resetting
+    `PhysicsPipeline` scratch buffers on restore) plus `InvertedPendulumState`,
     `InvertedPendulumConfig`, `steps`, `EpisodeGuard`, and the ratcheted reset
     RNG key for bit-identical branching and cross-instance MPC rollouts.
   - Added standalone consumer-copyable examples
@@ -521,6 +521,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **Upgraded workspace dependencies ahead of `0.7.0`** (`Cargo.toml`,
+  `rlevo-environments`, `rlevo-rerun`, `xtask`):
+  - Bumped `rapier2d` and `rapier3d` from `0.32` to `0.36`, `parking_lot`
+    from `0.12` to `0.13`, `approx` from `0.5` to `0.7`, `rand` from `0.10.1`
+    to `0.10.5`, and `serde` from `1.0.228` to `1.0.230`; replaced dev-only
+    `bincode 2` in `rlevo-environments` with `postcard 1` (`alloc`).
+  - Wired `SoftBodySet` and `PhysicsPipeline::quarantine()` into
+    `RapierWorld::motion_is_finite()` and `Rapier3DWorld::motion_is_finite()`
+    (plus `Rapier3DSnapshot`) and into all four locomotion environments so
+    quarantined bodies terminate diverged steps with `0.0` reward
+    (ADRs 0106, 0107).
+  - Disabled rigid-body auto-sleep (`can_sleep(false)`) in
+    `RapierWorld::add_body` and `Rapier3DWorld::add_body` so Rapier 0.36's
+    shortened `0.5 s` pose-drift timer cannot freeze unstable equilibria
+    upright mid-episode.
+  - Removed redundant child rotational DOF locks in `InvertedPendulum` and
+    `InvertedDoublePendulum` so pole inverse inertia stays full-rank under
+    Rapier 0.36's revolute impulse-joint solver, and migrated `Reacher`
+    (`ReacherState::{shoulder, elbow}: ImpulseJointHandle` →
+    `MultibodyJointHandle`) to `MultibodyJointSet` (matching `Swimmer`) so
+    the 2-link arm stays algebraically in the xy-plane without over-constrained
+    impulse-joint phantom impulses.
 - **Upgraded `rlevo-rerun` to Rerun SDK `0.47.0`** (`rlevo-rerun`, `xtask`):
   - Bumped `rerun` and `re_async` from `0.43.2` to `0.47.0` with zero public
     API delta on `rlevo-rerun`.

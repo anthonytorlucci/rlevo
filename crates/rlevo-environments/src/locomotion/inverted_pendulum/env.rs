@@ -287,10 +287,11 @@ impl InvertedPendulum {
     /// Judges one read of the world: the alive bonus and the status of the
     /// step that produced `obs`.
     ///
-    /// The whole observation is checked for finiteness, not the pole angle
-    /// alone. A non-finite cart position or velocity beside a finite angle is
+    /// World motion finiteness (including Rapier 0.36 quarantine) and the
+    /// whole observation are checked, not the pole angle alone. A quarantined
+    /// body or a non-finite cart position or velocity beside a finite angle is
     /// a diverged simulation all the same, and it earns no bonus and ends the
-    /// episode whatever `config.termination` says (ADR 0106).
+    /// episode whatever `config.termination` says (ADRs 0106, 0107).
     ///
     /// Split from `step` so the rule can be tested on an observation no
     /// physics step produces.
@@ -1460,6 +1461,46 @@ mod tests {
             (after - before).abs() > 0.05,
             "hinge stopped responding to cart acceleration: before={before}, after={after}"
         );
+    }
+
+    /// Rewinding to a healthy `PhysicsSnapshot` after a candidate rollout
+    /// triggers Rapier 0.36 quarantine must clear the quarantine latch and
+    /// reproduce an un-diverged continuation bit-for-bit.
+    #[test]
+    fn checkpoint_rewind_recovers_from_quarantined_diverged_rollout() {
+        let cfg = InvertedPendulumConfig {
+            seed: 42,
+            ..Default::default()
+        };
+        let mut env = InvertedPendulum::with_config(cfg.clone()).expect("valid config");
+        let mut reference = InvertedPendulum::with_config(cfg).expect("valid config");
+        env.reset().expect("reset");
+        reference.reset().expect("reset");
+
+        let checkpoint = env.checkpoint();
+
+        // Corrupt the live world and step into Rapier 0.36 quarantine.
+        let cart = env.state.cart;
+        env.world
+            .body_mut(cart)
+            .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
+        let diverged = env.step(InvertedPendulumAction::new(0.5)).expect("step");
+        assert!(!env.world.motion_is_finite());
+        assert_eq!(diverged.status, EpisodeStatus::Terminated);
+        assert_eq!(diverged.reward.0, 0.0);
+
+        // Rewind to the healthy checkpoint and verify exact parity with `reference`.
+        env.rewind(&checkpoint);
+        assert!(env.world.motion_is_finite());
+        for a in [0.5, -0.3, 0.2, -0.1, 0.4] {
+            let s_env = env.step(InvertedPendulumAction::new(a)).expect("step");
+            let s_ref = reference
+                .step(InvertedPendulumAction::new(a))
+                .expect("step");
+            assert_eq!(s_env.observation, s_ref.observation);
+            assert_eq!(s_env.reward, s_ref.reward);
+            assert_eq!(s_env.status, s_ref.status);
+        }
     }
 }
 

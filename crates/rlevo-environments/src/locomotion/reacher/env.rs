@@ -139,22 +139,24 @@ impl Reacher {
 
         // link1 position: body origin sits at the capsule midpoint, i.e.
         // `$\text{shoulder} + \text{link1\_rotation} \cdot (\text{half1}, 0, 0)$` in world frame.
+        // Both links are parameterised in reduced coordinates by the multibody
+        // revolute-z joints from the fixed shoulder `root`, so gating their
+        // maximal-coordinate DOFs is unnecessary (and would over-constrain the
+        // solver).
         let c1 = theta1_init.cos();
         let s1 = theta1_init.sin();
         let link1_pos = Vector::new(half1 * c1, half1 * s1, 0.0);
         let link1_builder = RigidBodyBuilder::dynamic()
             .translation(link1_pos)
             .rotation(Vector::new(0.0, 0.0, theta1_init))
-            .angvel(Vector::new(0.0, 0.0, theta1_dot_init))
-            .enabled_translations(true, true, false)
-            .enabled_rotations(false, false, true);
+            .angvel(Vector::new(0.0, 0.0, theta1_dot_init));
         let link1 = world.add_body(link1_builder);
         world.add_collider(
             ColliderBuilder::capsule_x(half1, config.link_radius).density(link1_density),
             link1,
         );
 
-        // Shoulder revolute joint (impulse), axis = world-z. Disable
+        // Shoulder revolute joint (multibody), axis = world-z. Disable
         // jointed-neighbour contacts: root and link1's inner cap overlap at the
         // shoulder anchor (MuJoCo parent–child filter parity, ADR 0041).
         let z_axis: Vector = Vector::new(0.0, 0.0, 1.0);
@@ -163,7 +165,9 @@ impl Reacher {
             .local_anchor2(Vector::new(-half1, 0.0, 0.0))
             .contacts_enabled(false)
             .build();
-        let shoulder = world.add_impulse_joint(root, link1, shoulder_joint);
+        let shoulder = world
+            .add_multibody_joint(root, link1, shoulder_joint)
+            .expect("shoulder must form a tree — root is the multibody base");
 
         // link2: absolute orientation is `$\theta_1 + \theta_2$` (`$\theta_2$` is the relative
         // elbow angle). Elbow world position
@@ -180,16 +184,14 @@ impl Reacher {
         let link2_builder = RigidBodyBuilder::dynamic()
             .translation(link2_pos)
             .rotation(Vector::new(0.0, 0.0, theta2_abs))
-            .angvel(Vector::new(0.0, 0.0, theta1_dot_init + theta2_dot_init))
-            .enabled_translations(true, true, false)
-            .enabled_rotations(false, false, true);
+            .angvel(Vector::new(0.0, 0.0, theta1_dot_init + theta2_dot_init));
         let link2 = world.add_body(link2_builder);
         world.add_collider(
             ColliderBuilder::capsule_x(half2, config.link_radius).density(link2_density),
             link2,
         );
 
-        // Elbow revolute joint (impulse), axis = world-z. Disable
+        // Elbow revolute joint (multibody), axis = world-z. Disable
         // jointed-neighbour contacts: link1's outer cap and link2's inner cap
         // overlap at the elbow anchor (MuJoCo parent–child filter parity, ADR 0041).
         let elbow_joint = RevoluteJointBuilder::new(z_axis)
@@ -197,7 +199,27 @@ impl Reacher {
             .local_anchor2(Vector::new(-half2, 0.0, 0.0))
             .contacts_enabled(false)
             .build();
-        let elbow = world.add_impulse_joint(link1, link2, elbow_joint);
+        let elbow = world
+            .add_multibody_joint(link1, link2, elbow_joint)
+            .expect("elbow must form a tree — link1 is already root's child");
+
+        // Initialise generalised coordinates and velocities so the first
+        // forward-kinematics pass starts at `(theta1_init, theta2_init)` and
+        // `(theta1_dot_init, theta2_dot_init)` rather than snapping to zero.
+        if let Some((mb, link_id)) = world.multibody_joints.get_mut(shoulder)
+            && let Some(link) = mb.link_mut(link_id)
+        {
+            let assembly_id = link.assembly_id();
+            link.joint.integrate(1.0, &[theta1_init]);
+            mb.generalized_velocity_mut()[assembly_id] = theta1_dot_init;
+        }
+        if let Some((mb, link_id)) = world.multibody_joints.get_mut(elbow)
+            && let Some(link) = mb.link_mut(link_id)
+        {
+            let assembly_id = link.assembly_id();
+            link.joint.integrate(1.0, &[theta2_init]);
+            mb.generalized_velocity_mut()[assembly_id] = theta2_dot_init;
+        }
 
         // Target body — fixed, small ball at the sampled position.
         let target =
@@ -370,21 +392,14 @@ impl Environment for Reacher {
         // are `Copy` and `torques` is precomputed, so the closure borrows only
         // the world — not `self`.
         //
-        // Drive the two revolute (impulse) joints through the backend seam instead of hand-rolling
-        // body torques. For an `Impulse` joint, `$\text{apply\_joint\_torque}(j, \tau)$` applies
-        // `$+\tau\hat{a}$` to body2 and `$-\tau\hat{a}$` to body1 about the joint's world hinge
-        // axis `$\hat{a}$` (here `+Z`, since both joints are built with a `+Z` axis and every
-        // dynamic link rotates only about `Z`, so `$\hat{a}$` stays `+Z`). This reproduces the
-        // previous manual torques *exactly* by construction:
-        //   * Shoulder (root→link1): body1 = root is FIXED, so its `$-\tau[0]$`
-        //     reaction is inert; link1 receives `$+\tau[0]$`.
-        //   * Elbow (link1→link2): link1 receives the `$-\tau[1]$` reaction and link2
-        //     receives `$+\tau[1]$`.
-        // Net per body: `$\text{link1} = \tau[0] - \tau[1]$`, `$\text{link2} = \tau[1]$` —
-        // identical to the old `add_torque` code, modulo floating-point summation order (link1's
-        // two reaction adds vs one fused subtraction). Positive action `$\Rightarrow$` `+Z` torque
-        // `$\Rightarrow$` counterclockwise, unchanged. The env owns and constructed both joints as
-        // `+Z` revolute impulse joints, so a non-revolute/stale-handle error would be a programming
+        // Drive the two revolute multibody joints through the backend seam.
+        // For a `Multibody` joint, `apply_joint_torque(j, tau)` torques the
+        // child link (`link1` for shoulder, `link2` for elbow) about `+Z`, and
+        // the reduced-coordinate Featherstone solver supplies the parent
+        // reaction without impulse-constraint drift. Positive action
+        // `$\Rightarrow$` `+Z` torque `$\Rightarrow$` counterclockwise. The
+        // env owns and constructed both joints as `+Z` revolute multibody
+        // joints, so a non-revolute/stale-handle error would be a programming
         // error (docs/rules.md §4) — hence `expect`.
         // The torques are *applied* inside the `step_actuated` closure so they
         // are re-applied fresh each substep (ADR 0037 force-lifetime contract).
@@ -394,9 +409,9 @@ impl Environment for Reacher {
         let elbow: Rapier3DJointHandle = self.state.elbow.into();
         self.world.step_actuated(|w| {
             Rapier3DBackend::apply_joint_torque(w, shoulder, torques[0])
-                .expect("reacher shoulder is a revolute impulse joint");
+                .expect("reacher shoulder is a revolute multibody joint");
             Rapier3DBackend::apply_joint_torque(w, elbow, torques[1])
-                .expect("reacher elbow is a revolute impulse joint");
+                .expect("reacher elbow is a revolute multibody joint");
         });
         self.steps += 1;
 
@@ -409,9 +424,9 @@ impl Environment for Reacher {
         // an out-of-range input cannot inflate it.
         let reward_control: f32 = -ctrl_cost(self.config.ctrl_cost_weight, &clipped);
 
-        // A diverged step (a non-finite observation or reward term) earns
-        // nothing and ends the episode, though Reacher has no health
-        // condition (ADR 0106).
+        // A diverged step (non-finite world motion / Rapier quarantine,
+        // observation, or reward term) earns nothing and ends the episode,
+        // though Reacher has no health condition (ADRs 0106, 0107).
         let diverged = !(self.world.motion_is_finite()
             && obs.is_finite()
             && reward_distance.is_finite()
@@ -1148,6 +1163,55 @@ mod tests {
                 "`{handle}` stale: the panic must name the invariant, got {message:?}"
             );
         }
+    }
+
+    /// Regression test for Rapier 0.36 over-constrained revolute impulse
+    /// joints: with reduced-coordinate multibody joints (`root → link1 →
+    /// link2`), both links stay algebraically in the xy-plane even under high
+    /// `gear = [200, 200]` actuation, no impulse-joint phantom spikes exist,
+    /// and the elbow responds dynamically across non-zero joint angles.
+    #[test]
+    fn multibody_arm_stays_planar_and_hinges_respond_across_angles() {
+        let mut env = Reacher::with_config(ReacherConfig {
+            seed: 42,
+            ..Default::default()
+        })
+        .expect("valid config");
+        env.reset().expect("reset");
+        assert!(
+            env.world.impulse_joints.is_empty(),
+            "Reacher must use MultibodyJointSet rather than ImpulseJointSet"
+        );
+
+        let mut max_elbow_vel = 0.0_f32;
+        for step in 0..50 {
+            let (s, e) = if step % 2 == 0 {
+                (0.2, -0.15)
+            } else {
+                (-0.2, 0.15)
+            };
+            let snap = env.step(ReacherAction::new(s, e)).expect("step");
+            assert!(snap.observation.is_finite());
+            max_elbow_vel = max_elbow_vel.max(snap.observation.theta2_dot().abs());
+
+            for handle in [env.state.link1, env.state.link2] {
+                let body = env.world.body(handle);
+                assert!(
+                    body.translation().z.abs() < 1e-6,
+                    "step {step}: link drifted out of xy-plane: {:?}",
+                    body.translation()
+                );
+                let q = body.rotation();
+                assert!(
+                    q.x.abs() < 1e-6 && q.y.abs() < 1e-6,
+                    "step {step}: link tilted out of xy-plane: {q:?}"
+                );
+            }
+        }
+        assert!(
+            max_elbow_vel > 1.0,
+            "elbow must spin freely under alternating torque, got max |theta2_dot| = {max_elbow_vel}"
+        );
     }
 }
 

@@ -1351,8 +1351,9 @@ mod scene_tests {
 
 #[cfg(test)]
 mod diverged_step_tests {
-    //! A diverged step ends the episode (ADR 0107). Every config here
-    //! validates: its values are finite, and too large for the solver.
+    //! A diverged step ends the episode (ADR 0107). Tests use default configs
+    //! and inject non-finite body state (tripping Rapier 0.36 quarantine) or
+    //! large finite coordinates that overflow the shaping potential.
     // Exact comparison is intentional throughout this test module: a diverged
     // step's reward is the literal `0.0`, assigned and read back without
     // arithmetic. A tolerance would let a small non-zero reward pass.
@@ -1383,8 +1384,6 @@ mod diverged_step_tests {
         }
     }
 
-    /// An engine no step survives: the thrust overflows `f32` and every body
-    /// comes back non-finite.
     /// Corrupts the lander's linear velocity with `NaN` so Rapier 0.36's
     /// non-finite quarantine trips on the next step (ADR 0107). Rapier 0.36's
     /// speed caps prevent extreme finite engine powers from reaching `NaN`.

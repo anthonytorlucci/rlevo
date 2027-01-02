@@ -1680,8 +1680,9 @@ mod scene_tests {
 
 #[cfg(test)]
 mod diverged_step_tests {
-    //! A diverged step ends the episode (ADR 0107). The config here
-    //! validates: its values are finite, and too large for the solver.
+    //! A diverged step ends the episode (ADR 0107). Tests use default configs
+    //! and inject non-finite hull state so Rapier 0.36's non-finite quarantine
+    //! trips on the next step.
     // Exact comparison is intentional throughout this test module: a diverged
     // step's reward is the literal `0.0`, assigned and read back without
     // arithmetic. A tolerance would let a small non-zero reward pass.

@@ -460,12 +460,13 @@ impl InvertedDoublePendulum {
     /// Judges one read of the world: `obs` and the tip position read beside
     /// it.
     ///
-    /// The step has diverged if the observation or either reward term computed
+    /// The step has diverged if world motion is non-finite (including Rapier
+    /// 0.36 quarantine), or if the observation or either reward term computed
     /// from the read is non-finite. A non-finite tip coordinate makes
     /// `distance` non-finite whatever its weight, so the tip needs no check of
     /// its own, and a finite state too large to square is caught with it. A
     /// diverged step earns nothing, reports every component as `0.0`, and ends
-    /// the episode whatever `config.termination` says (ADR 0106).
+    /// the episode whatever `config.termination` says (ADRs 0106, 0107).
     ///
     /// Split from `step` so the rule can be tested on a read no physics step
     /// produces.
@@ -513,8 +514,8 @@ impl InvertedDoublePendulum {
     }
 }
 
-/// Extract the y-axis rotation angle from a pose whose body is DOF-gated to
-/// revolute-y. Quaternion stored as `[w, x, y, z]`.
+/// Extract the y-axis rotation angle from a pose constrained to revolute-y
+/// motion by the cart–pole revolute joints. Quaternion stored as `[w, x, y, z]`.
 fn pole_y_angle(pose: &Pose) -> f32 {
     let [w, _, y, _] = pose.orientation;
     wrap_to_pi(2.0 * y.atan2(w))
