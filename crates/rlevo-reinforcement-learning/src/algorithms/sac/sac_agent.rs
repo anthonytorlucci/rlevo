@@ -281,9 +281,7 @@ where
         let critic_2_opt = Self::build_optimizer(&config);
         let initial_alpha = config.initial_alpha;
         let log_alpha = LogAlpha::from_alpha(initial_alpha);
-        let target_entropy = config
-            .target_entropy
-            .unwrap_or_else(|| -(A::COMPONENTS as f32));
+        let target_entropy = config.target_entropy.unwrap_or(-(A::COMPONENTS as f32));
         // The capacity is a runtime config field, not a literal, so it takes
         // the fallible path: an out-of-range value is a `ConfigError` naming
         // `capacity`, never an allocation abort inside `VecDeque`.

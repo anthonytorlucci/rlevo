@@ -1291,13 +1291,13 @@ mod tests {
             GoToDoorObservation::SHAPE.iter().product::<usize>()
         );
         let mission = f32::from(env.mission().target_color.to_u8());
-        for r in 0..VIEW_SIZE {
-            for c in 0..VIEW_SIZE {
+        for (r, view_row) in obs.view.iter().enumerate() {
+            for (c, cell) in view_row.iter().enumerate() {
                 let at = (r * VIEW_SIZE + c) * GO_TO_DOOR_OBS_CHANNELS;
-                for ch in 0..GO_TO_DOOR_OBS_CHANNELS {
+                for (ch, &val) in cell.iter().enumerate() {
                     assert_eq!(
                         row[at + ch],
-                        f32::from(obs.view[r][c][ch]),
+                        f32::from(val),
                         "cell ({r}, {c}), channel {ch}"
                     );
                 }

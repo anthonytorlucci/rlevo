@@ -28,8 +28,7 @@ fn capture(cmd: &str, args: &[&str]) -> String {
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+        .map_or_default(|s| s.trim().to_string())
 }
 
 /// Asks Cargo to rerun this script when `path` changes, if it exists.

@@ -1286,8 +1286,7 @@ fn check_model_rule(example_name: &str, source: &str, chapter_text: &str) -> Vec
     let how_body = parse_h2_sections(strip_leading_frontmatter(chapter_text))
         .into_iter()
         .find(|(h, _)| h == "## How it was built")
-        .map(|(_, b)| b)
-        .unwrap_or_default();
+        .map_or_default(|(_, b)| b);
 
     let mut errors = Vec::new();
     for tr in traits {

@@ -11,8 +11,6 @@ publish = false
 [dependencies]
 rlevo-core = { path = "../rlevo-core", version = "0.6.1" }
 rlevo-environments = { path = "../rlevo-environments", version = "0.6.1", default-features = false }
-rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1", default-features = false }
-rlevo-reinforcement-learning = { path = "../rlevo-reinforcement-learning", version = "0.6.1" }
 rlevo-harness = { path = "../rlevo-harness", version = "0.6.1" }
 rlevo-rerun = { path = "../rlevo-rerun", version = "0.1.0", optional = true }
 # Every example here runs a backend, so this crate selects one (ADR 0080).
@@ -101,6 +99,8 @@ name = "backend_sweep_neuroevolution"
 path = "examples/evolution/backend_sweep_neuroevolution.rs"
 
 [dev-dependencies]
+rlevo-evolution = { path = "../rlevo-evolution", version = "0.6.1", default-features = false }
+rlevo-reinforcement-learning = { path = "../rlevo-reinforcement-learning", version = "0.6.1" }
 # `rlevo-test-support` (ADR 0024) provides the random baseline + `flex_guard`
 # single-thread determinism preamble for the cross-crate neuroevolution test.
 rlevo-test-support = { path = "../rlevo-test-support" }

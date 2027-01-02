@@ -1133,16 +1133,13 @@ pub fn static_mesh3d(rec: &Recorded, entity: &EntityPath) -> Option<StaticMesh3D
         vertices: last_verts.iter().map(|v| [v.x(), v.y(), v.z()]).collect(),
         triangles: tris
             .last()
-            .map(|t| t.iter().map(|idx| idx.0.0).collect())
-            .unwrap_or_default(),
+            .map_or_default(|t| t.iter().map(|idx| idx.0.0).collect()),
         normals: norms
             .last()
-            .map(|ns| ns.iter().map(|n| [n.x(), n.y(), n.z()]).collect())
-            .unwrap_or_default(),
+            .map_or_default(|ns| ns.iter().map(|n| [n.x(), n.y(), n.z()]).collect()),
         colors: cols
             .last()
-            .map(|cs| cs.iter().map(|c| c.to_array()).collect())
-            .unwrap_or_default(),
+            .map_or_default(|cs| cs.iter().map(|c| c.to_array()).collect()),
         temporal_chunks,
     })
 }

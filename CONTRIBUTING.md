@@ -82,7 +82,7 @@ You are responsible for every line in your PR — regardless of whether you wrot
 
 ## Toolchain
 
-This project uses **Rust edition 2024**. The toolchain is pinned in `rust-toolchain.toml` (`channel = "1.99.0"`, with `rustfmt` and `clippy`), so local and CI builds use the same compiler; `rustup` installs the pin on first use.
+This project uses **Rust edition 2024**. The toolchain is pinned in `rust-toolchain.toml` (`channel = "1.101.0"`, with `rustfmt` and `clippy`), so local and CI builds use the same compiler; `rustup` installs the pin on first use.
 
 ---
 

@@ -349,9 +349,9 @@ impl Strategy for BatAlgorithm {
         let mut use_local = Vec::with_capacity(pop);
         let mut accept_draw = Vec::with_capacity(pop);
         let mut epsilon_rows = Vec::with_capacity(pop * genome_dim);
-        for i in 0..pop {
+        for &pulse_rate in state.pulse_rate.iter().take(pop) {
             betas.push(stream.random::<f32>());
-            use_local.push(stream.random::<f32>() > state.pulse_rate[i]);
+            use_local.push(stream.random::<f32>() > pulse_rate);
             accept_draw.push(stream.random::<f32>());
             for _ in 0..genome_dim {
                 epsilon_rows.push(2.0 * stream.random::<f32>() - 1.0);

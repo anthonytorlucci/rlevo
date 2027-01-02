@@ -92,7 +92,11 @@ fn eval_return(trial: &TrialSummary) -> Option<f64> {
         sum += ep.return_value;
         count += 1;
     }
-    (count > 0).then(|| sum / count as f64)
+    if count > 0 {
+        Some(sum / count as f64)
+    } else {
+        None
+    }
 }
 
 /// Evaluation mean episode length for one non-errored episodic trial.
@@ -124,7 +128,11 @@ fn eval_length(trial: &TrialSummary) -> Option<f64> {
         sum += ep.length as f64;
         count += 1;
     }
-    (count > 0).then(|| sum / count as f64)
+    if count > 0 {
+        Some(sum / count as f64)
+    } else {
+        None
+    }
 }
 
 fn format_stat(stat: (f64, f64)) -> String {

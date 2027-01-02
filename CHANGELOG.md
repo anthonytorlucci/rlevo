@@ -521,6 +521,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **The toolchain pin moves from Rust `1.99.0` to `1.101.0`**
+  (`rust-toolchain.toml`); `rustup` installs it on first use. Cleared 11
+  zero-behaviour-change Clippy `1.101.0` warnings (`clippy::map_unwrap_or`,
+  `clippy::needless_range_loop`, `clippy::unnecessary_lazy_evaluations`)
+  across `rlevo-harness`, `rlevo-environments`, `rlevo-evolution`,
+  `rlevo-reinforcement-learning`, `rlevo-rerun`, and `xtask`, and cleaned up
+  `rlevo-examples` (`cargo::unused_dependencies`) so `examples/`-only
+  dependencies live in `[dev-dependencies]`.
 - **Upgraded workspace dependencies ahead of `0.7.0`** (`Cargo.toml`,
   `rlevo-environments`, `rlevo-rerun`, `xtask`):
   - Bumped `rapier2d` and `rapier3d` from `0.32` to `0.36`, `parking_lot`
