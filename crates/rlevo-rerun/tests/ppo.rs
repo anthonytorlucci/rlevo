@@ -133,60 +133,72 @@ fn ppo_updates_are_recorded_per_trial() {
     let mut losses = Vec::new();
     for trial in &report.trials {
         assert!(!trial.errored, "{:?}", trial.error_message);
-        let idx = trial.key.trial_idx;
-        let run_id = report.run_id.as_deref().expect("a run has an ID");
-        let rec = read(&trial_file(dir.path(), run_id, "ppo", 0, "cartpole", idx));
-        let of = |name: &str| path(&format!("/metrics/rl/{name}/cartpole/ppo/{idx}"));
-
-        for name in per_update {
-            let rows = rec.series(&of(name), "update");
-            let updates: Vec<i64> = rows.iter().map(|(update, _)| *update).collect();
-            assert_eq!(updates, [0, 1, 2, 3], "rl/{name}");
-            let steps: Vec<i64> = rec
-                .series(&of(name), "step")
-                .into_iter()
-                .map(|(step, _)| step)
-                .collect();
-            assert_eq!(steps, [64, 128, 192, 256], "rl/{name}");
-            assert!(rows.iter().all(|(_, value)| value.is_finite()), "rl/{name}");
-        }
-
-        // The agent's own count of its updates, read at the last boundary,
-        // is the number of rows the layer filed.
-        let iterations = rec.series(&of("iterations"), "step");
-        assert_eq!(iterations.last().map(|(_, count)| *count), Some(4.0));
-
-        // Everything under `rl/` in this file, by metric name.
-        let prefix = "/metrics/rl/";
-        let recorded: BTreeSet<String> = rec
-            .entities()
-            .iter()
-            .filter_map(|entity| entity.strip_prefix(prefix))
-            .filter_map(|rest| rest.split('/').next())
-            .map(str::to_string)
-            .collect();
-        let mut expected: BTreeSet<String> = per_update.iter().map(ToString::to_string).collect();
-        expected.extend(
-            [
-                "env_steps",
-                "iterations",
-                "skipped_updates",
-                "dropped_transitions",
-                "dropped_observations",
-                "discarded_rollouts",
-                "degenerate_action_selections",
-            ]
-            .map(String::from),
-        );
-        assert_eq!(
-            recorded, expected,
-            "a categorical head has no log-std bounds"
-        );
-
-        losses.push(rec.series(&of("policy_loss"), "update"));
+        losses.push(assert_trial_recording(
+            dir.path(),
+            run_id,
+            trial.key.trial_idx,
+            &per_update,
+        ));
     }
     assert_ne!(
         losses[0], losses[1],
         "two trials of two seeds do not share a loss curve"
     );
+}
+
+fn assert_trial_recording(
+    dir: &std::path::Path,
+    run_id: &str,
+    idx: usize,
+    per_update: &[&str],
+) -> Vec<(i64, f64)> {
+    let rec = read(&trial_file(dir, run_id, "ppo", 0, "cartpole", idx));
+    let of = |name: &str| path(&format!("/metrics/rl/{name}/cartpole/ppo/{idx}"));
+
+    for &name in per_update {
+        let rows = rec.series(&of(name), "update");
+        let updates: Vec<i64> = rows.iter().map(|(update, _)| *update).collect();
+        assert_eq!(updates, [0, 1, 2, 3], "rl/{name}");
+        let steps: Vec<i64> = rec
+            .series(&of(name), "step")
+            .into_iter()
+            .map(|(step, _)| step)
+            .collect();
+        assert_eq!(steps, [64, 128, 192, 256], "rl/{name}");
+        assert!(rows.iter().all(|(_, value)| value.is_finite()), "rl/{name}");
+    }
+
+    // The agent's own count of its updates, read at the last boundary,
+    // is the number of rows the layer filed.
+    let iterations = rec.series(&of("iterations"), "step");
+    assert_eq!(iterations.last().map(|(_, count)| *count), Some(4.0));
+
+    // Everything under `rl/` in this file, by metric name.
+    let prefix = "/metrics/rl/";
+    let recorded: BTreeSet<String> = rec
+        .entities()
+        .iter()
+        .filter_map(|entity| entity.strip_prefix(prefix))
+        .filter_map(|rest| rest.split('/').next())
+        .map(str::to_string)
+        .collect();
+    let mut expected: BTreeSet<String> = per_update.iter().map(ToString::to_string).collect();
+    expected.extend(
+        [
+            "env_steps",
+            "iterations",
+            "skipped_updates",
+            "dropped_transitions",
+            "dropped_observations",
+            "discarded_rollouts",
+            "degenerate_action_selections",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(
+        recorded, expected,
+        "a categorical head has no log-std bounds"
+    );
+
+    rec.series(&of("policy_loss"), "update")
 }

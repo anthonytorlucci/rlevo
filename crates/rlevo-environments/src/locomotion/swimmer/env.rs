@@ -283,7 +283,7 @@ impl Swimmer {
     /// Run the `frame_skip` physics substeps, re-applying the constant actuator
     /// torque **and** recomputing viscous drag before every substep.
     ///
-    /// Force lifetime (ADR 0037): rapier3d 0.32 does **not** auto-clear external
+    /// Force lifetime (ADR 0037): rapier3d 0.36 does **not** auto-clear external
     /// forces — the accumulator would otherwise grow monotonically across
     /// substeps and env steps. `Rapier3DWorld::step_once` now clears it after
     /// integrating, so control that must persist has to be re-applied every
@@ -449,10 +449,13 @@ impl Environment for Swimmer {
         // so an out-of-range input cannot inflate it.
         let ctrl = -ctrl_cost(self.config.ctrl_cost_weight, &clipped);
 
-        // A diverged step (a non-finite observation or reward term) earns
-        // nothing and ends the episode, though Swimmer has no health
-        // condition (ADR 0106).
-        let diverged = !(obs.is_finite() && forward.is_finite() && ctrl.is_finite());
+        // A diverged step (non-finite world motion / Rapier quarantine,
+        // observation, or reward term) earns nothing and ends the episode,
+        // though Swimmer has no health condition (ADRs 0106, 0107).
+        let diverged = !(self.world.motion_is_finite()
+            && obs.is_finite()
+            && forward.is_finite()
+            && ctrl.is_finite());
         let (forward, ctrl) = if diverged {
             (0.0, 0.0)
         } else {
@@ -524,7 +527,6 @@ mod tests {
 
     use super::*;
     use crate::episode::assert_rejects_post_terminal_step;
-    use crate::locomotion::common::Gear;
     use rlevo_core::base::Action;
     use rlevo_core::base::Observation;
     use rlevo_core::environment::EpisodeStatus;
@@ -1176,11 +1178,6 @@ mod tests {
 
     // ── a diverged step ends the episode (ADR 0106) ──────────────────────────
 
-    /// A gear no step survives: the force overflows `f32` inside the solver
-    /// and every read of the world comes back non-finite. The ratio itself is
-    /// finite, so the config validates.
-    const DIVERGING_GEAR: f32 = 1e30;
-
     /// The step after a diverged one is refused as a step after a
     /// `Terminated` episode, so the guard recorded the divergence.
     fn assert_refused_as_terminated<O: std::fmt::Debug>(
@@ -1194,24 +1191,26 @@ mod tests {
         }
     }
 
-    /// Swimmer has no health condition, and a step that diverges ends the
-    /// episode all the same: `Terminated`, with a finite reward of `0.0`, both
-    /// components `0.0`, and the observation returned as it was read.
+    /// Swimmer has no health condition, and a step that diverges (quarantined
+    /// by Rapier 0.36) ends the episode all the same: `Terminated`, with a
+    /// finite reward of `0.0` and both components `0.0`.
     #[test]
     fn test_diverged_step_terminates_with_zero_reward() {
         let mut env = Swimmer::with_config(SwimmerConfig {
-            gear: Gear::new([DIVERGING_GEAR; 2]),
             reset_noise_scale: 0.0,
             ..Default::default()
         })
         .unwrap();
         env.reset().unwrap();
+        let segment0 = env.state.segment0;
+        env.world
+            .body_mut(segment0)
+            .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
 
         let snap = env.step(SwimmerAction([1.0, -1.0])).unwrap();
         assert!(
-            !snap.observation.is_finite(),
-            "the gear must diverge the step, got {:?}",
-            snap.observation
+            !env.world.motion_is_finite(),
+            "a quarantined body must mark the world diverged"
         );
         assert_eq!(snap.status, EpisodeStatus::Terminated);
         assert_eq!(snap.reward.0, 0.0);
@@ -1299,7 +1298,7 @@ mod tests {
     #[test]
     fn test_step_panics_on_a_body_handle_that_names_nothing() {
         use rapier3d::prelude::RigidBodyHandle;
-        let cases = [
+        let cases = vec![
             ("segment0", {
                 let mut env = Swimmer::default();
                 env.reset().expect("reset");

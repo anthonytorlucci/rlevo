@@ -93,10 +93,10 @@ impl TerminationMode {
     /// The status of a step, by the one rule the locomotion environments
     /// share (ADR 0106). In order:
     ///
-    /// 1. `diverged`, a step whose observation or reward is non-finite, is
-    ///    `Terminated` in **either** mode. There is no state left to continue
-    ///    from, and `Terminated` is the one status no learner bootstraps
-    ///    through.
+    /// 1. `diverged`, a step whose world motion (including Rapier 0.36
+    ///    quarantine), observation, or reward is non-finite, is `Terminated`
+    ///    in **either** mode. There is no state left to continue from, and
+    ///    `Terminated` is the one status no learner bootstraps through.
     /// 2. An unhealthy step is `Terminated` under
     ///    [`OnUnhealthy`](Self::OnUnhealthy) and ignored under
     ///    [`Never`](Self::Never).

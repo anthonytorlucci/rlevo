@@ -162,15 +162,18 @@ impl InvertedDoublePendulum {
         let pole_density = config.pole_mass / pole_volume.max(f32::EPSILON);
 
         // Pole1 — revolute-y joint to cart top. Initial orientation applied via axis-angle
-        // (`$\text{Vector::new}(0, \theta, 0)$`). Revolute DOF gated to y-only.
+        // (`$\text{Vector::new}(0, \theta, 0)$`). Leave rotational DOFs unlocked on the
+        // body so its inverse inertia tensor stays full-rank; locking X/Z on both the
+        // body and the revolute joint makes the locked angular rows' effective mass
+        // pure floating-point noise (`$\sim 10^{-20}$`), which crosses Rapier's
+        // `INV_EPSILON` threshold and hijacks the free Y hinge axis.
         let cart_half_z = config.cart_half_extents[2];
         let pole1_center_z = cart_z + cart_half_z + pole_half;
         let pole1_builder = RigidBodyBuilder::dynamic()
             .translation(Vector::new(init_cart_x, 0.0, pole1_center_z))
             .rotation(Vector::new(0.0, init_theta1, 0.0))
             .angvel(Vector::new(0.0, init_omega1, 0.0))
-            .enabled_translations(true, true, true)
-            .enabled_rotations(false, true, false);
+            .enabled_translations(true, true, true);
         let pole1 = world.add_body(pole1_builder);
         world.add_collider(
             ColliderBuilder::capsule_z(pole_half, config.pole_radius).density(pole_density),
@@ -180,14 +183,14 @@ impl InvertedDoublePendulum {
         // Pole2 — revolute-y joint to pole1's top. Initial orientation applied as absolute rotation
         // `$(\theta_1 + \theta_2)$` so the unloaded chain forms a straight arm at
         // `$\theta_{\text{rel}} = \theta_2$` when both noise samples are zero.
+        // Rotational DOFs stay unlocked for the same full-rank inertia reason as pole1.
         let pole2_abs_angle = init_theta1 + init_theta2;
         let pole2_center_z = pole1_center_z + 2.0 * pole_half;
         let pole2_builder = RigidBodyBuilder::dynamic()
             .translation(Vector::new(init_cart_x, 0.0, pole2_center_z))
             .rotation(Vector::new(0.0, pole2_abs_angle, 0.0))
             .angvel(Vector::new(0.0, init_omega1 + init_omega2, 0.0))
-            .enabled_translations(true, true, true)
-            .enabled_rotations(false, true, false);
+            .enabled_translations(true, true, true);
         let pole2 = world.add_body(pole2_builder);
         world.add_collider(
             ColliderBuilder::capsule_z(pole_half, config.pole_radius).density(pole_density),
@@ -457,12 +460,13 @@ impl InvertedDoublePendulum {
     /// Judges one read of the world: `obs` and the tip position read beside
     /// it.
     ///
-    /// The step has diverged if the observation or either reward term computed
+    /// The step has diverged if world motion is non-finite (including Rapier
+    /// 0.36 quarantine), or if the observation or either reward term computed
     /// from the read is non-finite. A non-finite tip coordinate makes
     /// `distance` non-finite whatever its weight, so the tip needs no check of
     /// its own, and a finite state too large to square is caught with it. A
     /// diverged step earns nothing, reports every component as `0.0`, and ends
-    /// the episode whatever `config.termination` says (ADR 0106).
+    /// the episode whatever `config.termination` says (ADRs 0106, 0107).
     ///
     /// Split from `step` so the rule can be tested on a read no physics step
     /// produces.
@@ -476,7 +480,10 @@ impl InvertedDoublePendulum {
         let velocity = -self.config.omega1_weight * omega1 * omega1
             - self.config.omega2_weight * omega2 * omega2;
 
-        let diverged = !(obs.is_finite() && distance.is_finite() && velocity.is_finite());
+        let diverged = !(self.world.motion_is_finite()
+            && obs.is_finite()
+            && distance.is_finite()
+            && velocity.is_finite());
         // Healthy check: gate on tip-z (Gymnasium's y_tip). Reuse HealthyCheck's
         // `z_range` argument for the tip height — angle / state are unused.
         let healthy = !diverged && self.config.healthy.is_healthy(y_tip, 0.0, &obs.0);
@@ -507,8 +514,8 @@ impl InvertedDoublePendulum {
     }
 }
 
-/// Extract the y-axis rotation angle from a pose whose body is DOF-gated to
-/// revolute-y. Quaternion stored as `[w, x, y, z]`.
+/// Extract the y-axis rotation angle from a pose constrained to revolute-y
+/// motion by the cart–pole revolute joints. Quaternion stored as `[w, x, y, z]`.
 fn pole_y_angle(pose: &Pose) -> f32 {
     let [w, _, y, _] = pose.orientation;
     wrap_to_pi(2.0 * y.atan2(w))
@@ -545,7 +552,6 @@ mod tests {
 
     use super::*;
     use crate::episode::assert_rejects_post_terminal_step;
-    use crate::locomotion::common::Gear;
     use crate::locomotion::common::TerminationMode;
     use rlevo_core::base::Action;
     use rlevo_core::base::Observation;
@@ -1140,11 +1146,6 @@ mod tests {
 
     // ── a diverged step ends the episode (ADR 0106) ──────────────────────────
 
-    /// A gear no step survives: the force overflows `f32` inside the solver
-    /// and every read of the world comes back non-finite. The ratio itself is
-    /// finite, so the config validates.
-    const DIVERGING_GEAR: f32 = 1e30;
-
     /// The step after a diverged one is refused as a step after a
     /// `Terminated` episode, so the guard recorded the divergence.
     fn assert_refused_as_terminated<O: std::fmt::Debug>(
@@ -1232,25 +1233,27 @@ mod tests {
         }
     }
 
-    /// Through `step`, on a simulation that really diverges: the episode ends
-    /// `Terminated` with a finite reward of `0.0` in both modes.
+    /// Through `step`, when Rapier 0.36 quarantines a non-finite body: the
+    /// episode ends `Terminated` with a finite reward of `0.0` in both modes.
     #[test]
     fn test_diverged_step_terminates_in_either_termination_mode() {
         for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
             let mut env = InvertedDoublePendulum::with_config(InvertedDoublePendulumConfig {
-                gear: Gear::new([DIVERGING_GEAR]),
                 termination,
                 reset_noise_scale: 0.0,
                 ..Default::default()
             })
             .unwrap();
             env.reset().unwrap();
+            let cart = env.state.cart;
+            env.world
+                .body_mut(cart)
+                .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
 
             let snap = env.step(InvertedDoublePendulumAction([1.0])).unwrap();
             assert!(
-                !snap.observation.is_finite(),
-                "{termination:?}: the gear must diverge the step, got {:?}",
-                snap.observation
+                !env.world.motion_is_finite(),
+                "{termination:?}: a quarantined body must mark the world diverged"
             );
             assert_eq!(snap.status, EpisodeStatus::Terminated, "{termination:?}");
             assert_eq!(snap.reward.0, 0.0, "{termination:?}");
@@ -1341,7 +1344,7 @@ mod tests {
     #[test]
     fn test_step_panics_on_a_body_handle_that_names_nothing() {
         use rapier3d::prelude::RigidBodyHandle;
-        let cases = [
+        let cases = vec![
             ("cart", {
                 let mut env = InvertedDoublePendulum::default();
                 env.reset().expect("reset");
@@ -1374,6 +1377,64 @@ mod tests {
             assert!(
                 message.contains("a body handle names a body in the world"),
                 "`{handle}` stale: the panic must name the invariant, got {message:?}"
+            );
+        }
+    }
+
+    /// Regression test for Rapier 0.36 auto-sleep and full-rank revolute child
+    /// inertia: an unactuated double pendulum must fall under gravity across
+    /// seeds and keep locked joint impulses well-conditioned.
+    #[test]
+    fn zero_action_falls_without_sleeping_and_joints_stay_well_conditioned() {
+        for seed in [1_u64, 7, 42, 99, 2026] {
+            let mut env = InvertedDoublePendulum::with_config(InvertedDoublePendulumConfig {
+                seed,
+                ..Default::default()
+            })
+            .expect("valid config");
+            env.reset().expect("reset");
+            let mut steps = 0usize;
+            let mut ended = EpisodeStatus::Running;
+            while steps < env.config.max_steps {
+                let snap = env
+                    .step(InvertedDoublePendulumAction::new(0.0))
+                    .expect("step");
+                steps += 1;
+                for handle in [env.state.joint1, env.state.joint2] {
+                    let joint = env
+                        .world
+                        .impulse_joints
+                        .get(handle)
+                        .expect("revolute joint exists");
+                    assert!(
+                        joint
+                            .impulses
+                            .iter()
+                            .all(|v| v.is_finite() && v.abs() < 100.0),
+                        "seed {seed} step {steps}: phantom joint impulse {:?}",
+                        joint.impulses
+                    );
+                }
+                for handle in [env.state.pole1, env.state.pole2] {
+                    let q = env.world.body(handle).rotation();
+                    assert!(
+                        q.x.abs() < 1e-4 && q.z.abs() < 1e-4,
+                        "seed {seed} step {steps}: pole tilted out of xz-plane: {q:?}"
+                    );
+                }
+                if snap.status.is_done() {
+                    ended = snap.status;
+                    break;
+                }
+            }
+            assert_eq!(
+                ended,
+                EpisodeStatus::Terminated,
+                "seed {seed} stayed upright for {steps} steps with zero action"
+            );
+            assert!(
+                steps < 300,
+                "seed {seed} took {steps} steps to fall under zero action"
             );
         }
     }

@@ -44,9 +44,9 @@ categories = ["science", "algorithms", "simulation"]
 burn = { version = "0.22.1", default-features = false, features = ["std"] }
 
 # Utilities
-rand = "0.10.1"
+rand = "0.10.5"
 rand_distr = "0.6.0"
-serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 
 # Benchmarking
 criterion = { version = "0.8", features = ["html_reports"] }
@@ -62,15 +62,15 @@ tracing-subscriber = "0.3"
 thiserror = "2.0"
 
 # Physics (Box2D-style environments)
-rapier2d = { version = "0.32", features = ["enhanced-determinism"] }
+rapier2d = { version = "0.36", features = ["enhanced-determinism"] }
 # Physics (MuJoCo-style locomotion environments)
-rapier3d = { version = "0.32", features = ["enhanced-determinism"] }
+rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
 
 # Synchronisation
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Testing
-approx = "0.5"
+approx = "0.7"
 proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
 
 [workspace.lints.rust]

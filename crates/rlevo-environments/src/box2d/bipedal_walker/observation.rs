@@ -310,12 +310,11 @@ mod tests {
         let back: BipedalWalkerObservation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, obs);
 
-        let bytes =
-            bincode::serde::encode_to_vec(&obs, bincode::config::standard()).expect("encode");
-        let (back, read): (BipedalWalkerObservation, usize) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).expect("decode");
+        let bytes = postcard::to_allocvec(&obs).expect("encode");
+        let (back, rest): (BipedalWalkerObservation, &[u8]) =
+            postcard::take_from_bytes(&bytes).expect("decode");
         assert_eq!(back, obs);
-        assert_eq!(read, bytes.len());
+        assert_eq!(rest, &[] as &[u8]);
     }
 
     #[test]

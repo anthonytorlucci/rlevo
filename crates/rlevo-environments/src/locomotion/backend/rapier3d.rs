@@ -7,8 +7,8 @@
 //! they behave closer to `MuJoCo`'s generalised coordinates than plain impulse
 //! joints would.
 //!
-//! Note on math types: rapier3d 0.32's `Vector`, `Rotation`, and `Isometry`
-//! come from parry's glam-backed re-exports (parry3d 0.26 wraps glam — its
+//! Note on math types: rapier3d 0.36's `Vector`, `Rotation`, and `Pose`
+//! come from parry's glam-backed re-exports (parry3d 0.31 wraps glam — its
 //! `Vector` is `glam::Vec3`, `Rotation` is `glam::Quat`). This backend is the
 //! **seam** that packs those engine math types into plain `[f32; N]` arrays
 //! ([`Pose`], [`Twist`], and the `[f32; 6]` contact wrench), so no glam (or
@@ -31,6 +31,7 @@ pub(crate) struct Rapier3DSnapshot {
     colliders: ColliderSet,
     impulse_joints: ImpulseJointSet,
     multibody_joints: MultibodyJointSet,
+    soft_bodies: SoftBodySet,
     integration_parameters: IntegrationParameters,
     broad_phase: BroadPhaseBvh,
     narrow_phase: NarrowPhase,
@@ -38,6 +39,7 @@ pub(crate) struct Rapier3DSnapshot {
     ccd_solver: CCDSolver,
     gravity: Vector,
     frame_skip: u32,
+    quarantined: bool,
 }
 
 impl std::fmt::Debug for Rapier3DSnapshot {
@@ -64,6 +66,7 @@ pub struct Rapier3DWorld {
     pub(crate) colliders: ColliderSet,
     pub(crate) impulse_joints: ImpulseJointSet,
     pub(crate) multibody_joints: MultibodyJointSet,
+    pub(crate) soft_bodies: SoftBodySet,
     pub(crate) integration_parameters: IntegrationParameters,
     pub(crate) pipeline: PhysicsPipeline,
     pub(crate) broad_phase: BroadPhaseBvh,
@@ -72,6 +75,7 @@ pub struct Rapier3DWorld {
     pub(crate) ccd_solver: CCDSolver,
     pub(crate) gravity: Vector,
     pub(crate) frame_skip: u32,
+    quarantined: bool,
 }
 
 impl std::fmt::Debug for Rapier3DWorld {
@@ -101,6 +105,7 @@ impl Rapier3DWorld {
             colliders: ColliderSet::new(),
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
+            soft_bodies: SoftBodySet::new(),
             integration_parameters,
             pipeline: PhysicsPipeline::new(),
             broad_phase: BroadPhaseBvh::new(),
@@ -109,6 +114,7 @@ impl Rapier3DWorld {
             ccd_solver: CCDSolver::new(),
             gravity,
             frame_skip,
+            quarantined: false,
         }
     }
 
@@ -129,7 +135,7 @@ impl Rapier3DWorld {
 
     /// Advance the simulation by a single physics substep (ignores `frame_skip`).
     ///
-    /// External-force lifetime: rapier3d 0.32 `add_force` / `add_torque` are
+    /// External-force lifetime: rapier3d 0.36 `add_force` / `add_torque` are
     /// **additive** (`user_force += force`) and the pipeline never clears the
     /// accumulator on its own (the "auto-cleared each step" folklore is false —
     /// only `reset_forces` / `reset_torques` clear it). To make an external
@@ -149,10 +155,12 @@ impl Rapier3DWorld {
             &mut self.colliders,
             &mut self.impulse_joints,
             &mut self.multibody_joints,
+            &mut self.soft_bodies,
             &mut self.ccd_solver,
             &(),
             &(),
         );
+        self.quarantined |= !self.pipeline.quarantine().is_empty();
         // Enforce the one-integration-step force lifetime (ADR 0037): the
         // accumulator just integrated is cleared so it cannot carry into the
         // next substep/env step and grow monotonically.
@@ -161,7 +169,7 @@ impl Rapier3DWorld {
 
     /// Advance `frame_skip` substeps, applying control fresh before EACH substep.
     ///
-    /// rapier 0.32 `add_force`/`add_torque` are additive and consumed+cleared by
+    /// rapier 0.36 `add_force`/`add_torque` are additive and consumed+cleared by
     /// [`step_once`](Self::step_once); to hold an actuator constant across the
     /// frame skip (`MuJoCo` `ctrl`-held-across-substeps semantics) the caller MUST
     /// re-apply control every substep. `apply` is invoked with `&mut self`
@@ -196,6 +204,7 @@ impl Rapier3DWorld {
             colliders: self.colliders.clone(),
             impulse_joints: self.impulse_joints.clone(),
             multibody_joints: self.multibody_joints.clone(),
+            soft_bodies: self.soft_bodies.clone(),
             integration_parameters: self.integration_parameters,
             broad_phase: self.broad_phase.clone(),
             narrow_phase: self.narrow_phase.clone(),
@@ -203,6 +212,7 @@ impl Rapier3DWorld {
             ccd_solver: self.ccd_solver.clone(),
             gravity: self.gravity,
             frame_skip: self.frame_skip,
+            quarantined: self.quarantined,
         }
     }
 
@@ -214,6 +224,7 @@ impl Rapier3DWorld {
         self.colliders = snap.colliders.clone();
         self.impulse_joints = snap.impulse_joints.clone();
         self.multibody_joints = snap.multibody_joints.clone();
+        self.soft_bodies = snap.soft_bodies.clone();
         self.integration_parameters = snap.integration_parameters;
         self.pipeline = PhysicsPipeline::new();
         self.broad_phase = snap.broad_phase.clone();
@@ -222,13 +233,36 @@ impl Rapier3DWorld {
         self.ccd_solver = snap.ccd_solver.clone();
         self.gravity = snap.gravity;
         self.frame_skip = snap.frame_skip;
+        self.quarantined = snap.quarantined;
+    }
+
+    /// Whether every body that can move has a finite pose and velocity and no
+    /// body or collider has been quarantined by Rapier's non-finite containment.
+    #[must_use]
+    pub(crate) fn motion_is_finite(&self) -> bool {
+        !self.quarantined
+            && self.bodies.iter().all(|(_, body)| {
+                body.is_fixed()
+                    || (body.translation().is_finite()
+                        && body.rotation().is_finite()
+                        && body.linvel().is_finite()
+                        && body.angvel().is_finite())
+            })
     }
 
     // ─── Insertion helpers (used by env skeleton builders) ───────────────────
 
     /// Insert a rigid body built from `desc` and return its handle.
+    ///
+    /// Disables Rapier's auto-sleep (`can_sleep(false)`) on every inserted
+    /// body. Rapier 0.36 shortened the default sleep timer from `2.0 s` to
+    /// `0.5 s` and switched to a pose-drift metric (`0.05 m/s`), which puts
+    /// unstable equilibria such as `InvertedPendulum` and
+    /// `InvertedDoublePendulum` to sleep upright in mid-air before gravity can
+    /// tip them over. `MuJoCo` has no rigid-body sleep; RL physics worlds must
+    /// keep dynamic bodies active throughout the episode.
     pub(crate) fn add_body(&mut self, desc: RigidBodyBuilder) -> RigidBodyHandle {
-        self.bodies.insert(desc)
+        self.bodies.insert(desc.can_sleep(false))
     }
 
     /// Attach a collider to an existing body and return its handle.
@@ -506,7 +540,7 @@ impl Rapier3DBackend {
     ///
     /// `$\hat{a}$` is the joint's free hinge axis in world space: `body1`'s world rotation applied
     /// to `$\text{local\_frame1.rotation} \cdot X$` (the unit hinge axis in `body1`'s local frame).
-    /// `GenericJoint::local_axis1()` is deliberately **avoided** — under rapier 0.32's glam backend
+    /// `GenericJoint::local_axis1()` is deliberately **avoided** — under rapier 0.36's glam backend
     /// `Pose * Vector` is `transform_point`, so `local_axis1()` returns `axis + anchor` (non-unit,
     /// contaminated). A positive `$\tau$` drives `body2` positively about `$+\hat{a}$`. The torque
     /// lives one substep (ADR 0037): callers hold it across `frame_skip` by re-applying inside
@@ -537,11 +571,11 @@ impl Rapier3DBackend {
                             "impulse joint has no single free angular axis (expected revolute)",
                         ));
                     }
-                    let body1 = joint.body1;
-                    let body2 = joint.body2;
+                    let body1 = joint.body1();
+                    let body2 = joint.body2();
                     // Hinge axis in body1's local frame = local_frame1's rotation
                     // applied to the joint's principal (X) axis. NOTE: do NOT use
-                    // `GenericJoint::local_axis1()` here — under rapier 0.32's glam
+                    // `GenericJoint::local_axis1()` here — under rapier 0.36's glam
                     // backend `Pose * Vector` is `transform_point` (adds the frame
                     // translation), so `local_axis1()` returns `axis + anchor`, a
                     // non-unit contaminated vector. Extracting from the rotation
@@ -656,7 +690,7 @@ impl Rapier3DBackend {
     ///   full Recursive-Newton-Euler post-constraint external wrench (all
     ///   external interactions), a strict superset of contact forces.
     /// - **Self-contacts never contribute.** Two colliders sharing one rigid body
-    ///   cannot produce a contact pair in rapier 0.32, matching `MuJoCo`'s
+    ///   cannot produce a contact pair in rapier 0.36, matching `MuJoCo`'s
     ///   undisableable same-body geom filter.
     /// - **A diverged world is not filtered.** A non-finite pose or impulse
     ///   gives a non-finite wrench. The environment that packs it ends the
@@ -683,8 +717,8 @@ impl Rapier3DBackend {
         // `contact_force(B)` for a contacting pair (torque parts differ: each is taken about its
         // own body's CoM).
         //
-        // Self-contacts cannot appear here: rapier 0.32 unconditionally clears
-        // same-parent contact pairs (rapier3d-0.32.0 narrow_phase.rs:841,
+        // Self-contacts cannot appear here: rapier 0.36 unconditionally clears
+        // same-parent contact pairs (rapier3d-0.36.1 narrow_phase/pair_update.rs:184,
         // "Same parents. Ignore collisions."), matching MuJoCo's undisableable
         // same-body geom filter, so two colliders on `body` never contribute.
         let rb = world.body(body);
@@ -695,9 +729,9 @@ impl Rapier3DBackend {
         for &collider_handle in rb.colliders() {
             for pair in world.narrow_phase.contact_pairs_with(collider_handle) {
                 let flipped = pair.collider2 == collider_handle;
-                for manifold in &pair.manifolds {
+                for manifold in pair.manifolds() {
                     // Force ON the queried body. parry's manifold normal points from collider1
-                    // toward collider2 (parry3d-0.26.1
+                    // toward collider2 (parry3d-0.31.1
                     // query/contact_manifolds/contact_manifold.rs:449 — "points from the first
                     // shape toward the second shape"). rapier's solver drives the non-negative
                     // `contact.data.impulse` (contact_pair.rs:34; written back at
@@ -1031,6 +1065,17 @@ mod tests {
     #[test]
     fn apply_joint_torque_multibody_child_only_spins_child_positive() {
         let (mut world, handle, parent, child) = hinge_chain_multibody();
+        // Zero Rapier 0.36's default multibody angular damping (0.1) so the
+        // hinge transmits no viscous drag torque to the free dynamic parent.
+        if let Rapier3DJointHandle::Multibody(mh) = handle {
+            world
+                .multibody_joints
+                .get_mut(mh)
+                .expect("inserted multibody joint")
+                .0
+                .damping_mut()
+                .fill(0.0);
+        }
         for _ in 0..30 {
             world.step_actuated(|w| {
                 Rapier3DBackend::apply_joint_torque(w, handle, 0.1).expect("revolute joint");
@@ -1200,7 +1245,7 @@ mod tests {
 
     /// Same-body invariant: two overlapping colliders on ONE body, zero gravity,
     /// no other body — rapier clears same-parent contact pairs, so the wrench is
-    /// exactly zero (pins rapier 0.32 `narrow_phase.rs:841`).
+    /// exactly zero (pins rapier 0.36 `narrow_phase/pair_update.rs:184`).
     #[test]
     fn contact_force_same_body_colliders_zero_wrench() {
         let mut world = Rapier3DWorld::new(Vector::ZERO, 1.0 / 60.0, 1);
@@ -1624,5 +1669,76 @@ mod tests {
         let body = world.add_body(RigidBodyBuilder::fixed());
         world.add_collider(ColliderBuilder::cylinder(0.2, 0.1), body);
         let _ = world.draw_bodies(&[("drum", body)]);
+    }
+
+    /// Regression test: `PhysicsPipeline::step` clears `pipeline.quarantine()`
+    /// at the start of every substep, so `Rapier3DWorld::step_once` must latch
+    /// `quarantined` via `|=`. With `frame_skip = 4`, a body quarantined on
+    /// substep 1 is disabled and rolled back to a finite pose on substeps 2..4;
+    /// `motion_is_finite()` must still report `false` after `step_actuated`.
+    #[test]
+    fn motion_is_finite_latches_quarantine_across_frame_skip() {
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, -9.81), 0.01, 4);
+        let body =
+            world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 0.0, 1.0)));
+        world.add_collider(ColliderBuilder::ball(0.1).density(1.0), body);
+
+        assert!(world.motion_is_finite());
+        let mut substep = 0usize;
+        world.step_actuated(|w| {
+            if substep == 0 {
+                w.body_mut(body)
+                    .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
+            }
+            substep += 1;
+        });
+
+        assert!(
+            world.pipeline.quarantine().is_empty(),
+            "subsequent substeps clear pipeline.quarantine() once the body is disabled"
+        );
+        assert!(
+            !world.motion_is_finite(),
+            "world must latch quarantine across frame_skip > 1"
+        );
+    }
+
+    /// `Rapier3DSnapshot` must capture and restore `quarantined` so rewinding
+    /// past a diverged rollout clears the latch and restoring a diverged
+    /// snapshot preserves it.
+    #[test]
+    fn snapshot_restore_round_trips_quarantined_state() {
+        let mut world = Rapier3DWorld::new(Vector::new(0.0, 0.0, -9.81), 0.01, 1);
+        let body =
+            world.add_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 0.0, 1.0)));
+        world.add_collider(ColliderBuilder::ball(0.1).density(1.0), body);
+
+        world.step_once();
+        let healthy_snap = world.snapshot();
+        assert!(world.motion_is_finite());
+
+        world
+            .body_mut(body)
+            .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
+        world.step_once();
+        assert!(!world.motion_is_finite());
+        let diverged_snap = world.snapshot();
+
+        world.restore(&healthy_snap);
+        assert!(
+            world.motion_is_finite(),
+            "restoring a pre-divergence snapshot must clear the quarantine latch"
+        );
+        world.step_once();
+        assert!(
+            world.motion_is_finite(),
+            "stepping after restoring a healthy snapshot must stay finite"
+        );
+
+        world.restore(&diverged_snap);
+        assert!(
+            !world.motion_is_finite(),
+            "restoring a diverged snapshot must preserve quarantined = true"
+        );
     }
 }

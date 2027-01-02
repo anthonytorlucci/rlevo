@@ -16,10 +16,11 @@
 //! position in a disk of radius 0.2 at each reset; the agent must reach it
 //! with the fingertip.
 //!
-//! * Shoulder: revolute impulse joint about world-z, root → link1.
-//! * Elbow:    revolute impulse joint about world-z, link1 → link2.
-//! * Planar constraint: both links have `enabled_translations(true, true, false)`
-//!   and `enabled_rotations(false, false, true)`.
+//! * Shoulder: revolute multibody joint about world-z, root → link1.
+//! * Elbow:    revolute multibody joint about world-z, link1 → link2.
+//! * Planar constraint: the fixed shoulder root and reduced-coordinate
+//!   multibody revolute-z joints confine both links algebraically to the
+//!   xy-plane without over-constraining body rotational DOFs.
 //! * Action: `Box(-1, 1, (2,))` — shoulder/elbow torque targets; applied as
 //!   `$\text{action} \cdot \text{gear}$` with `gear = [200, 200]` (Gymnasium XML).
 //! * Observation (10-dim):

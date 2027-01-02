@@ -202,8 +202,14 @@ impl InvertedPendulum {
             cart,
         );
 
-        // Pole: dynamic, only rotation about y is enabled; attached to cart by
-        // a revolute joint one frame-anchor length above the cart's origin.
+        // Pole: dynamic, attached to cart by a revolute joint about world-y one
+        // frame-anchor length above the cart's origin. Leave all three rotational
+        // DOFs enabled on the rigid body so its inverse inertia tensor stays
+        // full-rank: locking X/Z on *both* the body and the revolute joint
+        // makes the locked angular rows' effective mass `$J I^{-1} J^T$` pure
+        // floating-point noise (`$\sim 10^{-20}$`), which crosses Rapier's
+        // `INV_EPSILON` (`1e-20`) threshold and hijacks the free Y hinge axis
+        // with `$\sim 10^5$` phantom impulses.
         // Mass comes from the collider density so the inertia tensor is
         // populated (a point mass without a tensor would refuse to rotate).
         let pole_initial_z = cart_z + cart_half_z(config) + pole_half;
@@ -216,8 +222,7 @@ impl InvertedPendulum {
             // AxisAngle (scaled-axis form) — rotate about world-y by `init_angle`.
             .rotation(Vector::new(0.0, init_angle, 0.0))
             .angvel(Vector::new(0.0, init_pole_angvel, 0.0))
-            .enabled_translations(true, true, true)
-            .enabled_rotations(false, true, false);
+            .enabled_translations(true, true, true);
         let pole = world.add_body(pole_builder);
         world.add_collider(
             ColliderBuilder::capsule_z(pole_half, config.pole_radius).density(pole_density),
@@ -282,15 +287,16 @@ impl InvertedPendulum {
     /// Judges one read of the world: the alive bonus and the status of the
     /// step that produced `obs`.
     ///
-    /// The whole observation is checked for finiteness, not the pole angle
-    /// alone. A non-finite cart position or velocity beside a finite angle is
+    /// World motion finiteness (including Rapier 0.36 quarantine) and the
+    /// whole observation are checked, not the pole angle alone. A quarantined
+    /// body or a non-finite cart position or velocity beside a finite angle is
     /// a diverged simulation all the same, and it earns no bonus and ends the
-    /// episode whatever `config.termination` says (ADR 0106).
+    /// episode whatever `config.termination` says (ADRs 0106, 0107).
     ///
     /// Split from `step` so the rule can be tested on an observation no
     /// physics step produces.
     fn judge(&self, obs: &InvertedPendulumObservation) -> (f32, EpisodeStatus) {
-        let diverged = !obs.is_finite();
+        let diverged = !self.world.motion_is_finite() || !obs.is_finite();
         let healthy = !diverged
             && self.config.healthy.is_healthy(
                 /* torso_z (unused) */ 0.0,
@@ -946,11 +952,6 @@ mod tests {
 
     // ── a diverged step ends the episode (ADR 0106) ──────────────────────────
 
-    /// A gear no step survives: the force overflows `f32` inside the solver
-    /// and every read of the world comes back non-finite. The ratio itself is
-    /// finite, so the config validates.
-    const DIVERGING_GEAR: f32 = 1e30;
-
     /// The step after a diverged one is refused as a step after a
     /// `Terminated` episode, so the guard recorded the divergence.
     fn assert_refused_as_terminated<O: std::fmt::Debug>(
@@ -1013,26 +1014,28 @@ mod tests {
         assert_eq!(env.judge(&fallen), (0.0, EpisodeStatus::Running));
     }
 
-    /// Through `step`, on a simulation that really diverges: the episode ends
-    /// `Terminated` with reward `0.0` in both modes, and under `Never` too,
-    /// where the pole falling ends nothing.
+    /// Through `step`, when Rapier 0.36 quarantines a non-finite body: the
+    /// episode ends `Terminated` with reward `0.0` in both modes, and under
+    /// `Never` too, where the pole falling ends nothing.
     #[test]
     fn test_diverged_step_terminates_in_either_termination_mode() {
         for termination in [TerminationMode::OnUnhealthy, TerminationMode::Never] {
             let mut env = InvertedPendulum::with_config(InvertedPendulumConfig {
-                gear: Gear::new([DIVERGING_GEAR]),
                 termination,
                 reset_noise_scale: 0.0,
                 ..Default::default()
             })
             .unwrap();
             env.reset().unwrap();
+            let cart = env.state.cart;
+            env.world
+                .body_mut(cart)
+                .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
 
             let snap = env.step(InvertedPendulumAction([3.0])).unwrap();
             assert!(
-                !snap.observation.is_finite(),
-                "{termination:?}: the gear must diverge the step, got {:?}",
-                snap.observation
+                !env.world.motion_is_finite(),
+                "{termination:?}: a quarantined body must mark the world diverged"
             );
             assert_eq!(snap.status, EpisodeStatus::Terminated, "{termination:?}");
             assert_eq!(snap.reward.0, 0.0, "{termination:?}");
@@ -1367,6 +1370,137 @@ mod tests {
             diff_next.observation, live_next.observation,
             "post-rewind reset on cross-config instance must match live instance bit-for-bit"
         );
+    }
+
+    /// Regression test for Rapier 0.36's shortened auto-sleep timer (`0.5 s`):
+    /// an unactuated inverted pendulum starting near vertical must fall under
+    /// gravity rather than going to sleep upright for all `max_steps`.
+    #[test]
+    fn zero_action_never_sleeps_upright_across_seeds() {
+        let seeds = [
+            14_671_514_644_920_108_195_u64,
+            12_837_810_606_046_708_234,
+            5_562_072_687_316_261_732,
+            2_425_907_684_317_822_586,
+            18_058_549_785_897_366_441,
+        ];
+        for seed in seeds {
+            let mut env = InvertedPendulum::with_config(InvertedPendulumConfig {
+                seed,
+                ..Default::default()
+            })
+            .expect("valid config");
+            env.reset().expect("reset");
+            let mut steps = 0usize;
+            let mut ended = EpisodeStatus::Running;
+            while steps < env.config.max_steps {
+                let snap = env.step(InvertedPendulumAction::new(0.0)).expect("step");
+                steps += 1;
+                if snap.status.is_done() {
+                    ended = snap.status;
+                    break;
+                }
+            }
+            assert_eq!(
+                ended,
+                EpisodeStatus::Terminated,
+                "seed {seed} stayed upright for {steps} steps with zero action (auto-sleep regression)"
+            );
+            assert!(
+                steps < 300,
+                "seed {seed} took {steps} steps to fall under zero action"
+            );
+        }
+    }
+
+    /// Regression test for over-constrained revolute impulse joints: keeping
+    /// the pole's inverse inertia full-rank prevents the locked angular rows'
+    /// effective mass from degenerating to floating-point noise (`~1e-20`) and
+    /// injecting `1e5`-scale phantom impulses that lock the free hinge axis.
+    #[test]
+    fn revolute_joint_stays_unlocked_and_well_conditioned() {
+        let mut env = InvertedPendulum::with_config(InvertedPendulumConfig {
+            seed: 5_562_072_687_316_261_732,
+            termination: TerminationMode::Never,
+            ..Default::default()
+        })
+        .expect("valid config");
+        env.reset().expect("reset");
+
+        for step in 0..250 {
+            let u = if step % 2 == 0 { 1.5 } else { -1.5 };
+            let snap = env.step(InvertedPendulumAction::new(u)).expect("step");
+            assert!(snap.observation.is_finite());
+
+            let joint = env
+                .world
+                .impulse_joints
+                .get(env.state.joint)
+                .expect("revolute joint exists");
+            for (dof, &imp) in joint.impulses.iter().enumerate() {
+                assert!(
+                    imp.is_finite() && imp.abs() < 100.0,
+                    "step {step} dof {dof} impulse blew up to {imp}"
+                );
+            }
+            let pole_rot = env.world.body(env.state.pole).rotation();
+            assert!(
+                pole_rot.x.abs() < 1e-4 && pole_rot.z.abs() < 1e-4,
+                "step {step}: pole rotated out of xz-plane: {pole_rot:?}"
+            );
+        }
+
+        // Hinge must still respond dynamically to a cart impulse after 250 steps.
+        let before = env.observe().pole_angular_velocity();
+        let after = env
+            .step(InvertedPendulumAction::new(3.0))
+            .expect("step")
+            .observation
+            .pole_angular_velocity();
+        assert!(
+            (after - before).abs() > 0.05,
+            "hinge stopped responding to cart acceleration: before={before}, after={after}"
+        );
+    }
+
+    /// Rewinding to a healthy `PhysicsSnapshot` after a candidate rollout
+    /// triggers Rapier 0.36 quarantine must clear the quarantine latch and
+    /// reproduce an un-diverged continuation bit-for-bit.
+    #[test]
+    fn checkpoint_rewind_recovers_from_quarantined_diverged_rollout() {
+        let cfg = InvertedPendulumConfig {
+            seed: 42,
+            ..Default::default()
+        };
+        let mut env = InvertedPendulum::with_config(cfg.clone()).expect("valid config");
+        let mut reference = InvertedPendulum::with_config(cfg).expect("valid config");
+        env.reset().expect("reset");
+        reference.reset().expect("reset");
+
+        let checkpoint = env.checkpoint();
+
+        // Corrupt the live world and step into Rapier 0.36 quarantine.
+        let cart = env.state.cart;
+        env.world
+            .body_mut(cart)
+            .set_linvel(Vector::new(f32::NAN, 0.0, 0.0), true);
+        let diverged = env.step(InvertedPendulumAction::new(0.5)).expect("step");
+        assert!(!env.world.motion_is_finite());
+        assert_eq!(diverged.status, EpisodeStatus::Terminated);
+        assert_eq!(diverged.reward.0, 0.0);
+
+        // Rewind to the healthy checkpoint and verify exact parity with `reference`.
+        env.rewind(&checkpoint);
+        assert!(env.world.motion_is_finite());
+        for a in [0.5, -0.3, 0.2, -0.1, 0.4] {
+            let s_env = env.step(InvertedPendulumAction::new(a)).expect("step");
+            let s_ref = reference
+                .step(InvertedPendulumAction::new(a))
+                .expect("step");
+            assert_eq!(s_env.observation, s_ref.observation);
+            assert_eq!(s_env.reward, s_ref.reward);
+            assert_eq!(s_env.status, s_ref.status);
+        }
     }
 }
 

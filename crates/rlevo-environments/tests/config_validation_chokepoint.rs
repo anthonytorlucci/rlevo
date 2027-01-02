@@ -1002,17 +1002,14 @@ mod box2d {
 /// ADR 0026 together — do not silently flip the assertion.
 #[test]
 fn test_deserialize_admits_invalid_config_but_constructor_still_rejects() {
-    let bincode_cfg = bincode::config::standard();
-
     // A config that `validate()` rejects, round-tripped through serde.
     let invalid = GoToDoorConfig {
         size: 1,
         ..GoToDoorConfig::default()
     };
-    let bytes = bincode::serde::encode_to_vec(invalid, bincode_cfg).expect("encode");
-    let (decoded, _): (GoToDoorConfig, usize) =
-        bincode::serde::decode_from_slice(&bytes, bincode_cfg)
-            .expect("deserialization is NOT validating by design — see ADR 0026 §2");
+    let bytes = postcard::to_allocvec(&invalid).expect("encode");
+    let decoded: GoToDoorConfig = postcard::from_bytes(&bytes)
+        .expect("deserialization is NOT validating by design — see ADR 0026 §2");
 
     assert_eq!(
         decoded.size, 1,
